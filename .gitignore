@@ -1,0 +1,22 @@
+# dependencies / build
+node_modules/
+dist/
+*.tsbuildinfo
+
+# secrets & local env
+.env
+.env.*
+!.env.example
+
+# runtime-generated tender images / uploads
+data/
+
+# logs & OS cruft
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# local editor / agent config
+.claude/
+.vscode/
