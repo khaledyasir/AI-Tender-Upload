@@ -10,25 +10,28 @@
     "db:check": "node check-db.mjs",
     "dev:all": "concurrently \"npm:dev\" \"npm:api\"",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.122.0",
-    "@vitejs/plugin-react": "latest",
-    "concurrently": "latest",
-    "dotenv": "latest",
-    "express": "latest",
-    "lucide-react": "latest",
+    "@vitejs/plugin-react": "^6.1.1",
+    "concurrently": "^10.0.5",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "lucide-react": "^1.38.0",
+    "mammoth": "^1.12.2",
     "msnodesqlv8": "^5.3.0",
     "mssql": "^12.7.0",
-    "multer": "latest",
-    "react": "latest",
-    "react-dom": "latest",
-    "vite": "latest"
+    "multer": "^2.3.0",
+    "playwright": "^1.63.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "vite": "^8.2.2"
   },
   "devDependencies": {
-    "@types/react": "latest",
-    "@types/react-dom": "latest",
-    "typescript": "latest"
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.5",
+    "typescript": "^7.0.2"
   }
 }

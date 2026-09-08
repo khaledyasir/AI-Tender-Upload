@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, useMemo, useRef, useState, useEffect } from "react";
+import { ChangeEvent, DragEvent, FormEvent, useMemo, useRef, useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowLeft,
@@ -28,247 +28,41 @@ import {
   Send,
   CheckCircle2,
   FileStack,
+  FileText,
   Sparkles,
+  LogOut,
+  Lock,
 } from "lucide-react";
 import "./styles.css";
 import { CategoryTreeSelect, getCategoryLabel } from "./CategoryTreeSelect";
-
-type Country = { code: string; name: string; arabicName: string; flag: string };
-type Category = { id: number; name: string; arabicName: string; count: number };
-type ReviewState = "Review" | "Approved";
-type TenderStatus =
-  | "New"
-  | "Retendering"
-  | "Modified"
-  | "Extended"
-  | "Cancelled";
-
-type Tender = {
-  id: number; // 0 until saved to the database; the DB assigns 1, 2, 3 ...
-  tenderNumber: string;
-  tndrNameEn: string;
-  tndrNameAr: string;
-  country: string;
-  categoryId: number;
-  entityId: number; // 0 = unassigned (never null)
-  entityName: string;
-  sourceId: number; // 0 = unassigned (never null)
-  sourceName: string;
-  publishDate: string;
-  deadline: string;
-  tenderPrice: string;
-  tenderStatus: TenderStatus;
-  noticeType: string;
-  reviewState: ReviewState;
-  attachment?: string;
-  imageUrl?: string;
-  confidence: number;
-  bidBond?: string;
-  qualifications?: string;
-  submissionLocation?: string;
-  descriptionEn?: string;
-  descriptionAr?: string;
-  uploadedAt?: string;
-};
-
-type SourceRow = { id: number; name_en: string; name_ar: string; region: string };
-type EntityRow = { id: number; name_en: string; name_ar: string; region: string };
-
-/* ── Tender status (data attribute) — separate from the review workflow ──── */
-const TENDER_STATUSES: { value: TenderStatus; en: string; ar: string }[] = [
-  { value: "New", en: "New", ar: "جديد" },
-  { value: "Retendering", en: "Retendering", ar: "إعادة طرح" },
-  { value: "Modified", en: "Modified", ar: "معدّل" },
-  { value: "Extended", en: "Extended", ar: "تمديد" },
-  { value: "Cancelled", en: "Cancelled", ar: "ملغي" },
-];
-
-/* ── Notice type (نوع العطاء) ──────────────────────────────────────────────── */
-const NOTICE_TYPES: { ar: string; en: string }[] = [
-  { ar: "عطاء", en: "Tender" },
-  { ar: "مناقصة", en: "Competitive Bid" },
-  { ar: "استدراج عروض اسعار", en: "Request for Quotations" },
-  { ar: "تأهيل مسبق", en: "Prequalification" },
-  { ar: "التعبير عن الاهتمام", en: "Expression of Interest" },
-  { ar: "اشعار معلومات مسبق", en: "Prior Information Notice" },
-  { ar: "فرصة استثمارية", en: "Investment Opportunity" },
-  { ar: "مزاد علني", en: "Public Auction" },
-  { ar: "طلب تقديم مقترح", en: "Request for Proposal" },
-  { ar: "اشعار نية الارساء", en: "Notice of Intention to Award" },
-  { ar: "اشعار بالارساء", en: "Award Notice" },
-  { ar: "اشعار الالغاء", en: "Cancellation Notice" },
-  { ar: "اشعار اختبار السوق", en: "Market Testing Notice" },
-  { ar: "شراء خدمات", en: "Procurement of Services" },
-  { ar: "توقعات المشتريات", en: "Procurement Forecast" },
-  { ar: "اشعار التوريد", en: "Supply Notice" },
-  { ar: "طلب عرض سعر", en: "Request for Price Offer" },
-  { ar: "طلب ابداء اهتمام", en: "Request to Express Interest" },
-  { ar: "طلب تقديم تطبيقات", en: "Request for Applications" },
-];
-
-const fieldTranslations: Record<string, string> = {
-  tender_id: "المعرف التسلسلي",
-  tender_number: "رقم العطاء",
-  tndr_name_en: "اسم العطاء (إنجليزي)",
-  tndr_name_ar: "اسم العطاء (عربي)",
-  issuing_entity: "الجهة المصدرة",
-  tender_status: "حالة العطاء",
-  notice_type: "نوع العطاء",
-  publish_date: "تاريخ النشر",
-  deadline: "الموعد النهائي",
-  tender_price: "سعر العطاء",
-  category_id: "الفئة",
-  source: "المصدر",
-  country: "الدولة",
-  review_state: "حالة المراجعة",
-  bid_bond: "كفالة العطاء",
-  qualifications: "المؤهلات المطلوبة",
-  submission_location: "مكان التقديم",
-  description_en: "الوصف (إنجليزي)",
-  description_ar: "الوصف (عربي)",
-  uploaded_at: "تاريخ الرفع",
-  confidence: "نسبة ثقة الذكاء الاصطناعي",
-};
-const columnLabel = (label: string) =>
-  fieldTranslations[label] ? `${label} / ${fieldTranslations[label]}` : label;
-const text = (language: "en" | "ar", english: string, arabic: string) =>
-  language === "ar" ? arabic : english;
-
-const reviewStateText = (language: "en" | "ar", state: ReviewState) =>
-  state === "Approved"
-    ? text(language, "Approved", "معتمد")
-    : text(language, "Under Review", "قيد المراجعة");
-const tenderStatusText = (language: "en" | "ar", value: string) => {
-  const found = TENDER_STATUSES.find((s) => s.value === value);
-  return found ? text(language, found.en, found.ar) : value || "—";
-};
-const noticeTypeText = (language: "en" | "ar", ar: string) => {
-  const found = NOTICE_TYPES.find((n) => n.ar === ar);
-  if (!found) return ar || "—";
-  return language === "ar" ? found.ar : found.en;
-};
-
-const countries: Country[] = [
-  { code: "JO", name: "Jordan", arabicName: "الأردن", flag: "🇯🇴" },
-  {
-    code: "AE",
-    name: "United Arab Emirates",
-    arabicName: "الإمارات",
-    flag: "🇦🇪",
-  },
-  { code: "BH", name: "Bahrain", arabicName: "البحرين", flag: "🇧🇭" },
-  { code: "SA", name: "Saudi Arabia", arabicName: "السعودية", flag: "🇸🇦" },
-  { code: "IQ", name: "Iraq", arabicName: "العراق", flag: "🇮🇶" },
-  { code: "OM", name: "Oman", arabicName: "سلطنة عمان", flag: "🇴🇲" },
-  { code: "SY", name: "Syria", arabicName: "سوريا", flag: "🇸🇾" },
-  { code: "PS", name: "Palestine", arabicName: "فلسطين", flag: "🇵🇸" },
-  { code: "QA", name: "Qatar", arabicName: "قطر", flag: "🇶🇦" },
-  { code: "LB", name: "Lebanon", arabicName: "لبنان", flag: "🇱🇧" },
-  { code: "LY", name: "Libya", arabicName: "ليبيا", flag: "🇱🇾" },
-];
-
-const categories: Category[] = [
-  [35, "Consultancy Services", "الدراسات والاستشارات", 18568],
-  [6, "Buildings", "انشاءات الابنية", 128136],
-  [36, "Roads & Bridges", "الطرق والجسور والانفاق", 31575],
-  [37, "Water & Sewage", "المياه والصرف الصحي", 17029],
-  [38, "Electromechanical", "مقاولات الكهرباء والميكانيك", 68722],
-  [39, "Specialized Works", "اشغال متخصصة", 32556],
-  [12, "Industrial and Supplies", "الصناعات والتوريدات", 152452],
-  [15, "Mgmt. & Financial Services", "الخدمات الادارية والمالية", 21125],
-  [
-    5,
-    "Information and Communications Technology",
-    "تكنولوجيا المعلومات والاتصالات",
-    78687,
-  ],
-  [1, "Audio & Visual", "السمعية والبصرية", 13907],
-  [23, "Real Estate", "العقارات والايجارات", 88047],
-  [7, "Environment & Agriculture", "البيئة والزراعة", 17203],
-  [16, "Marketing", "التسويق", 18511],
-  [11, "Health & Laboratory", "الصحة والادوات المخبرية", 139815],
-  [19, "Monitoring & Security", "المراقبة والحماية", 18614],
-  [17, "Office Supplies & Printing", "اللوازم المكتبية والطباعة", 33507],
-  [20, "Training & Learning", "التدريب والتعليم", 10414],
-  [10, "Furniture & Decoration", "اعمال الاثاث والديكور", 22091],
-  [40, "Transport/Logistics", "النقل/ الخدمات اللوجستية", 11011],
-  [14, "Insurance", "التامين", 3733],
-  [9, "Foods", "الغذاء", 13877],
-  [
-    43,
-    "Electrical Devices & Housewares",
-    "الاجهزة الكهربائية والادوات المنزلية",
-    8952,
-  ],
-  [3, "Clothes & Textile", "الملابس والنسيج", 15346],
-  [2, "Cleaning", "الخدمات الفندقية والتنظيف", 19252],
-  [21, "Automotive", "الاليات والمركبات", 78448],
-  [30, "Auctions & Scrap", "المزادات العلنية والسكراب", 35930],
-  [22, "Miscellaneous", "متفرقات", 12576],
-  [41, "Judicial Enforcement", "مزادات القضايا التنفيذية", 71590],
-].map(([id, name, arabicName, count]) => ({
-  id: id as number,
-  name: name as string,
-  arabicName: arabicName as string,
-  count: count as number,
-}));
-
-const todayISO = () => new Date().toISOString().split("T")[0];
-
-const emptyTender: Tender = {
-  id: 0,
-  tenderNumber: "",
-  tndrNameEn: "",
-  tndrNameAr: "",
-  country: "JO",
-  categoryId: 22,
-  entityId: 0,
-  entityName: "",
-  sourceId: 0,
-  sourceName: "",
-  publishDate: "",
-  deadline: "",
-  tenderPrice: "",
-  tenderStatus: "New",
-  noticeType: "عطاء",
-  reviewState: "Review",
-  confidence: 0,
-  bidBond: "",
-  qualifications: "",
-  submissionLocation: "",
-  descriptionEn: "",
-  descriptionAr: "",
-};
-
-const completeTender = (tender: Partial<Tender>): Tender => ({
-  ...emptyTender,
-  ...tender,
-  id: Number(tender.id) || 0,
-  reviewState: tender.reviewState === "Approved" ? "Approved" : "Review",
-  tenderStatus:
-    TENDER_STATUSES.find((s) => s.value === tender.tenderStatus)?.value ?? "New",
-  noticeType: tender.noticeType || "عطاء",
-  confidence: typeof tender.confidence === "number" ? tender.confidence : 0,
-  country: tender.country || "JO",
-  categoryId: tender.categoryId || 22,
-  entityId: Number(tender.entityId) || 0,
-  entityName: tender.entityName || "",
-  sourceId: Number(tender.sourceId) || 0,
-  sourceName: tender.sourceName || "",
-  publishDate: (tender.publishDate || "").trim() || todayISO(),
-  uploadedAt: tender.uploadedAt || new Date().toISOString(),
-});
-
-const formatUploadDate = (value?: string) => {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? value
-    : new Intl.DateTimeFormat("en-GB", {
-      dateStyle: "medium",
-      timeStyle: "short",
-    }).format(date);
-};
+import { clearToken, getToken } from "./auth";
+import { CountryPicker } from "./CountryPicker";
+import { Login } from "./Login";
+import {
+  Country,
+  Category,
+  ReviewState,
+  TenderStatus,
+  Tender,
+  QueueItem,
+  SourceRow,
+  EntityRow,
+  TENDER_STATUSES,
+  NOTICE_TYPES,
+  columnLabel,
+  text,
+  reviewStateText,
+  tenderStatusText,
+  noticeTypeText,
+  countries,
+  categories,
+  todayISO,
+  emptyTender,
+  completeTender,
+  isImageSrc,
+  REQUIRED_FIELDS,
+  formatUploadDate,
+} from "./lib";
 
 function App() {
   const [countryCode, setCountryCode] = useState("JO");
@@ -278,33 +72,34 @@ function App() {
   const [sources, setSources] = useState<SourceRow[]>([]);
   const [entities, setEntities] = useState<EntityRow[]>([]);
 
+  // Only the selected country's tenders are held in memory / refetched.
+  const tendersUrl = `/api/tenders?country=${countryCode}`;
   const refreshTenders = async () => {
     try {
-      const data = await (await fetch("/api/tenders")).json();
+      const data = await (await fetch(tendersUrl)).json();
       if (Array.isArray(data)) setTenders(data.map(completeTender));
     } catch (err) {
       console.error("Failed to refresh tenders:", err);
     }
   };
 
-  // Fetch tenders on mount
+  // Fetch tenders on mount and whenever the country changes.
   useEffect(() => {
+    let cancelled = false;
     setLoadingTenders(true);
-    fetch("/api/tenders")
+    fetch(`/api/tenders?country=${countryCode}`)
       .then((res) => res.json())
       .then((data) => {
-        if (Array.isArray(data)) {
-          setTenders(data.map(completeTender));
-        } else {
-          console.error("API returned an error instead of an array:", data);
-        }
-        setLoadingTenders(false);
+        if (cancelled) return;
+        if (Array.isArray(data)) setTenders(data.map(completeTender));
+        else console.error("API returned an error instead of an array:", data);
       })
-      .catch((err) => {
-        console.error("Failed to fetch tenders:", err);
-        setLoadingTenders(false);
-      });
-  }, []);
+      .catch((err) => !cancelled && console.error("Failed to fetch tenders:", err))
+      .finally(() => !cancelled && setLoadingTenders(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [countryCode]);
 
   // Fetch reference data scoped to the selected region (country code).
   useEffect(() => {
@@ -325,6 +120,15 @@ function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState(0);
   const [showUpload, setShowUpload] = useState(false);
+  const [ingestMode, setIngestMode] = useState<"images" | "url">("images");
+  const [tenderUrl, setTenderUrl] = useState("");
+  const [urlBusy, setUrlBusy] = useState(false);
+  const [urlError, setUrlError] = useState("");
+  const [urlNotice, setUrlNotice] = useState(""); // e.g. "nothing new since <date>"
+  const [sinceDate, setSinceDate] = useState(""); // only import tenders published on/after this
+  const [queue, setQueue] = useState<QueueItem[]>([]); // bookmark-file batch
+  const [queueLimit, setQueueLimit] = useState(1); // process only the first N of the queue
+  const [queueRunning, setQueueRunning] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [fullScreenImage, setFullScreenImage] = useState<string | null>(null);
   const [showDetailModal, setShowDetailModal] = useState(false);
@@ -334,9 +138,22 @@ function App() {
   const [uploadedImagePreviews, setUploadedImagePreviews] = useState<string[]>([]);
   const [editingTenderId, setEditingTenderId] = useState<number | null>(null);
   const [extractionSummary, setExtractionSummary] = useState<
-    { tenders: number; images: number; failed: number; firstId: number } | null
+    {
+      tenders: number;
+      images: number;
+      failed: number;
+      firstId: number;
+      via?: "image" | "url" | "batch";
+      duplicates?: number; // already-in-DB tenders skipped this run
+      message?: string; // e.g. "3 new · skipped 5 older…"
+    } | null
   >(null);
+  // "Nothing new" outcome — a modal the user must dismiss so they don't just
+  // hit Extract again.
+  const [blockingNotice, setBlockingNotice] = useState<string | null>(null);
   const [tenderEdits, setTenderEdits] = useState<Record<number, Partial<Tender>>>({});
+  const [publishWarn, setPublishWarn] = useState(false); // missing-fields confirm dialog open
+  const [translating, setTranslating] = useState(false);
   const activeCountry =
     countries.find((country) => country.code === countryCode) ?? countries[0];
   const brandName = activeCountry.code === "JO"
@@ -349,12 +166,16 @@ function App() {
     setUploadedImagePreviews([]);
     setShowUpload(true);
   };
+  // A tender extracted from a portal link carries its source URL; anything else
+  // came in through the image/document uploader.
+  const tenderKind = (t: Tender): "images" | "url" => (t.sourceUrl?.trim() ? "url" : "images");
   const filtered = useMemo(
     () =>
       tenders
         .filter(
           (tender) =>
             tender.country === countryCode &&
+            tenderKind(tender) === ingestMode &&
             (categoryFilter === "All" ||
               String(tender.categoryId) === categoryFilter) &&
             `${tender.tndrNameEn} ${tender.tndrNameAr} ${tender.entityName} ${tender.tenderNumber} ${tender.id}`
@@ -362,7 +183,7 @@ function App() {
               .includes(query.toLowerCase()),
         )
         .sort((a, b) => a.id - b.id),
-    [categoryFilter, countryCode, query, tenders],
+    [categoryFilter, countryCode, ingestMode, query, tenders],
   );
   const reviewTenders = useMemo(
     () => filtered.filter((t) => t.reviewState !== "Approved"),
@@ -380,13 +201,25 @@ function App() {
   };
 
   const selectFiles = (nextFiles: File[]) => {
-    const imageFiles = nextFiles.filter((file) => file.type.startsWith("image/"));
-    setFiles(imageFiles);
-    Promise.all(imageFiles.map((file) => new Promise<string>((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.readAsDataURL(file);
-    }))).then(setUploadedImagePreviews);
+    // images, PDFs, .docx and .txt — the server accepts all of these
+    const ok = nextFiles.filter(
+      (f) =>
+        /^(image\/(jpeg|png|webp|gif)|application\/pdf|text\/plain)$/.test(f.type) ||
+        /\.(png|jpe?g|webp|gif|pdf|docx|txt)$/i.test(f.name),
+    );
+    setFiles(ok);
+    // only images get a thumbnail; PDFs/docs keep an empty slot so indexes line up
+    Promise.all(
+      ok.map((file) =>
+        file.type.startsWith("image/")
+          ? new Promise<string>((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result));
+              reader.readAsDataURL(file);
+            })
+          : Promise.resolve(""),
+      ),
+    ).then(setUploadedImagePreviews);
   };
   const handleDrop = (event: DragEvent<HTMLLabelElement>) => {
     event.preventDefault();
@@ -448,23 +281,21 @@ function App() {
         }),
       );
 
-      // Save every extracted row; the DB assigns sequential ids (1, 2, 3 ...).
+      // Save every extracted row in one bulk transaction.
       const previewByAttachment = new Map<string, string | undefined>();
-      for (const t of completeExtracted) {
-        const saveRes = await fetch("/api/tenders", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(t),
-        });
-        const saved = (await saveRes.json().catch(() => ({}))) as { id?: number };
+      let serverDupes = 0;
+      const { results } = await bulkSave(completeExtracted);
+      completeExtracted.forEach((t, i) => {
         if (t.attachment) previewByAttachment.set(t.attachment, t.imageUrl);
-        if (saved.id) t.id = Number(saved.id);
-      }
+        const r = results[i];
+        if (r?.duplicate) serverDupes++;
+        else if (r?.id) t.id = Number(r.id);
+      });
       setProgress(90);
 
       // Re-read from the DB for canonical ordering + joined entity/source names,
       // then re-attach the local base64 previews for a crisp modal image.
-      const fresh = (await (await fetch("/api/tenders")).json()) as Tender[];
+      const fresh = (await (await fetch(tendersUrl)).json()) as Tender[];
       const merged = fresh.map((r) =>
         completeTender({
           ...r,
@@ -474,7 +305,7 @@ function App() {
       );
       setTenders(merged);
 
-      const firstId = completeExtracted[0]?.id ?? 0;
+      const firstId = completeExtracted.find((t) => t.id)?.id ?? 0;
       const focus = merged.find((r) => r.id === firstId) ?? merged[merged.length - 1];
       if (focus) {
         setSelected(focus);
@@ -487,10 +318,12 @@ function App() {
       setFiles([]);
       setUploadedImagePreviews([]);
       setExtractionSummary({
-        tenders: completeExtracted.length,
+        tenders: completeExtracted.length - serverDupes,
         images: files.length,
         failed: failedImages.length,
         firstId,
+        via: "image",
+        duplicates: serverDupes || undefined,
       });
       setTimeout(() => setProgress(0), 400);
     } catch (error) {
@@ -501,6 +334,263 @@ function App() {
       );
       setProgress(100);
     }
+  };
+  // Extract one portal URL. Never throws — returns tenders, a skip reason, or an
+  // error string, so a batch can keep going.
+  const extractOneUrl = async (
+    url: string,
+  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string }> => {
+    try {
+      const res = await fetch("/api/extract-tender-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url, country: countryCode, sourceId, sinceDate: sinceDate || undefined }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        tenders?: Partial<Tender>[];
+        errors?: { url: string; error: string }[];
+        error?: string;
+        skipped?: boolean;
+        message?: string;
+        note?: string;
+      } | null;
+      if (data?.skipped) return { tenders: [], skipped: data.message || "nothing new" };
+      if (!res.ok || !data?.tenders?.length)
+        return {
+          tenders: [],
+          error: data?.error || data?.errors?.map((e) => e.error).join("; ") || `HTTP ${res.status}`,
+        };
+      return { tenders: data.tenders, note: data.note };
+    } catch (err) {
+      return { tenders: [], error: err instanceof Error ? err.message : "network error" };
+    }
+  };
+
+  // Cross-run dedupe key: tender number within a country. With no number, fall
+  // back to title + a disambiguator (issuing entity, or the source-page host)
+  // so two unrelated tenders with similar generic titles don't collapse.
+  const tenderDedupeKey = (t: Partial<Tender>) => {
+    const c = (t.country || countryCode).toUpperCase();
+    const num = (t.tenderNumber || "").trim().toLowerCase();
+    if (num) return `${c}|#${num}`;
+    const title = (t.tndrNameAr || t.tndrNameEn || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase()
+      .slice(0, 60);
+    if (!title) return "";
+    let host = "";
+    try {
+      host = t.sourceUrl ? new URL(t.sourceUrl).host : "";
+    } catch {
+      /* ignore */
+    }
+    const disambig = (t.entityName || "").trim().toLowerCase() || host;
+    return `${c}|${disambig}|${title}`;
+  };
+
+  // Split freshly-extracted tenders into ones not already in the database and a
+  // count of the ones that were (same tender number → already pulled).
+  const splitAgainstExisting = (incoming: Partial<Tender>[]) => {
+    const have = new Set(tenders.map(tenderDedupeKey).filter(Boolean));
+    const fresh: Partial<Tender>[] = [];
+    let duplicates = 0;
+    for (const t of incoming) {
+      const k = tenderDedupeKey(t);
+      if (k && have.has(k)) {
+        duplicates++;
+        continue;
+      }
+      if (k) have.add(k); // also collapse repeats within this run
+      fresh.push(t);
+    }
+    return { fresh, duplicates };
+  };
+
+  // Save extracted rows in one bulk transaction. Returns the completed rows
+  // (with DB ids) plus how many the server rejected as already-on-file (a
+  // backstop for stale client dedupe state).
+  const saveExtracted = async (raw: Partial<Tender>[]) => {
+    const rows = raw.map((t) =>
+      completeTender({
+        ...t,
+        country: t.country || countryCode,
+        sourceId: Number(sourceId) || 0,
+        entityName: t.entityName || (t as { entity?: string }).entity || "",
+      }),
+    );
+    const { results } = await bulkSave(rows);
+    let serverDupes = 0;
+    const kept: Tender[] = [];
+    rows.forEach((t, i) => {
+      const r = results[i];
+      if (r?.duplicate) serverDupes++;
+      else {
+        if (r?.id) t.id = Number(r.id);
+        kept.push(t);
+      }
+    });
+    return { rows: kept, serverDupes };
+  };
+
+  // POST tenders to the bulk endpoint, chunked to the server's per-call cap.
+  // Throws on a non-2xx. Results come back in input order.
+  const bulkSave = async (rows: Tender[]) => {
+    const CHUNK = 500;
+    const results: { id?: number; duplicate?: boolean }[] = [];
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const res = await fetch("/api/tenders/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tenders: rows.slice(i, i + CHUNK) }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        results?: { id?: number; duplicate?: boolean }[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `Bulk save failed (HTTP ${res.status})`);
+      results.push(...(Array.isArray(data.results) ? data.results : []));
+    }
+    return { results };
+  };
+
+  const importFromUrl = async () => {
+    if (!tenderUrl.trim() || !sourceId) return;
+    setUrlBusy(true);
+    setUrlError("");
+    setUrlNotice("");
+    try {
+      const out = await extractOneUrl(tenderUrl.trim());
+      if (out.skipped) {
+        setBlockingNotice(out.skipped);
+        return;
+      }
+      if (out.error) throw new Error(out.error);
+      const { fresh, duplicates } = splitAgainstExisting(out.tenders);
+      if (!fresh.length) {
+        setBlockingNotice(
+          text(
+            language,
+            `All ${duplicates} tender${duplicates === 1 ? "" : "s"} on the page were already pulled earlier — nothing new to save.`,
+            `جميع العطاءات (${duplicates}) في الصفحة تم سحبها سابقاً — لا يوجد جديد لحفظه.`,
+          ),
+        );
+        return;
+      }
+      const { rows, serverDupes } = await saveExtracted(fresh);
+      if (!rows.length) {
+        setBlockingNotice(
+          text(
+            language,
+            "Every tender on the page was already on file — nothing new saved.",
+            "كل عطاء في الصفحة موجود مسبقاً — لم يُحفظ أي جديد.",
+          ),
+        );
+        return;
+      }
+      const freshList = (await (await fetch(tendersUrl)).json()) as Tender[];
+      setTenders(freshList.map(completeTender));
+      setTenderTab("review");
+      setTenderUrl("");
+      setExtractionSummary({
+        tenders: rows.length,
+        images: 0,
+        failed: 0,
+        firstId: rows[0]?.id ?? 0,
+        via: "url",
+        duplicates: duplicates + serverDupes,
+        message: out.note,
+      });
+    } catch (err) {
+      setUrlError(err instanceof Error ? err.message : "Unknown error");
+    } finally {
+      setUrlBusy(false);
+    }
+  };
+
+  // Parse an exported browser bookmarks file into a link queue.
+  const MAX_QUEUE = 80;
+  const loadBookmarks = async (file: File) => {
+    setUrlError("");
+    setUrlNotice("");
+    const doc = new DOMParser().parseFromString(await file.text(), "text/html");
+    let urls = Array.from(
+      new Set(
+        Array.from(doc.querySelectorAll("a[href]"))
+          .map((a) => a.getAttribute("href") || "")
+          .filter((h) => /^https?:\/\//i.test(h)),
+      ),
+    );
+    if (!urls.length) {
+      setUrlError(text(language, "No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."));
+      setQueue([]);
+      return;
+    }
+    if (urls.length > MAX_QUEUE) {
+      urls = urls.slice(0, MAX_QUEUE);
+      setUrlNotice(
+        text(language, `Using the first ${MAX_QUEUE} links.`, `سيتم استخدام أول ${MAX_QUEUE} رابط.`),
+      );
+    }
+    setQueue(urls.map((url) => ({ url, status: "pending", found: 0 })));
+    setQueueLimit(urls.length);
+  };
+
+  // Work through the queue one link at a time: skip (nothing new / site down) →
+  // next; collect everything found, then save in one pass.
+  const runQueue = async () => {
+    if (!sourceId || !queue.length || queueRunning) return;
+    setQueueRunning(true);
+    setUrlError("");
+    setUrlNotice("");
+    const collected: Partial<Tender>[] = [];
+    let failed = 0;
+    let noNew = 0;
+    const runCount = Math.min(queue.length, Math.max(1, queueLimit));
+    for (let i = 0; i < runCount; i++) {
+      const item = queue[i];
+      setQueue((q) => q.map((it, idx) => (idx === i ? { ...it, status: "running" } : it)));
+      const out = await extractOneUrl(item.url);
+      let next: QueueItem;
+      if (out.skipped) { noNew++; next = { ...item, status: "skipped", found: 0, note: out.skipped }; }
+      else if (out.error) { failed++; next = { ...item, status: "failed", found: 0, note: out.error }; }
+      else {
+        collected.push(...out.tenders);
+        next = { ...item, status: "done", found: out.tenders.length };
+      }
+      setQueue((q) => q.map((it, idx) => (idx === i ? next : it)));
+    }
+    const { fresh: toSave, duplicates } = splitAgainstExisting(collected);
+
+    const { rows, serverDupes } = toSave.length
+      ? await saveExtracted(toSave)
+      : { rows: [] as Tender[], serverDupes: 0 };
+    const totalDupes = duplicates + serverDupes;
+    setQueueRunning(false);
+
+    // Nothing new across the whole batch → a modal the user must acknowledge.
+    if (!rows.length) {
+      setBlockingNotice(
+        text(
+          language,
+          `Batch finished — no new tenders. ${totalDupes} already on file, ${noNew} link(s) had nothing new, ${failed} failed.`,
+          `انتهت الدفعة — لا عطاءات جديدة. ${totalDupes} موجودة مسبقاً، ${noNew} رابط بلا جديد، ${failed} فشل.`,
+        ),
+      );
+      return;
+    }
+
+    const fresh = (await (await fetch(tendersUrl)).json()) as Tender[];
+    setTenders(fresh.map(completeTender));
+    setTenderTab("review");
+    setExtractionSummary({
+      tenders: rows.length,
+      images: 0,
+      failed,
+      firstId: rows[0]?.id ?? 0,
+      via: "batch",
+      duplicates: totalDupes,
+    });
   };
   const exportCsv = () => {
     const headers = [
@@ -549,11 +639,14 @@ function App() {
       tender.confidence,
       formatUploadDate(tender.uploadedAt),
     ]);
-    const csv = [headers, ...rows]
-      .map((row) =>
-        row.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(","),
-      )
-      .join("\n");
+    // Quote every cell; also neutralise spreadsheet formula injection — a scraped
+    // value starting with = + - @ would execute when the CSV is opened in Excel.
+    const cell = (value: unknown) => {
+      let s = String(value ?? "");
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const csv = [headers, ...rows].map((row) => row.map(cell).join(",")).join("\n");
     const link = document.createElement("a");
     link.href = URL.createObjectURL(
       new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" }),
@@ -580,6 +673,11 @@ function App() {
   };
 
   const saveTenderEdits = async (id: number) => {
+    // Guard against a stale call: only save when the modal is still on this row.
+    if (selected.id !== id) {
+      setEditingTenderId(null);
+      return;
+    }
     const edits = tenderEdits[id];
     const updatedTender = { ...selected, ...(edits || {}) };
     try {
@@ -609,11 +707,15 @@ function App() {
     const updatedTender: Tender = { ...selected, reviewState: "Approved" };
 
     try {
-      await fetch("/api/tenders", {
+      const res = await fetch("/api/tenders", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(updatedTender),
       });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `Save failed (HTTP ${res.status})`);
+      }
       await fetch("/api/approve-tender", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -640,17 +742,47 @@ function App() {
       }
     } catch (err) {
       console.error("Approval failed:", err);
-      alert("Failed to approve tender. Ensure the API is running.");
+      const detail = err instanceof Error ? err.message : "unknown error";
+      alert(
+        `${text(language, "Could not publish this tender", "تعذر نشر هذا العطاء")}: ${detail}`,
+      );
     }
   };
 
-  const missingFieldsFor = (t: Tender) => {
-    const missing: string[] = [];
-    if (!t.tndrNameEn?.trim() && !t.tndrNameAr?.trim())
-      missing.push(text(language, "Tender name", "اسم العطاء"));
-    if (!t.entityName?.trim())
-      missing.push(text(language, "Issuing entity", "الجهة المصدرة"));
-    return missing;
+  // Fields the downstream ML feed needs. "N/A" (set via a waive button) counts
+  // as filled on purpose. Returns the still-empty ones.
+  const missingFieldsFor = (t: Tender) =>
+    REQUIRED_FIELDS.filter((f) => !String(t[f.key] ?? "").trim());
+
+  // Fill empty Arabic fields by translating their English counterparts.
+  const translateToArabic = async () => {
+    const jobs: [keyof Tender, string][] = [];
+    if (!selected.tndrNameAr?.trim() && selected.tndrNameEn?.trim())
+      jobs.push(["tndrNameAr", selected.tndrNameEn]);
+    if (!selected.descriptionAr?.trim() && selected.descriptionEn?.trim())
+      jobs.push(["descriptionAr", selected.descriptionEn]);
+    if (!jobs.length) return;
+    setTranslating(true);
+    try {
+      for (const [field, src] of jobs) {
+        const res = await fetch("/api/translate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: src, to: "ar" }),
+        });
+        const body = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+        if (!res.ok || !body.text) throw new Error(body.error || `HTTP ${res.status}`);
+        updateTender(selected.id, field as string, body.text);
+      }
+    } catch (err) {
+      alert(
+        `${text(language, "Translation failed", "فشلت الترجمة")}: ${
+          err instanceof Error ? err.message : "unknown error"
+        }`,
+      );
+    } finally {
+      setTranslating(false);
+    }
   };
 
   return (
@@ -660,7 +792,12 @@ function App() {
     >
       <header className="topbar">
         <div className="logo">
-          <span>T</span>
+          <img
+            className="logo-mark"
+            src="/ti-mark.png"
+            alt=""
+            onError={(e) => { e.currentTarget.style.display = "none"; }}
+          />
           <strong>{brandName}</strong>
         </div>
         <div className="topbar-center">
@@ -671,6 +808,35 @@ function App() {
             onSelect={(country) => setCountryCode(country.code)}
           />
         </div>
+        <nav className="topbar-nav">
+          <button
+            className={ingestMode === "images" ? "active" : ""}
+            onClick={() => setIngestMode("images")}
+          >
+            <UploadCloud size={15} /> {text(language, "Images", "الصور")}
+          </button>
+          <button
+            className={ingestMode === "url" ? "active" : ""}
+            onClick={() => setIngestMode("url")}
+          >
+            <Globe2 size={15} /> {text(language, "URL", "رابط")}
+          </button>
+          <button
+            className="topbar-signout"
+            title={text(language, "Sign out", "تسجيل الخروج")}
+            onClick={async () => {
+              try {
+                await fetch("/api/logout", { method: "POST" });
+              } catch {
+                /* ignore */
+              }
+              clearToken();
+              location.reload();
+            }}
+          >
+            <LogOut size={15} /> {text(language, "Sign out", "خروج")}
+          </button>
+        </nav>
       </header>
 
       <div className="page-layout">
@@ -682,20 +848,211 @@ function App() {
                   {activeCountry.flag} {activeCountry.name}
                 </p>
                 <h1>{brandName} {text(language, "Database", "قاعدة البيانات")}</h1>
-                <p>{text(language, "Upload images to extract tenders automatically.", "ارفع الصور لاستخراج العطاءات تلقائياً.")}</p>
+                <p>
+                  {ingestMode === "url"
+                    ? text(language, "Extract tenders straight from a portal link.", "استخرج العطاءات مباشرة من رابط البوابة.")
+                    : text(language, "Upload images to extract tenders automatically.", "ارفع الصور لاستخراج العطاءات تلقائياً.")}
+                </p>
               </div>
-              <button
-                className="primary-button"
-                onClick={openUploader}
-              >
-                <UploadCloud size={17} /> {text(language, "Upload Images", "رفع الصور")}
-              </button>
+              {ingestMode === "images" && (
+                <button className="primary-button" onClick={openUploader}>
+                  <UploadCloud size={17} /> {text(language, "Upload Images", "رفع الصور")}
+                </button>
+              )}
             </section>
 
+            {ingestMode === "url" && (
+              <section className="upload-center url-center">
+                <div>
+                  <h2>{text(language, "Import tenders from a URL", "استيراد العطاءات من رابط")}</h2>
+                  <p>
+                    {text(
+                      language,
+                      "Paste a single tender page or a listing page. Every tender found becomes a review row.",
+                      "الصق رابط صفحة عطاء واحد أو صفحة قائمة. كل عطاء يتم العثور عليه يصبح صفاً للمراجعة.",
+                    )}
+                  </p>
+                </div>
+                <div className="url-entry">
+                  <input
+                    type="url"
+                    dir="ltr"
+                    placeholder="https://…"
+                    value={tenderUrl}
+                    onChange={(event) => setTenderUrl(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && tenderUrl.trim() && sourceId && !urlBusy) importFromUrl();
+                    }}
+                  />
+                  <button
+                    className="primary-button"
+                    disabled={!tenderUrl.trim() || !sourceId || urlBusy}
+                    onClick={importFromUrl}
+                  >
+                    <Globe2 size={15} />
+                    {urlBusy
+                      ? text(language, "Reading the page…", "جارٍ قراءة الصفحة…")
+                      : text(language, "Extract tenders", "استخراج العطاءات")}
+                  </button>
+                </div>
+                <div className="center-source">
+                  <span>tender_source</span>
+                  <select
+                    value={sourceId}
+                    onChange={(event) => setSourceId(event.target.value)}
+                  >
+                    <option value="" disabled>
+                      {text(language, "— Pick a source —", "— اختر مصدراً —")}
+                    </option>
+                    {sources.map((s) => (
+                      <option key={s.id} value={String(s.id)}>
+                        {language === "ar" ? s.name_ar : s.name_en}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="url-since">
+                  <CalendarDays size={15} />
+                  <label htmlFor="since-date">
+                    {text(language, "Only tenders published on or after", "فقط العطاءات المنشورة في أو بعد")}
+                  </label>
+                  <input
+                    id="since-date"
+                    type="date"
+                    value={sinceDate}
+                    onChange={(event) => setSinceDate(event.target.value)}
+                    title={text(language, "If the newest tender on the page is older than this, nothing is fetched", "إذا كان أحدث عطاء في الصفحة أقدم من هذا التاريخ، لن يتم جلب أي شيء")}
+                  />
+                  <button
+                    type="button"
+                    className="url-since-today"
+                    onClick={() => setSinceDate(todayISO())}
+                  >
+                    {text(language, "Today", "اليوم")}
+                  </button>
+                  {sinceDate ? (
+                    <button type="button" className="url-since-clear" onClick={() => setSinceDate("")}>
+                      {text(language, "Clear", "مسح")}
+                    </button>
+                  ) : (
+                    <span className="url-since-opt">{text(language, "optional", "اختياري")}</span>
+                  )}
+                </div>
+                <div className="bm-batch">
+                  <div className="bm-batch-head">
+                    <FileText size={15} />
+                    <span>{text(language, "Or run a batch from a bookmarks file", "أو شغّل دفعة من ملف إشارات مرجعية")}</span>
+                    <label className="bm-upload">
+                      {text(language, "Choose .html", "اختر ملف .html")}
+                      <input
+                        type="file"
+                        accept=".html,.htm,text/html"
+                        disabled={queueRunning}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) loadBookmarks(f);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {queue.length > 0 && (
+                    <>
+                      <ul className="bm-list">
+                        {queue.map((it, i) => (
+                          <li
+                            key={it.url + i}
+                            className={`bm-item bm-${it.status}${i >= queueLimit ? " bm-out" : ""}`}
+                          >
+                            <span className="bm-status">
+                              {it.status === "running" ? (
+                                <Loader size={13} className="spin" />
+                              ) : it.status === "done" ? (
+                                <CheckCircle2 size={13} />
+                              ) : it.status === "failed" ? (
+                                <AlertCircle size={13} />
+                              ) : it.status === "skipped" ? (
+                                <ArrowRight size={13} />
+                              ) : (
+                                <span className="bm-dot" />
+                              )}
+                            </span>
+                            <span className="bm-url" title={it.note || it.url}>
+                              {it.url.replace(/^https?:\/\//, "")}
+                            </span>
+                            <span className="bm-meta">
+                              {it.status === "done"
+                                ? `+${it.found}`
+                                : it.status === "skipped"
+                                  ? text(language, "no new", "لا جديد")
+                                  : it.status === "failed"
+                                    ? text(language, "failed", "فشل")
+                                    : ""}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="bm-actions">
+                        <label className="bm-limit">
+                          {text(language, "First", "أول")}
+                          <input
+                            type="number"
+                            min={1}
+                            max={queue.length}
+                            value={queueLimit}
+                            disabled={queueRunning}
+                            onChange={(e) =>
+                              setQueueLimit(
+                                Math.max(1, Math.min(queue.length, Number(e.target.value) || 1)),
+                              )
+                            }
+                          />
+                          {text(language, `of ${queue.length}`, `من ${queue.length}`)}
+                        </label>
+                        <button
+                          className="primary-button"
+                          disabled={!sourceId || queueRunning}
+                          onClick={runQueue}
+                        >
+                          <Globe2 size={15} />
+                          {queueRunning
+                            ? text(language, "Running…", "جارٍ التنفيذ…")
+                            : text(language, `Run ${queueLimit} link${queueLimit === 1 ? "" : "s"}`, `تشغيل ${queueLimit} رابط`)}
+                        </button>
+                        {!queueRunning && (
+                          <button className="url-since-clear" onClick={() => setQueue([])}>
+                            {text(language, "Clear list", "مسح القائمة")}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+                {!sourceId && (
+                  <p style={{ margin: 0, color: "#ae5e3c", fontSize: 10, fontWeight: 700 }}>
+                    {text(language, "⚠ Select a source before extracting.", "⚠ اختر مصدراً قبل الاستخراج.")}
+                  </p>
+                )}
+                {urlNotice && (
+                  <div className="api-error" style={{ borderColor: "#bcd7d3", background: "#f2faf8", color: "#2a6d6f" }}>
+                    <CheckCircle2 size={16} />
+                    <span>{urlNotice}</span>
+                  </div>
+                )}
+                {urlError && (
+                  <div className="api-error">
+                    <AlertCircle size={16} />
+                    <span>{urlError}</span>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {ingestMode === "images" && (
             <section className="upload-center">
               <div>
-                <h2>{text(language, "Upload tender images", "رفع صور العطاءات")}</h2>
-                <p>{text(language, "Drop a source image here. Each tender found becomes a row.", "اسحب صورة المصدر هنا. كل عطاء يتم العثور عليه سيظهر في صف.")}</p>
+                <h2>{text(language, "Upload tender documents", "رفع مستندات العطاءات")}</h2>
+                <p>{text(language, "Drop an image, PDF, Word (.docx) or text file. Each tender found becomes a row.", "أفلت صورة أو ملف PDF أو Word (.docx) أو نصياً. كل عطاء يتم العثور عليه يصبح صفاً.")}</p>
               </div>
               <label
                 className={`center-drop-zone ${isDragging ? "dragging" : ""}`}
@@ -708,15 +1065,15 @@ function App() {
               >
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/*,application/pdf,.pdf,.docx,.txt,text/plain"
                   multiple
                   onChange={handleInput}
                 />
                 <UploadCloud size={27} />
                 <span>
                   {files.length
-                    ? `${files.length} image${files.length > 1 ? "s" : ""} selected`
-                    : text(language, "Drag and drop image files here", "اسحب الصور وأفلتها هنا")}
+                    ? `${files.length} file${files.length > 1 ? "s" : ""} selected`
+                    : text(language, "Drag and drop files here", "اسحب الملفات وأفلتها هنا")}
                 </span>
                 <button
                   type="button"
@@ -726,14 +1083,14 @@ function App() {
                     setShowUpload(true);
                   }}
                 >
-                  {text(language, "Choose images", "اختيار الصور")}
+                  {text(language, "Choose files", "اختيار الملفات")}
                 </button>
               </label>
 
-              {uploadedImagePreviews.length > 0 && (
+              {uploadedImagePreviews.some(Boolean) && (
                 <div className="image-preview-section">
                   {uploadedImagePreviews.map((preview, index) => (
-                    <img key={preview} src={preview} alt={`Uploaded preview ${index + 1}`} className="preview-image" />
+                    preview ? <img key={preview} src={preview} alt={`Uploaded preview ${index + 1}`} className="preview-image" /> : null
                   ))}
                 </div>
               )}
@@ -755,6 +1112,7 @@ function App() {
                 </select>
               </div>
             </section>
+            )}
 
             <section className="table-panel">
               {/* Status Tabs */}
@@ -940,15 +1298,26 @@ function App() {
           </div>
         </main>
       </div>
-      {/* Processing Overlay */}
-      {progress > 0 && progress < 100 && (
+      {/* Processing Overlay — image upload (has %) or URL extraction (indeterminate) */}
+      {((progress > 0 && progress < 100) || urlBusy) && (
         <div className="processing-overlay">
           <div className="processing-spinner">
             <Loader size={48} className="spin" />
-            <h3>{text(language, "Processing Tender Image", "جارٍ معالجة صورة العطاء")}</h3>
-            <p>{progress}% {text(language, "Complete", "مكتمل")}</p>
+            <h3>
+              {urlBusy
+                ? text(language, "Reading the tender page", "جارٍ قراءة صفحة العطاء")
+                : text(language, "Processing Tender Image", "جارٍ معالجة صورة العطاء")}
+            </h3>
+            <p>
+              {urlBusy
+                ? text(language, "Fetching & extracting — a listing page can take a minute.", "جارٍ الجلب والاستخراج — قد تستغرق صفحة القائمة دقيقة.")
+                : `${progress}% ${text(language, "Complete", "مكتمل")}`}
+            </p>
             <div className="progress-bar">
-              <span style={{ width: `${progress}%` }} />
+              <span
+                className={urlBusy ? "indeterminate" : ""}
+                style={urlBusy ? undefined : { width: `${progress}%` }}
+              />
             </div>
           </div>
         </div>
@@ -996,28 +1365,62 @@ function App() {
               <X size={19} />
             </button>
 
-            <div
-              className={`modal-image ${selected.imageUrl ? "clickable" : ""}`}
-              onClick={() => selected.imageUrl && setFullScreenImage(selected.imageUrl)}
-              role={selected.imageUrl ? "button" : undefined}
-              tabIndex={selected.imageUrl ? 0 : -1}
-              title={selected.imageUrl ? "View full image" : undefined}
-              onKeyDown={(event) => {
-                if (selected.imageUrl && (event.key === "Enter" || event.key === " ")) {
-                  setFullScreenImage(selected.imageUrl);
-                }
-              }}
-            >
-              {selected.imageUrl ? (
-                <>
-                  <img src={selected.imageUrl} alt="Tender source" />
-                  <span className="image-watermark">{brandName}</span>
-                  <span className="image-view-hint">{text(language, "Click to view full image", "اضغط لعرض الصورة كاملة")}</span>
-                </>
-              ) : (
-                <FileImage size={42} aria-label="No source image" />
-              )}
-            </div>
+            {(() => {
+              const imgSrc = isImageSrc(selected.imageUrl) ? selected.imageUrl! : "";
+              const docLinks = Array.from(
+                new Set(
+                  [
+                    ...(selected.attachmentUrls ?? []),
+                    selected.attachment,
+                    isImageSrc(selected.imageUrl) ? undefined : selected.imageUrl,
+                  ].filter((u): u is string => !!u && u !== imgSrc),
+                ),
+              );
+              return (
+                <div
+                  className={`modal-image ${imgSrc ? "clickable" : ""}`}
+                  onClick={() => imgSrc && setFullScreenImage(imgSrc)}
+                  role={imgSrc ? "button" : undefined}
+                  tabIndex={imgSrc ? 0 : -1}
+                  title={imgSrc ? "View full image" : undefined}
+                  onKeyDown={(event) => {
+                    if (imgSrc && (event.key === "Enter" || event.key === " ")) setFullScreenImage(imgSrc);
+                  }}
+                >
+                  {imgSrc ? (
+                    <>
+                      <img src={imgSrc} alt="Tender source" />
+                      <span className="image-watermark">{brandName}</span>
+                      <span className="image-view-hint">{text(language, "Click to view full image", "اضغط لعرض الصورة كاملة")}</span>
+                    </>
+                  ) : docLinks.length || selected.sourceUrl ? (
+                    <div className="modal-doc-links" onClick={(e) => e.stopPropagation()}>
+                      <FileText size={30} />
+                      <span>
+                        {selected.sourceUrl
+                          ? text(language, "Extracted from a portal link", "مستخرج من رابط بوابة")
+                          : text(language, "Uploaded document — no image", "مستند مرفوع — لا توجد صورة")}
+                      </span>
+                      {docLinks.map((u, i) => (
+                        <a key={u} href={u} target="_blank" rel="noreferrer" className="doc-link">
+                          <Download size={13} />{" "}
+                          {u.startsWith("/data/")
+                            ? text(language, "Open uploaded file", "فتح الملف المرفوع")
+                            : `${text(language, "Spec document", "وثيقة المواصفات")}${docLinks.length > 1 ? " " + (i + 1) : ""}`}
+                        </a>
+                      ))}
+                      {selected.sourceUrl && (
+                        <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="doc-link doc-link--muted">
+                          <Globe2 size={13} /> {text(language, "Open source page", "فتح صفحة المصدر")}
+                        </a>
+                      )}
+                    </div>
+                  ) : (
+                    <FileImage size={42} aria-label="No source image" />
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="modal-content">
               <div className="modal-header">
@@ -1055,7 +1458,14 @@ function App() {
                     <div className={`edit-field edit-field-wide${!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() ? " edit-field-warn" : ""}`}>
                       <label>
                         {text(language, "Tender name (English)", "اسم العطاء (إنجليزي)")}
-                        {!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                        {!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() && (
+                          <>
+                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
+                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "tndrNameEn", "N/A")}>
+                              {text(language, "Mark N/A", "غير مطلوب")}
+                            </button>
+                          </>
+                        )}
                       </label>
                       <input type="text" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
                     </div>
@@ -1066,7 +1476,14 @@ function App() {
                     <div className={`edit-field${!selected.entityName?.trim() ? " edit-field-warn" : ""}`}>
                       <label>
                         {text(language, "Issuing entity", "الجهة المصدرة")}
-                        {!selected.entityName?.trim() && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                        {!selected.entityName?.trim() && (
+                          <>
+                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
+                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
+                              {text(language, "Mark N/A", "غير مطلوب")}
+                            </button>
+                          </>
+                        )}
                       </label>
                       <input type="text" list="entities-list" value={selected.entityName} onChange={(e) => updateTender(selected.id, "entityName", e.target.value)} />
                       <datalist id="entities-list">
@@ -1126,7 +1543,14 @@ function App() {
                         <div className={entityMissing ? "detail-field-missing" : ""}>
                           <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
                             {columnLabel("issuing_entity")}
-                            {entityMissing && <span className="field-warn-badge" style={{ marginLeft: 6 }}><AlertCircle size={10} /> {text(language, "Missing — edit to fill in", "مفقود — عدل للإكمال")}</span>}
+                            {entityMissing && (
+                              <>
+                                <span className="field-warn-badge" style={{ marginLeft: 6 }}><AlertCircle size={10} /> {text(language, "Missing", "مفقود")}</span>
+                                <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
+                                  {text(language, "Mark N/A", "غير مطلوب")}
+                                </button>
+                              </>
+                            )}
                           </span>
                           <strong style={{ color: entityMissing ? "#c0723a" : undefined }}>{entityMissing ? "—" : selected.entityName}</strong>
                         </div>
@@ -1139,6 +1563,16 @@ function App() {
                     <Field label="tender_price" value={selected.tenderPrice || "—"} />
                     <Field label="category_id" value={`${selected.categoryId} · ${getCategoryLabel(selected.categoryId, language)}`} />
                     <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "—"} />
+                    {selected.sourceUrl && (
+                      <div>
+                        <span>{columnLabel("source_url")}</span>
+                        <strong>
+                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="field-link">
+                            {selected.sourceUrl.replace(/^https?:\/\//, "")}
+                          </a>
+                        </strong>
+                      </div>
+                    )}
                     <Field label="country" value={selected.country || "—"} />
                     <Field label="review_state" value={reviewStateText(language, selected.reviewState)} />
                     <Field label="bid_bond" value={selected.bidBond || "—"} />
@@ -1167,16 +1601,33 @@ function App() {
                     <Save size={14} /> {text(language, "Save", "حفظ")}
                   </button>
                 )}
+                {editingTenderId === selected.id &&
+                  !selected.tndrNameAr?.trim() &&
+                  selected.tndrNameEn?.trim() && (
+                    <button
+                      className="save-compact"
+                      onClick={translateToArabic}
+                      disabled={translating}
+                      title={text(language, "Fill Arabic fields from the English text", "تعبئة الحقول العربية من النص الإنجليزي")}
+                    >
+                      <Globe2 size={14} />{" "}
+                      {translating
+                        ? text(language, "Translating…", "جارٍ الترجمة…")
+                        : text(language, "Translate → عربي", "ترجمة ← عربي")}
+                    </button>
+                  )}
                 {(() => {
                   const missing = missingFieldsFor(selected);
                   const incomplete = missing.length > 0;
                   return (
                     <button
                       className={`publish-button${incomplete ? " publish-button--warn" : ""}`}
-                      onClick={approveTender}
+                      onClick={() => (incomplete ? setPublishWarn(true) : approveTender())}
                       title={
                         incomplete
-                          ? `${text(language, "Some fields are still empty:", "بعض الحقول فارغة:")} ${missing.join(", ")}`
+                          ? `${text(language, "Some fields are still empty:", "بعض الحقول فارغة:")} ${missing
+                              .map((f) => text(language, f.en, f.ar))
+                              .join(", ")}`
                           : text(language, "Publish tender", "نشر العطاء")
                       }
                     >
@@ -1190,6 +1641,70 @@ function App() {
           </div>
         </div>
       )}
+      {publishWarn && (() => {
+        const missing = missingFieldsFor(selected);
+        return (
+          <div className="modal-backdrop" onClick={() => setPublishWarn(false)}>
+            <div className="summary-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="summary-badge" style={{ background: "#fbecd9", color: "#a9691f" }}>
+                <AlertCircle size={32} />
+              </div>
+              <h2>
+                {missing.length
+                  ? text(language, "Some fields are missing", "بعض الحقول ناقصة")
+                  : text(language, "All fields set", "اكتملت الحقول")}
+              </h2>
+              <p>
+                {missing.length
+                  ? text(
+                      language,
+                      "Fill each one, or mark it N/A if it doesn't apply to this tender:",
+                      "املأ كل حقل، أو اضغط \"غير مطلوب\" إن كان لا ينطبق على هذا العطاء:",
+                    )
+                  : text(language, "This tender is ready to publish.", "هذا العطاء جاهز للنشر.")}
+              </p>
+              {missing.length > 0 && (
+                <ul className="warn-field-list">
+                  {missing.map((f) => (
+                    <li key={f.key}>
+                      <span>{text(language, f.en, f.ar)}</span>
+                      <button
+                        type="button"
+                        className="field-waive"
+                        onClick={() => updateTender(selected.id, f.key as string, "N/A")}
+                      >
+                        {text(language, "Mark N/A", "غير مطلوب")}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="summary-actions">
+                <button
+                  className="primary-button full-width"
+                  onClick={() => {
+                    setPublishWarn(false);
+                    setEditingTenderId(selected.id);
+                  }}
+                >
+                  {text(language, "Go back & edit", "العودة والتعديل")}
+                </button>
+                <button
+                  className="summary-dismiss"
+                  onClick={() => {
+                    setPublishWarn(false);
+                    approveTender();
+                  }}
+                >
+                  {missing.length
+                    ? text(language, "Publish anyway", "نشر على أي حال")
+                    : text(language, "Publish", "نشر")}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {showUpload && (
         <div className="modal-backdrop">
           <div className="upload-modal">
@@ -1198,7 +1713,7 @@ function App() {
                 <span className="eyebrow">
                   {text(language, "UPLOAD TENDER", "رفع العطاء")} · {activeCountry.flag} {activeCountry.name}
                 </span>
-                <h2>{text(language, "Upload tender image", "رفع صورة العطاء")}</h2>
+                <h2>{text(language, "Upload tender document", "رفع مستند العطاء")}</h2>
               </div>
               <button
                 className="close-button"
@@ -1218,26 +1733,26 @@ function App() {
             >
               <input
                 type="file"
-                accept="image/*"
+                accept="image/*,application/pdf,.pdf,.docx,.txt,text/plain"
                 multiple
                 onChange={handleInput}
               />
               <UploadCloud size={32} />
               <strong>
                 {files.length
-                  ? `${files.length} ${text(language, "image(s) ready", "صورة جاهزة")}`
-                  : text(language, "Drag and drop tender images here", "اسحب صور العطاءات وأفلتها هنا")}
+                  ? `${files.length} ${text(language, "file(s) ready", "ملف جاهز")}`
+                  : text(language, "Drag and drop tender files here", "اسحب ملفات العطاءات وأفلتها هنا")}
               </strong>
               <span>
-                {text(language, "Multiple tenders in one image will be separated into individual records.", "سيتم فصل العطاءات المتعددة في الصورة الواحدة إلى سجلات منفصلة.")}
+                {text(language, "Images, PDF, Word (.docx) or text. Multiple tenders in one file are split into individual records.", "صور، PDF، Word (.docx) أو نص. يتم فصل العطاءات المتعددة في الملف الواحد إلى سجلات منفصلة.")}
               </span>
               <em>Browse files</em>
             </label>
 
-            {uploadedImagePreviews.length > 0 && (
+            {uploadedImagePreviews.some(Boolean) && (
               <div className="upload-preview">
                 {uploadedImagePreviews.map((preview, index) => (
-                  <img key={preview} src={preview} alt={`Preview ${index + 1}`} />
+                  preview ? <img key={preview} src={preview} alt={`Preview ${index + 1}`} /> : null
                 ))}
               </div>
             )}
@@ -1322,6 +1837,22 @@ function App() {
           </div>
         </div>
       )}
+      {blockingNotice && (
+        <div className="modal-backdrop" onClick={() => setBlockingNotice(null)}>
+          <div className="summary-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="summary-badge" style={{ background: "#e7f3f1", color: "#2a6d6f" }}>
+              <CheckCircle2 size={34} />
+            </div>
+            <h2>{text(language, "Nothing new to import", "لا يوجد جديد للاستيراد")}</h2>
+            <p>{blockingNotice}</p>
+            <div className="summary-actions">
+              <button className="primary-button full-width" onClick={() => setBlockingNotice(null)}>
+                {text(language, "OK, got it", "حسناً، فهمت")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {extractionSummary && (
         <div className="modal-backdrop" onClick={() => setExtractionSummary(null)}>
           <div className="summary-modal" onClick={(e) => e.stopPropagation()}>
@@ -1337,9 +1868,17 @@ function App() {
             </div>
             <h2>{text(language, "Extraction complete", "اكتمل الاستخراج")}</h2>
             <p>
-              {language === "ar"
-                ? `تم استخراج ${extractionSummary.tenders} عطاء من ${extractionSummary.images} صورة وحفظها في قاعدة البيانات.`
-                : `${extractionSummary.tenders} tender${extractionSummary.tenders === 1 ? "" : "s"} extracted from ${extractionSummary.images} image${extractionSummary.images === 1 ? "" : "s"} and saved to the database.`}
+              {extractionSummary.via === "batch"
+                ? language === "ar"
+                  ? `تم استخراج ${extractionSummary.tenders} عطاء من قائمة الروابط وحفظها في قاعدة البيانات.`
+                  : `${extractionSummary.tenders} tender${extractionSummary.tenders === 1 ? "" : "s"} extracted from the link batch and saved to the database.`
+                : extractionSummary.via === "url"
+                  ? language === "ar"
+                    ? `تم استخراج ${extractionSummary.tenders} عطاء من الرابط وحفظها في قاعدة البيانات.`
+                    : `${extractionSummary.tenders} tender${extractionSummary.tenders === 1 ? "" : "s"} extracted from the link and saved to the database.`
+                  : language === "ar"
+                    ? `تم استخراج ${extractionSummary.tenders} عطاء من ${extractionSummary.images} صورة وحفظها في قاعدة البيانات.`
+                    : `${extractionSummary.tenders} tender${extractionSummary.tenders === 1 ? "" : "s"} extracted from ${extractionSummary.images} image${extractionSummary.images === 1 ? "" : "s"} and saved to the database.`}
             </p>
             <div className="summary-stats">
               <div className="summary-stat">
@@ -1348,9 +1887,17 @@ function App() {
                 <span>{text(language, "Tenders", "عطاءات")}</span>
               </div>
               <div className="summary-stat">
-                <ImageIcon size={18} />
-                <strong>{extractionSummary.images - extractionSummary.failed}</strong>
-                <span>{text(language, "Images read", "صور مقروءة")}</span>
+                {extractionSummary.via === "image" ? <ImageIcon size={18} /> : <Globe2 size={18} />}
+                <strong>
+                  {extractionSummary.via === "image"
+                    ? extractionSummary.images - extractionSummary.failed
+                    : extractionSummary.failed}
+                </strong>
+                <span>
+                  {extractionSummary.via === "image"
+                    ? text(language, "Images read", "صور مقروءة")
+                    : text(language, "Pages failed", "صفحات فشلت")}
+                </span>
               </div>
               <div className="summary-stat">
                 <Sparkles size={18} />
@@ -1361,9 +1908,27 @@ function App() {
             {extractionSummary.failed > 0 && (
               <div className="summary-warn">
                 <AlertCircle size={13} />
+                {extractionSummary.via === "image"
+                  ? language === "ar"
+                    ? `تعذّر قراءة ${extractionSummary.failed} صورة. أعد رفعها أو قصّها إلى أجزاء أصغر.`
+                    : `${extractionSummary.failed} image${extractionSummary.failed === 1 ? "" : "s"} could not be read — re-upload or split into smaller crops.`
+                  : language === "ar"
+                    ? `تعذّر فتح ${extractionSummary.failed} رابط.`
+                    : `${extractionSummary.failed} link${extractionSummary.failed === 1 ? "" : "s"} could not be opened.`}
+              </div>
+            )}
+            {extractionSummary.duplicates != null && extractionSummary.duplicates > 0 && (
+              <div className="summary-warn" style={{ borderColor: "#c7d9d6", background: "#f1f8f6", color: "#2a6d6f" }}>
+                <CheckCircle2 size={13} />
                 {language === "ar"
-                  ? `تعذّر قراءة ${extractionSummary.failed} صورة. أعد رفعها أو قصّها إلى أجزاء أصغر.`
-                  : `${extractionSummary.failed} image${extractionSummary.failed === 1 ? "" : "s"} could not be read — re-upload or split into smaller crops.`}
+                  ? `${extractionSummary.duplicates} عطاء تم سحبه سابقاً (نفس رقم العطاء) — تم تجاهله.`
+                  : `${extractionSummary.duplicates} tender${extractionSummary.duplicates === 1 ? "" : "s"} already pulled earlier (same tender number) — skipped.`}
+              </div>
+            )}
+            {extractionSummary.message && (
+              <div className="summary-warn" style={{ borderColor: "#c7d9d6", background: "#f1f8f6", color: "#2a6d6f" }}>
+                <CheckCircle2 size={13} />
+                {extractionSummary.message}
               </div>
             )}
             <div className="summary-actions">
@@ -1417,105 +1982,10 @@ function Field({ label, value }: { label: string; value: string }) {
     </div>
   );
 }
-function CountryPicker({
-  selected,
-  language,
-  onLanguageChange,
-  onSelect,
-}: {
-  selected: Country;
-  language: "en" | "ar";
-  onLanguageChange: (language: "en" | "ar") => void;
-  onSelect: (country: Country) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
 
-  // Close the region selector when clicking anywhere outside it.
-  useEffect(() => {
-    if (!open) return;
-    const handlePointer = (event: MouseEvent) => {
-      if (ref.current && !ref.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", handlePointer);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("mousedown", handlePointer);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [open]);
-
-  return (
-    <div className="country-picker" ref={ref}>
-      <button
-        className="country-picker-button"
-        onClick={() => setOpen((isOpen) => !isOpen)}
-        aria-expanded={open}
-        aria-label={text(language, "Select region and language", "اختيار المنطقة واللغة")}
-      >
-        <img
-          className="country-flag-image"
-          src={`https://flagcdn.com/24x18/${selected.code.toLowerCase()}.png`}
-          alt=""
-        />
-        <strong>{selected.name}</strong>
-        <span className="country-language">{language === "en" ? "ENGLISH" : "العربية"}</span>
-        <ChevronDown size={16} />
-      </button>
-      {open && (
-        <div className="country-picker-menu">
-          <div className="country-picker-title">
-            <Globe2 size={36} />
-            <div>
-              <strong>{text(language, "Select your region", "اختر المنطقة")}</strong>
-              <small>{text(language, "Choose country and preferred language", "اختر الدولة واللغة المفضلة")}</small>
-            </div>
-          </div>
-          <div className="country-picker-list">
-            {countries.map((country) => (
-              <button
-                key={country.code}
-                className={country.code === selected.code ? "selected" : ""}
-                onClick={() => {
-                  onSelect(country);
-                  setOpen(false);
-                }}
-              >
-                <img
-                  className="country-flag-image"
-                  src={`https://flagcdn.com/24x18/${country.code.toLowerCase()}.png`}
-                  alt=""
-                />
-                <span>{country.name}</span>
-                {country.code === selected.code && <Check size={16} />}
-              </button>
-            ))}
-          </div>
-          <div className="country-picker-languages">
-            <strong>{text(language, "Select Language", "اختيار اللغة")}</strong>
-            <button
-              className={language === "en" ? "selected" : ""}
-              onClick={() => onLanguageChange("en")}
-            >
-              English
-            </button>
-            <button
-              className={language === "ar" ? "selected" : ""}
-              onClick={() => onLanguageChange("ar")}
-              dir="rtl"
-            >
-              العربية
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+function Root() {
+  const [authed, setAuthed] = useState(() => !!getToken());
+  return authed ? <App /> : <Login onAuth={() => setAuthed(true)} />;
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(<Root />);

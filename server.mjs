@@ -5,6 +5,26 @@ import Anthropic from '@anthropic-ai/sdk';
 import sql from 'mssql/msnodesqlv8.js';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'node:crypto';
+import { extractTenderFromUrl } from './extract-url.mjs';
+import {
+  todayISO,
+  extractionPrompt,
+  parseTendersJson,
+  salvageTenderObjects,
+  rowKey,
+  normaliseTender,
+  IMAGE_TYPES,
+  DOCX_TYPE,
+  EXT_BY_TYPE,
+  sourceBlockFor,
+  resolveEntityId,
+  findDuplicateTender,
+  insertTender,
+  updateTender,
+  mapTenderRow,
+  ensureSchema,
+} from './lib/extraction.mjs';
 
 const app = express();
 const port = process.env.API_PORT || 3010; // vite proxies /api and /data here
@@ -18,9 +38,41 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
+// ── Auth ───────────────────────────────────────────────────────────────────
+// Temporary single-account gate. Swap for the TenderJo company DB / employee
+// admin accounts later — only /api/login, /api/logout and the middleware change.
+const ADMIN_USER = process.env.ADMIN_USER || 'admin';
+const ADMIN_PASS = process.env.ADMIN_PASS || 'tenderjo2026';
+const sessions = new Set(); // in-memory bearer tokens (cleared on restart)
+
+// Reject unauthenticated /api/* BEFORE the body parser runs, so anonymous
+// callers can't force a 50 MB parse.
+app.use('/api', (req, res, next) => {
+  if (req.method === 'OPTIONS' || req.path === '/login' || req.path === '/logout') return next();
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (sessions.has(token)) return next();
+  res.status(401).json({ error: 'Authentication required' });
+});
+
 app.use(express.json({ limit: '50mb' }));
 
-const upload = multer({ storage: multer.memoryStorage() });
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (username === ADMIN_USER && password === ADMIN_PASS) {
+    const token = crypto.randomUUID();
+    sessions.add(token);
+    return res.json({ token, user: username });
+  }
+  res.status(401).json({ error: 'Invalid username or password' });
+});
+
+app.post('/api/logout', (req, res) => {
+  sessions.delete((req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+  res.json({ ok: true });
+});
+
+// 20 MB/file — a base64 PDF must still fit Anthropic's 32 MB request limit.
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 const anthropic = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5';
 
@@ -34,20 +86,9 @@ let pool = null;
 async function getConnection() {
   if (pool) return pool;
   pool = await new sql.ConnectionPool(dbConfig).connect();
+  await ensureSchema(pool); // additive migrations for a pre-existing DB
   return pool;
 }
-
-// ── Reference lists (kept in sync with the frontend) ────────────────────────
-const TENDER_STATUSES = ['New', 'Retendering', 'Modified', 'Extended', 'Cancelled'];
-const NOTICE_TYPES = [
-  'عطاء', 'مناقصة', 'استدراج عروض اسعار', 'تأهيل مسبق', 'التعبير عن الاهتمام',
-  'اشعار معلومات مسبق', 'فرصة استثمارية', 'مزاد علني', 'طلب تقديم مقترح',
-  'اشعار نية الارساء', 'اشعار بالارساء', 'اشعار الالغاء', 'اشعار اختبار السوق',
-  'شراء خدمات', 'توقعات المشتريات', 'اشعار التوريد', 'طلب عرض سعر',
-  'طلب ابداء اهتمام', 'طلب تقديم تطبيقات',
-];
-
-const todayISO = () => new Date().toISOString().split('T')[0];
 
 // Ensure the data dir exists and expose it for attachments.
 const dataBaseDir = path.join(process.cwd(), 'data');
@@ -55,38 +96,7 @@ if (!fs.existsSync(dataBaseDir)) fs.mkdirSync(dataBaseDir, { recursive: true });
 app.use('/data', express.static(dataBaseDir));
 
 // ── Claude extraction ──────────────────────────────────────────────────────
-const extractionPrompt = (currentDate) => `You are extracting government/newspaper tender notices from an image.
-Output ONLY valid JSON, no prose, matching exactly:
-{
-  "tenders": [
-    {
-      "tenderNumber": "",
-      "tndrNameEn": "",
-      "tndrNameAr": "",
-      "publishDate": "${currentDate}",
-      "deadline": "",
-      "tenderPrice": "",
-      "tenderStatus": "New",
-      "noticeType": "",
-      "entity": "",
-      "descriptionEn": "",
-      "descriptionAr": "",
-      "bidBond": "",
-      "qualifications": "",
-      "submissionLocation": "",
-      "confidence": 0
-    }
-  ]
-}
-Rules:
-- Keep the original Arabic text for every *Ar field. Provide a clean professional English translation for every *En field.
-- "tenderStatus" MUST be one of: ${TENDER_STATUSES.join(', ')}. Default to "New" when unclear.
-- "noticeType" MUST be one of these Arabic values (pick the closest): ${NOTICE_TYPES.join(' | ')}. If none fits, use "عطاء".
-- "publishDate": if the image shows no publish/announcement date, use "${currentDate}". Use ISO YYYY-MM-DD when possible.
-- "confidence": integer 0-100, your confidence in the extraction of this row.
-- If the image is a table, every row is one tender object.
-- Keep "descriptionEn", "descriptionAr" and "qualifications" concise — at most ~180 characters each.
-- One object per distinct tender in the image. Return NOTHING except the JSON.`;
+// prompt / JSON recovery / normalisation / DB path live in ./lib/extraction.mjs
 
 // Retry transient Anthropic errors (rate limits / overload / network blips).
 async function callClaudeWithRetry(params, tries = 3) {
@@ -110,97 +120,13 @@ async function callClaudeWithRetry(params, tries = 3) {
   throw lastErr;
 }
 
-// Pull a { "tenders": [...] } object out of the model text, tolerating
-// ```json fences or leading/trailing prose.
-function parseTendersJson(text) {
-  if (!text || !text.trim()) return null;
-  let s = text.trim();
-  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) s = fence[1].trim();
-  const candidates = [s];
-  const first = s.indexOf('{');
-  const last = s.lastIndexOf('}');
-  if (first !== -1 && last > first) candidates.push(s.slice(first, last + 1));
-  for (const c of candidates) {
-    try {
-      const obj = JSON.parse(c);
-      if (obj && Array.isArray(obj.tenders)) return obj;
-    } catch { /* try next candidate */ }
-  }
-  return null;
-}
-
-function normaliseTender(t, currentDate) {
-  const status = TENDER_STATUSES.includes(t.tenderStatus) ? t.tenderStatus : 'New';
-  return {
-    tenderNumber: t.tenderNumber || '',
-    tndrNameEn: t.tndrNameEn || t.titleEn || '',
-    tndrNameAr: t.tndrNameAr || t.titleAr || '',
-    publishDate: (t.publishDate || '').trim() || currentDate,
-    deadline: t.deadline || t.submissionDeadline || '',
-    tenderPrice: t.tenderPrice || t.documentPrice || '',
-    tenderStatus: status,
-    noticeType: t.noticeType || t.procurementType || 'عطاء',
-    entity: t.entity || '',
-    entityName: t.entityName || t.entity || '',
-    descriptionEn: t.descriptionEn || '',
-    descriptionAr: t.descriptionAr || '',
-    bidBond: t.bidBond || '',
-    qualifications: t.qualifications || '',
-    submissionLocation: t.submissionLocation || '',
-    confidence: Number(t.confidence) || 0,
-  };
-}
-
-// A dedupe key for a tender row (used to merge continuation passes).
-function rowKey(r) {
-  return [
-    (r.tenderNumber || '').trim(),
-    (r.tndrNameAr || '').trim().slice(0, 40),
-    (r.tndrNameEn || '').trim().toLowerCase().slice(0, 40),
-  ].join('|');
-}
-
-// From possibly-truncated model text, pull every *fully closed* {...} object
-// that sits inside the "tenders" array. Lets us keep the rows that made it
-// through even when the response was cut off mid-JSON.
-function salvageTenderObjects(text) {
-  if (!text) return [];
-  const anchor = text.search(/"tenders"\s*:\s*\[/);
-  if (anchor === -1) return [];
-  let i = text.indexOf('[', anchor) + 1;
-  const n = text.length;
-  const out = [];
-  while (i < n) {
-    while (i < n && text[i] !== '{' && text[i] !== ']') i++;
-    if (i >= n || text[i] === ']') break;
-    const objStart = i;
-    let depth = 0, inStr = false, esc = false;
-    for (; i < n; i++) {
-      const ch = text[i];
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch === '\\') esc = true;
-        else if (ch === '"') inStr = false;
-      } else if (ch === '"') inStr = true;
-      else if (ch === '{') depth++;
-      else if (ch === '}') { depth--; if (depth === 0) { i++; break; } }
-    }
-    if (depth !== 0) break; // last object was cut off
-    try { out.push(JSON.parse(text.slice(objStart, i))); } catch { /* skip */ }
-  }
-  return out;
-}
-
-// Extract every tender from ONE image. Handles big tables by continuing the
-// request whenever the model runs out of output budget (stop_reason=max_tokens),
-// and salvages complete rows from a truncated tail.
+// Extract every tender from ONE file (image / PDF / document). Handles big tables
+// by continuing the request whenever the model runs out of output budget
+// (stop_reason=max_tokens), and salvages complete rows from a truncated tail.
 async function extractImageTenders(mediaType, buffer, currentDate, label) {
-  const imageBlock = {
-    type: 'image',
-    source: { type: 'base64', media_type: mediaType, data: buffer.toString('base64') },
-  };
+  const imageBlock = await sourceBlockFor(mediaType, buffer);
   const collected = [];
+  const seenKeys = new Set();
   let extra = '';
   const MAX_ROUNDS = 8;
 
@@ -228,7 +154,10 @@ async function extractImageTenders(mediaType, buffer, currentDate, label) {
     const before = collected.length;
     for (const row of batch || []) {
       const key = rowKey(row);
-      if (key !== '||' && !collected.some((r) => rowKey(r) === key)) collected.push(row);
+      if (key !== '||' && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        collected.push(row);
+      }
     }
 
     if (stop !== 'max_tokens') break;                 // model finished
@@ -253,14 +182,22 @@ async function extractImageTenders(mediaType, buffer, currentDate, label) {
 
 app.post('/api/extract-tenders', upload.array('images'), async (request, response) => {
   if (!request.files || request.files.length === 0)
-    return response.status(400).json({ error: 'No images uploaded' });
+    return response.status(400).json({ error: 'No files uploaded' });
 
-  const bad = request.files.find(
-    (f) => !['image/jpeg', 'image/png', 'image/webp'].includes(f.mimetype),
-  );
-  if (bad) return response.status(400).json({ error: 'Unsupported format. Use JPEG, PNG, or WEBP' });
+  const accepted = [...IMAGE_TYPES, 'application/pdf', DOCX_TYPE, 'text/plain'];
+  const bad = request.files.find((f) => !accepted.includes(f.mimetype));
+  if (bad)
+    return response.status(400).json({
+      error:
+        bad.mimetype === 'application/msword'
+          ? 'Old .doc files are not supported — save as PDF or .docx and re-upload'
+          : `Unsupported file "${bad.originalname}". Use an image (JPG/PNG/WEBP), PDF, .docx, or .txt`,
+    });
 
+  // `country` is used to build a filesystem path — must be a plain 2-letter code.
   const countryCode = (request.body.country || 'JO').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(countryCode))
+    return response.status(400).json({ error: 'country must be a 2-letter ISO code' });
   const sourceId = request.body.sourceId ? parseInt(request.body.sourceId, 10) : null;
   const currentDate = todayISO();
   const many = request.files.length > 1;
@@ -268,9 +205,9 @@ app.post('/api/extract-tenders', upload.array('images'), async (request, respons
   const countryDir = path.join(dataBaseDir, countryCode, 'tenders');
   fs.mkdirSync(countryDir, { recursive: true });
 
-  // Persist every image up front so nothing is lost even if extraction fails.
+  // Persist every file up front so nothing is lost even if extraction fails.
   const jobs = request.files.map((file, i) => {
-    const ext = file.mimetype === 'image/png' ? 'png' : file.mimetype === 'image/webp' ? 'webp' : 'jpg';
+    const ext = EXT_BY_TYPE[file.mimetype] || 'bin';
     const fileName = `${Date.now()}_${i}.${ext}`;
     fs.writeFileSync(path.join(countryDir, fileName), file.buffer);
     return { i, file, attachmentUrl: `/data/${countryCode}/tenders/${fileName}` };
@@ -316,6 +253,50 @@ app.post('/api/extract-tenders', upload.array('images'), async (request, respons
   return response.json({ tenders: allExtractedTenders, errors });
 });
 
+// Extract tenders from a portal URL (jafdop, university SharePoint pages, …).
+// Returns the same { tenders, errors } contract as /api/extract-tenders, so the
+// frontend reuses the review + save flow.
+app.post('/api/extract-tender-url', async (req, res) => {
+  const { url, country, sourceId, sinceDate } = req.body || {};
+  if (!url || !/^https?:\/\//i.test(url))
+    return res.status(400).json({ error: 'A valid http(s) tender URL is required' });
+  try {
+    const out = await extractTenderFromUrl(url, anthropic, CLAUDE_MODEL, {
+      fallbackCountry: country ? String(country).toUpperCase() : undefined,
+      sinceDate: sinceDate || undefined,
+    });
+    for (const t of out.tenders) {
+      if (country) t.country = String(country).toUpperCase();
+      if (sourceId) t.sourceId = parseInt(sourceId, 10);
+    }
+    // skipped (nothing new since sinceDate) is a normal 200 outcome, not an error.
+    res.status(out.tenders.length || out.skipped ? 200 : 502).json(out);
+  } catch (err) {
+    console.error('[extract-url] failed:', err);
+    res.status(500).json({ error: `URL extraction failed: ${err.message}` });
+  }
+});
+
+// Translate a single field (used by the "Translate → عربي" button on English-only tenders).
+app.post('/api/translate', async (req, res) => {
+  const { text: src, to } = req.body || {};
+  if (!src || !src.trim()) return res.json({ text: '' });
+  try {
+    const r = await callClaudeWithRetry({
+      model: CLAUDE_MODEL,
+      max_tokens: 1024,
+      system:
+        `Translate the user's text into ${to === 'en' ? 'clear professional English' : 'Modern Standard Arabic'}. ` +
+        'It is a government tender field. Reply with ONLY the translation — no quotes, no notes, no transliteration.',
+      messages: [{ role: 'user', content: src.slice(0, 4000) }],
+    });
+    res.json({ text: r.content.find((c) => c.type === 'text')?.text?.trim() || '' });
+  } catch (err) {
+    console.error('[translate] failed:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ── Reference data ─────────────────────────────────────────────────────────
 app.get('/api/entities', async (req, res) => {
   try {
@@ -356,42 +337,25 @@ app.get('/api/sources', async (req, res) => {
 });
 
 // ── Tenders ───────────────────────────────────────────────────────────────
-function mapTenderRow(r) {
-  return {
-    id: Number(r.id),
-    tenderNumber: r.tender_number || '',
-    tndrNameEn: r.tndr_name_en || '',
-    tndrNameAr: r.tndr_name_ar || '',
-    country: r.country_code || '',
-    categoryId: Number(r.category_id) || 0,
-    entityId: Number(r.entity_id) || 0,
-    entityName: r.entity_name || r.entity_name_en || '',
-    entityNameAr: r.entity_name_ar || '',
-    sourceId: Number(r.source_id) || 0,
-    sourceName: r.source_name_en || '',
-    sourceNameAr: r.source_name_ar || '',
-    publishDate: r.publish_date || '',
-    deadline: r.deadline || '',
-    tenderPrice: r.tender_price || '',
-    tenderStatus: r.tender_status || 'New',
-    noticeType: r.notice_type || '',
-    reviewState: r.review_state || 'Review',
-    attachment: r.attachment || '',
-    imageUrl: r.attachment || '',
-    confidence: r.confidence || 0,
-    bidBond: r.bid_bond || '',
-    qualifications: r.qualifications || '',
-    submissionLocation: r.submission_location || '',
-    descriptionEn: r.description_en || '',
-    descriptionAr: r.description_ar || '',
-    uploadedAt: r.uploaded_at,
-  };
-}
-
+// Optional filters keep the payload small as the table grows:
+//   ?country=JO   ?kind=images|url   ?reviewState=Review|Approved
+//   ?limit=N&offset=M  (paging; needs limit)
 app.get('/api/tenders', async (req, res) => {
   try {
+    const { country, kind, reviewState, limit, offset } = req.query;
     const conn = await getConnection();
-    const result = await conn.request().query(`
+    const request = conn.request();
+    const where = [];
+    if (country && /^[A-Za-z]{2}$/.test(country)) {
+      where.push('t.country_code = @country');
+      request.input('country', sql.NVarChar(10), String(country).toUpperCase());
+    }
+    if (kind === 'url') where.push("t.source_url <> ''");
+    else if (kind === 'images') where.push("t.source_url = ''");
+    if (reviewState === 'Approved') where.push("t.review_state = 'Approved'");
+    else if (reviewState === 'Review') where.push("t.review_state <> 'Approved'");
+
+    let q = `
       SELECT
         t.*,
         e.name_en AS entity_name_en,
@@ -401,8 +365,14 @@ app.get('/api/tenders', async (req, res) => {
       FROM tenders t
       LEFT JOIN entities e ON t.entity_id = e.id
       LEFT JOIN sources  s ON t.source_id = s.id
-      ORDER BY t.id ASC
-    `);
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY t.id ASC`;
+    if (limit) {
+      const lim = Math.max(1, Math.min(5000, parseInt(limit, 10) || 0));
+      const off = Math.max(0, parseInt(offset, 10) || 0);
+      q += ` OFFSET ${off} ROWS FETCH NEXT ${lim} ROWS ONLY`;
+    }
+    const result = await request.query(q);
     res.json(result.recordset.map(mapTenderRow));
   } catch (err) {
     console.error('Error fetching tenders', err);
@@ -410,47 +380,34 @@ app.get('/api/tenders', async (req, res) => {
   }
 });
 
-// Match a free-text entity name to an entities row within the same region,
-// creating the row when it is new, so tenders.entity_id is always populated.
-async function resolveEntityId(conn, name, region) {
-  const clean = (name || '').trim();
-  if (!clean) return 0;
-  const found = await conn.request()
-    .input('n', sql.NVarChar(300), clean)
-    .query('SELECT TOP 1 id FROM entities WHERE name_en = @n OR name_ar = @n ORDER BY id');
-  if (found.recordset.length) return Number(found.recordset[0].id);
-  const ins = await conn.request()
-    .input('en', sql.NVarChar(300), clean)
-    .input('ar', sql.NVarChar(300), clean)
-    .input('region', sql.NVarChar(10), region || 'JO')
-    .query('INSERT INTO entities (name_en, name_ar, region) OUTPUT INSERTED.id VALUES (@en, @ar, @region)');
-  return Number(ins.recordset[0].id);
-}
+// Bulk create — one transaction, per-row dedupe, returns [{id, duplicate}] in
+// the same order as the input. Replaces N sequential POST /api/tenders calls.
+app.post('/api/tenders/bulk', async (req, res) => {
+  const list = Array.isArray(req.body?.tenders) ? req.body.tenders : null;
+  if (!list) return res.status(400).json({ error: 'expected { tenders: [...] }' });
+  if (list.length > 500) return res.status(400).json({ error: 'at most 500 tenders per call' });
 
-function bindTender(request, t) {
-  return request
-    .input('tender_number', sql.NVarChar(100), t.tenderNumber || '')
-    .input('tndr_name_en', sql.NVarChar(500), t.tndrNameEn || '')
-    .input('tndr_name_ar', sql.NVarChar(500), t.tndrNameAr || '')
-    .input('country_code', sql.NVarChar(10), t.country || 'JO')
-    .input('category_id', sql.Int, Number(t.categoryId) || 0)
-    .input('entity_id', sql.Int, Number(t.entityId) || 0)
-    .input('entity_name', sql.NVarChar(300), t.entityName || '')
-    .input('source_id', sql.Int, Number(t.sourceId) || 0)
-    .input('publish_date', sql.NVarChar(50), (t.publishDate || '').trim() || todayISO())
-    .input('deadline', sql.NVarChar(50), t.deadline || '')
-    .input('tender_price', sql.NVarChar(100), t.tenderPrice || '')
-    .input('tender_status', sql.NVarChar(30), TENDER_STATUSES.includes(t.tenderStatus) ? t.tenderStatus : 'New')
-    .input('notice_type', sql.NVarChar(120), t.noticeType || '')
-    .input('review_state', sql.NVarChar(20), t.reviewState === 'Approved' ? 'Approved' : 'Review')
-    .input('attachment', sql.NVarChar(500), t.attachment || '')
-    .input('confidence', sql.Float, Number(t.confidence) || 0)
-    .input('bid_bond', sql.NVarChar(100), t.bidBond || '')
-    .input('qualifications', sql.NVarChar(sql.MAX), t.qualifications || '')
-    .input('submission_location', sql.NVarChar(500), t.submissionLocation || '')
-    .input('description_en', sql.NVarChar(sql.MAX), t.descriptionEn || '')
-    .input('description_ar', sql.NVarChar(sql.MAX), t.descriptionAr || '');
-}
+  const conn = await getConnection();
+  const tx = new sql.Transaction(conn);
+  await tx.begin();
+  try {
+    const results = [];
+    for (const t of list) {
+      if (!t.entityId && t.entityName && t.entityName.trim()) {
+        t.entityId = await resolveEntityId(tx, t.entityName, t.country);
+      }
+      const dupId = await findDuplicateTender(tx, t);
+      if (dupId) { results.push({ id: dupId, duplicate: true }); continue; }
+      results.push({ id: await insertTender(tx, t), duplicate: false });
+    }
+    await tx.commit();
+    res.status(201).json({ results });
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    console.error('Error bulk-saving tenders', err);
+    res.status(500).json({ error: 'Failed to save tenders', detail: err.message });
+  }
+});
 
 app.post('/api/tenders', async (req, res) => {
   try {
@@ -462,41 +419,25 @@ app.post('/api/tenders', async (req, res) => {
       t.entityId = await resolveEntityId(conn, t.entityName, t.country);
     }
 
+    // Update in place when the row still exists.
     if (t.id && Number.isInteger(Number(t.id))) {
       const check = await conn.request().input('id', sql.Int, Number(t.id))
         .query('SELECT id FROM tenders WHERE id = @id');
       if (check.recordset.length > 0) {
-        await bindTender(conn.request(), t)
-          .input('id', sql.Int, Number(t.id))
-          .query(`
-            UPDATE tenders SET
-              tender_number = @tender_number, tndr_name_en = @tndr_name_en, tndr_name_ar = @tndr_name_ar,
-              country_code = @country_code, category_id = @category_id, entity_id = @entity_id,
-              entity_name = @entity_name, source_id = @source_id, publish_date = @publish_date, deadline = @deadline,
-              tender_price = @tender_price, tender_status = @tender_status, notice_type = @notice_type,
-              review_state = @review_state, attachment = @attachment, confidence = @confidence,
-              bid_bond = @bid_bond, qualifications = @qualifications, submission_location = @submission_location,
-              description_en = @description_en, description_ar = @description_ar
-            WHERE id = @id
-          `);
+        await updateTender(conn, Number(t.id), t);
         return res.json({ id: Number(t.id), message: 'Tender updated successfully' });
       }
     }
 
-    const inserted = await bindTender(conn.request(), t).query(`
-      INSERT INTO tenders (
-        tender_number, tndr_name_en, tndr_name_ar, country_code, category_id, entity_id, entity_name, source_id,
-        publish_date, deadline, tender_price, tender_status, notice_type, review_state, attachment,
-        confidence, bid_bond, qualifications, submission_location, description_en, description_ar
-      )
-      OUTPUT INSERTED.id
-      VALUES (
-        @tender_number, @tndr_name_en, @tndr_name_ar, @country_code, @category_id, @entity_id, @entity_name, @source_id,
-        @publish_date, @deadline, @tender_price, @tender_status, @notice_type, @review_state, @attachment,
-        @confidence, @bid_bond, @qualifications, @submission_location, @description_en, @description_ar
-      )
-    `);
-    res.status(201).json({ id: Number(inserted.recordset[0].id), message: 'Tender created successfully' });
+    // Cross-run dedupe (creates only). A genuinely re-issued tender should be
+    // edited on its own row with tender_status set to "Retendering".
+    const dupId = await findDuplicateTender(conn, t);
+    if (dupId) {
+      return res.json({ id: dupId, duplicate: true, message: 'Tender already on file' });
+    }
+
+    const id = await insertTender(conn, t);
+    res.status(201).json({ id, message: 'Tender created successfully' });
   } catch (err) {
     console.error('Error saving tender', err);
     res.status(500).json({ error: 'Failed to save tender' });
@@ -533,6 +474,16 @@ app.post('/api/approve-tender', async (req, res) => {
   res.json({ ok: true });
 });
 
+// Turn multer's upload errors (e.g. file too large) into a clean JSON 400.
+app.use((err, req, res, next) => {
+  if (err && err.name === 'MulterError') {
+    const msg = err.code === 'LIMIT_FILE_SIZE' ? 'A file exceeds the 20 MB limit' : err.message;
+    return res.status(400).json({ error: msg });
+  }
+  next(err);
+});
+
 app.listen(port, () => {
   console.log(`TenderJo API listening on http://localhost:${port} (model: ${CLAUDE_MODEL})`);
+  console.log(`Login: ${ADMIN_USER} / ${ADMIN_PASS}  (override with ADMIN_USER / ADMIN_PASS in .env)`);
 });

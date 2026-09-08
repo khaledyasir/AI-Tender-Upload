@@ -53,6 +53,8 @@ new sql.ConnectionPool({ connectionString }).connect().then(async pool => {
             region   NVARCHAR(10)  NOT NULL DEFAULT ''   -- region as country code
         );
 
+        -- New columns added here must ALSO be added to ensureSchema() in
+        -- lib/extraction.mjs (the additive-migration path for existing DBs).
         CREATE TABLE tenders (
             id                   INT IDENTITY(1,1) PRIMARY KEY,
             tender_number        NVARCHAR(100) NOT NULL DEFAULT '',
@@ -70,6 +72,7 @@ new sql.ConnectionPool({ connectionString }).connect().then(async pool => {
             notice_type          NVARCHAR(120) NOT NULL DEFAULT '',
             review_state         NVARCHAR(20)  NOT NULL DEFAULT 'Review',   -- Review / Approved  (workflow only)
             attachment           NVARCHAR(500) NOT NULL DEFAULT '',
+            source_url           NVARCHAR(1000) NOT NULL DEFAULT '',       -- portal page a URL-extracted tender came from ('' = uploaded file)
             confidence           FLOAT NOT NULL DEFAULT 0,
             bid_bond             NVARCHAR(100) NOT NULL DEFAULT '',
             qualifications       NVARCHAR(MAX) NOT NULL DEFAULT '',
@@ -126,6 +129,11 @@ new sql.ConnectionPool({ connectionString }).connect().then(async pool => {
         (N'Al Ghad Newspaper', N'جريدة الغد', N'JO'),
         (N'Jordan Government Tenders Directorate', N'دائرة العطاءات الحكومية', N'JO'),
         (N'JoPACC Portal', N'المنصة الوطنية للمشتريات', N'JO'),
+        (N'JAF Directorate of Defense Procurement', N'مديرية المشتريات الدفاعية - القوات المسلحة الأردنية', N'JO'),
+        (N'Al al-Bayt University', N'جامعة آل البيت', N'JO'),
+        (N'University of Jordan', N'الجامعة الأردنية', N'JO'),
+        (N'Jordan University of Science and Technology', N'جامعة العلوم والتكنولوجيا الأردنية', N'JO'),
+        (N'Greater Amman Municipality', N'أمانة عمّان الكبرى', N'JO'),
         (N'Etimad Platform', N'منصة اعتماد', N'SA'),
         (N'Saudi Gazette', N'سعودي جازيت', N'SA'),
         (N'Okaz Newspaper', N'صحيفة عكاظ', N'SA'),

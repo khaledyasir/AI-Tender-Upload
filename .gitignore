@@ -19,4 +19,5 @@ Thumbs.db
 
 # local editor / agent config
 .claude/
+.claude-flow/
 .vscode/
