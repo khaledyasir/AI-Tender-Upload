@@ -27,12 +27,16 @@ npm run dev:all      # first run builds the DB + schema + demo data, then serves
 
 Then open the Vite URL it prints (http://localhost:5173) and sign in.
 
+`npm run dev:all` is the **development** setup (Vite with hot-reload on `:5173`
+proxying the API on `:3010`). For a machine that should just *run* the app, see
+**Running it on a server** below.
+
 ### Updating later
 
 ```bash
 git pull
 npm install          # only if dependencies changed
-npm run dev:all      # new columns/tables are migrated automatically on boot
+npm run dev:all      # (or: npm run build && npm start) — schema migrates on boot
 ```
 
 ### `.env`
@@ -62,12 +66,65 @@ identity source later.
 
 | command | what |
 |---|---|
-| `npm run dev:all` | frontend + API together (creates/migrates the DB on boot) |
+| `npm run dev:all` | dev: Vite + API, hot-reload (creates/migrates the DB on boot) |
+| `npm run build` | `tsc` + `vite build` → `dist/` |
+| `npm start` | production: one process serving the built UI **and** the API on `API_PORT` |
 | `npm test` | `node --test` — unit tests for the extraction parsers / URL helpers |
-| `npm run build` | `tsc` + production `vite build` |
 | `npm run scrape` | run the scheduled scraper once (`node scrape-job.mjs` — see below) |
+| `npm run db:import <file.json>` | load real sources/entities (`--replace` to wipe demo rows first) |
 | `npm run db:check` | print schema + row counts (run in a UTF-8 console for Arabic) |
 | `npm run db:setup` | **destructive** — drop every table and rebuild empty + demo data |
+
+## Running it on a server
+
+For a machine that keeps the site up (a company Windows box, the boss's PC), skip
+`dev:all`:
+
+```bash
+npm install
+# edit .env — CLAUDE_API_KEY, and DB_* if SQL Server isn't local Windows-auth
+npm run build          # compiles the UI into dist/
+npm start              # serves UI + API on one port (http://<machine>:3010)
+```
+
+**Keep it running / start on boot** — pick one:
+
+- **PM2** (simplest): `npm i -g pm2 && pm2 start server.mjs --name tenderjo && pm2 save`,
+  then `pm2 startup` (Linux) or `npm i -g pm2-installer` (Windows service).
+- **NSSM**: wrap `node server.mjs` as a Windows service.
+- **Task Scheduler**: a "at log on" task running `npm start` in the project dir.
+
+For other people on the LAN to reach it, open the port in Windows Firewall. The
+login gate is fine for an internal network but is **not** hardened for the public
+internet — put it behind a reverse proxy + real auth before exposing it.
+
+### The database on the target machine
+
+The app **creates `TenderJoDB`, all tables and demo reference rows itself** on
+first run — you only need a reachable SQL Server:
+
+- **Own PC / local SQL Server** — install SQL Server Express + ODBC Driver 17,
+  leave `.env` DB_* at defaults.
+- **A company DB server** — set `DB_SERVER`, `DB_USER`, `DB_PASSWORD`. The login
+  needs the `dbcreator` role for the first run, or ask the DBA to pre-create an
+  empty `TenderJoDB` and grant `db_owner` on it.
+- **Linux / Docker** — the current driver (`msnodesqlv8`) is Windows-only; on
+  Linux switch `mssql` to its `tedious` driver (a ~10-line change in `lib/db.mjs`).
+
+Backups are SQL Server's job (SSMS "Back Up Database" / `sqlcmd`). Also back up
+the `data/` folder — it holds uploaded images/PDFs and isn't in git.
+
+### Loading real sources, entities and categories
+
+The demo rows are Jordan/Saudi/UAE placeholders. Replace them:
+
+- **Sources & entities** — put the real lists in a JSON file
+  (see `reference-data.example.json` for the shape) and run
+  `npm run db:import your-file.json --replace`.
+- **Categories** — the full TenderJo taxonomy (28 parents + 261 sub-categories)
+  is already loaded, from `lib/category-tree.json`. That same file feeds the
+  dashboard's category picker, so to change the taxonomy edit **only that file**
+  and restart — the DB tops itself up on boot.
 
 ## How extraction works
 
@@ -122,8 +179,9 @@ first run pays for every changed page; later runs only pay for pages that moved.
 ## Database
 
 `lib/schema.mjs` holds the whole schema as one **idempotent** batch (guarded
-`CREATE` / `ALTER`), and `lib/reference-data.mjs` the demo rows. `lib/db.mjs`
-applies both on first connect — so a fresh machine needs no setup step, and a
+`CREATE` / `ALTER`); `lib/reference-data.mjs` builds the `categories` seed from
+`lib/category-tree.json` (topping up any missing id) plus demo sources/entities.
+`lib/db.mjs` applies both on first connect — so a fresh machine needs no setup step, and a
 new column added to `SCHEMA_SQL` migrates itself on the next boot. `npm run
 db:setup` only drops-and-rebuilds. `snake_case` everywhere.
 
@@ -155,7 +213,8 @@ index.html               Vite entry
 
 lib/db.mjs               DB connection — env config, auto-create DB, self-healing pool
 lib/schema.mjs           idempotent schema (the single source of truth) + DROP
-lib/reference-data.mjs   demo categories / sources / entities
+lib/reference-data.mjs   builds the categories seed from category-tree.json; demo sources/entities
+lib/category-tree.json   the TenderJo taxonomy — feeds BOTH the DB seed and the UI picker
 lib/extraction.mjs       prompt, JSON recovery, normalisation, tender DB read/write, diffTender
 
 src/                     React + Vite dashboard
@@ -163,10 +222,12 @@ src/                     React + Vite dashboard
 
 scripts/
   postinstall.mjs        writes .env, downloads Chromium (runs after npm install)
+  import-reference.mjs    npm run db:import — load real sources/entities
   setup-schedule.ps1     registers the twice-a-day Windows task
   run-scrape.cmd         wrapper the task runs (logs to scrape-job.log)
   check-db.mjs           npm run db:check
   bulk-process.mjs       dev helper: run ./tables/*.jpg through the pipeline
 
-test/                    node:test unit tests
+reference-data.example.json   shape for npm run db:import
+test/                         node:test unit tests
 ```

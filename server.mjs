@@ -88,6 +88,13 @@ const dataBaseDir = path.join(process.cwd(), 'data');
 if (!fs.existsSync(dataBaseDir)) fs.mkdirSync(dataBaseDir, { recursive: true });
 app.use('/data', express.static(dataBaseDir));
 
+// Production: if the frontend has been built (`npm run build`), serve it from
+// this same process so the whole app is one port. In dev this folder doesn't
+// exist and Vite serves the UI + proxies /api and /data here instead.
+const distDir = path.join(process.cwd(), 'dist');
+const serveBuiltUI = fs.existsSync(path.join(distDir, 'index.html'));
+if (serveBuiltUI) app.use(express.static(distDir));
+
 // ── Claude extraction ──────────────────────────────────────────────────────
 // prompt / JSON recovery / normalisation / DB path live in ./lib/extraction.mjs
 
@@ -717,7 +724,15 @@ app.use((err, req, res, next) => {
   next(err);
 });
 
+// Production SPA fallback: any non-API, non-data GET returns the built index.html
+// so client-side routing / a hard refresh works. Registered last so it never
+// shadows a real route.
+if (serveBuiltUI) {
+  app.get(/^\/(?!api\/|data\/).*/, (req, res) => res.sendFile(path.join(distDir, 'index.html')));
+}
+
 app.listen(port, () => {
-  console.log(`TenderJo API listening on http://localhost:${port} (model: ${CLAUDE_MODEL})`);
+  const where = serveBuiltUI ? `app + API on http://localhost:${port}` : `API on http://localhost:${port}`;
+  console.log(`TenderJo ${where} (model: ${CLAUDE_MODEL})`);
   console.log(`Login: ${ADMIN_USER} / ${ADMIN_PASS}  (override with ADMIN_USER / ADMIN_PASS in .env)`);
 });

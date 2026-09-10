@@ -1,0 +1,12 @@
+{
+  "_comment": "Real sources + entities to load with:  npm run db:import reference-data.example.json   (add --replace to wipe the demo rows first). Categories are NOT here — edit lib/category-tree.json.",
+  "sources": [
+    { "name_en": "Libya Public Procurement Board", "name_ar": "مجلس المناقصات العامة", "region": "LY" },
+    { "name_en": "National Oil Corporation", "name_ar": "المؤسسة الوطنية للنفط", "region": "LY" },
+    { "name_en": "Libyan Cement Company", "name_ar": "الشركة الليبية للأسمنت", "region": "LY" }
+  ],
+  "entities": [
+    { "name_en": "Ministry of Health", "name_ar": "وزارة الصحة", "region": "LY" },
+    { "name_en": "General Electricity Company of Libya", "name_ar": "الشركة العامة للكهرباء", "region": "LY" }
+  ]
+}
