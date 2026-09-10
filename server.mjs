@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
 import { extractTenderFromUrl } from './extract-url.mjs';
+import { getPool as getConnection } from './lib/db.mjs';
 import {
   todayISO,
   extractionPrompt,
@@ -23,8 +24,12 @@ import {
   insertTender,
   updateTender,
   mapTenderRow,
-  ensureSchema,
 } from './lib/extraction.mjs';
+
+// A stray rejection or a background error (e.g. a dropped DB socket) should be
+// logged, not silently kill a local, long-running tool.
+process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
+process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
 
 const app = express();
 const port = process.env.API_PORT || 3010; // vite proxies /api and /data here
@@ -76,19 +81,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 
 const anthropic = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5';
 
-const dbConfig = {
-  connectionString:
-    'Driver={ODBC Driver 17 for SQL Server};Server=localhost;Database=TenderJoDB;Trusted_Connection=yes;',
-  requestTimeout: 60000,
-};
-
-let pool = null;
-async function getConnection() {
-  if (pool) return pool;
-  pool = await new sql.ConnectionPool(dbConfig).connect();
-  await ensureSchema(pool); // additive migrations for a pre-existing DB
-  return pool;
-}
+// DB connection + schema/seed bootstrap live in ./lib/db.mjs (getConnection).
 
 // Ensure the data dir exists and expose it for attachments.
 const dataBaseDir = path.join(process.cwd(), 'data');
@@ -333,6 +326,247 @@ app.get('/api/sources', async (req, res) => {
   } catch (err) {
     console.error('Error fetching sources', err);
     res.status(500).json({ error: 'Failed to fetch sources' });
+  }
+});
+
+// ── Watchlists ────────────────────────────────────────────────────────────
+// Saved sets of portal URLs the scheduled scraper (scrape-job.mjs, Sequence B)
+// re-visits. CRUD only here; the job reads `active` lists and writes scrape_runs.
+const WATCHLIST_URL_CAP = 3000; // per list; split a country across several lists
+
+function cleanUrlList(input) {
+  const parts = Array.isArray(input) ? input : String(input || '').split(/\r?\n/);
+  const seen = new Set();
+  const out = [];
+  for (const raw of parts) {
+    const u = String(raw || '').trim();
+    if (!/^https?:\/\//i.test(u) || seen.has(u)) continue;
+    seen.add(u);
+    out.push(u);
+    if (out.length >= WATCHLIST_URL_CAP) break;
+  }
+  return out;
+}
+
+const isRealDate = (d) => d && new Date(d).getFullYear() > 1901;
+
+function mapWatchlistRow(r) {
+  let urls = [];
+  try { urls = JSON.parse(r.urls || '[]'); } catch { urls = []; }
+  return {
+    id: Number(r.id),
+    name: r.name || '',
+    country: r.country_code || '',
+    urls,
+    active: !!r.active,
+    lastRunAt: isRealDate(r.last_run_at) ? r.last_run_at : null,
+    createdAt: r.created_at,
+  };
+}
+
+app.get('/api/watchlists', async (req, res) => {
+  try {
+    const conn = await getConnection();
+    const rq = conn.request();
+    let q = 'SELECT * FROM watchlists';
+    if (/^[A-Za-z]{2}$/.test(req.query.country || '')) {
+      q += ' WHERE country_code = @c';
+      rq.input('c', sql.NVarChar(10), String(req.query.country).toUpperCase());
+    }
+    const r = await rq.query(q + ' ORDER BY id');
+    res.json(r.recordset.map(mapWatchlistRow));
+  } catch (err) {
+    console.error('Error fetching watchlists', err);
+    res.status(500).json({ error: 'Failed to fetch watchlists' });
+  }
+});
+
+app.post('/api/watchlists', async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    const country = String(req.body?.country || '').toUpperCase();
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    const urls = cleanUrlList(req.body?.urls);
+    const conn = await getConnection();
+    const r = await conn.request()
+      .input('name', sql.NVarChar(200), name)
+      .input('c', sql.NVarChar(10), country)
+      .input('u', sql.NVarChar(sql.MAX), JSON.stringify(urls))
+      .input('a', sql.Bit, req.body?.active === false ? 0 : 1)
+      .query('INSERT INTO watchlists (name, country_code, urls, active) OUTPUT INSERTED.id VALUES (@name, @c, @u, @a)');
+    res.status(201).json({ id: Number(r.recordset[0].id), urls: urls.length });
+  } catch (err) {
+    console.error('Error creating watchlist', err);
+    res.status(500).json({ error: 'Failed to create watchlist' });
+  }
+});
+
+// Add one or many URLs to a country's scheduled links. Body: { country, url }
+// or { country, urls: [...] }. Targets the country's first active list (else the
+// oldest), creating "<CC> links" if there is none. Used by the Scheduled tab's
+// "Add links" form and the URL extractor's "add this page" button.
+app.post('/api/watchlists/append', async (req, res) => {
+  try {
+    const country = String(req.body?.country || '').toUpperCase();
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    const incoming = cleanUrlList(req.body?.urls != null ? req.body.urls : req.body?.url);
+    if (!incoming.length) return res.status(400).json({ error: 'no valid http(s) URL provided' });
+    const conn = await getConnection();
+    const row = (await conn.request().input('c', sql.NVarChar(10), country)
+      .query('SELECT TOP 1 * FROM watchlists WHERE country_code = @c ORDER BY active DESC, id ASC')).recordset[0];
+    let existing = [];
+    if (row) { try { existing = JSON.parse(row.urls || '[]'); } catch { existing = []; } }
+    const have = new Set(existing);
+    const fresh = incoming.filter((u) => !have.has(u));
+    const merged = [...existing, ...fresh].slice(0, WATCHLIST_URL_CAP);
+    let id, name;
+    if (!row) {
+      name = `${country} links`;
+      const ins = await conn.request()
+        .input('name', sql.NVarChar(200), name)
+        .input('c', sql.NVarChar(10), country)
+        .input('u', sql.NVarChar(sql.MAX), JSON.stringify(merged))
+        .query('INSERT INTO watchlists (name, country_code, urls) OUTPUT INSERTED.id VALUES (@name, @c, @u)');
+      id = Number(ins.recordset[0].id);
+    } else {
+      id = Number(row.id);
+      name = row.name;
+      if (fresh.length) {
+        await conn.request().input('id', sql.Int, id)
+          .input('u', sql.NVarChar(sql.MAX), JSON.stringify(merged))
+          .query('UPDATE watchlists SET urls = @u WHERE id = @id');
+      }
+    }
+    res.json({
+      watchlistId: id, name,
+      added: fresh.length,
+      duplicates: incoming.length - fresh.length,
+      total: merged.length,
+    });
+  } catch (err) {
+    console.error('Error appending to watchlist', err);
+    res.status(500).json({ error: 'Failed to update watchlist' });
+  }
+});
+
+// Remove one URL from whichever of a country's lists holds it.
+app.post('/api/watchlists/remove-url', async (req, res) => {
+  try {
+    const country = String(req.body?.country || '').toUpperCase();
+    const url = String(req.body?.url || '').trim();
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    if (!url) return res.status(400).json({ error: 'url is required' });
+    const conn = await getConnection();
+    const rows = (await conn.request().input('c', sql.NVarChar(10), country)
+      .query('SELECT id, urls FROM watchlists WHERE country_code = @c')).recordset;
+    let removed = 0;
+    for (const r of rows) {
+      let urls = [];
+      try { urls = JSON.parse(r.urls || '[]'); } catch { urls = []; }
+      const next = urls.filter((u) => u !== url);
+      if (next.length !== urls.length) {
+        removed += urls.length - next.length;
+        await conn.request().input('id', sql.Int, r.id)
+          .input('u', sql.NVarChar(sql.MAX), JSON.stringify(next))
+          .query('UPDATE watchlists SET urls = @u WHERE id = @id');
+      }
+    }
+    res.json({ removed });
+  } catch (err) {
+    console.error('Error removing watchlist url', err);
+    res.status(500).json({ error: 'Failed to update watchlist' });
+  }
+});
+
+// Turn scheduled scraping on/off for a whole country at once.
+app.post('/api/watchlists/set-active', async (req, res) => {
+  try {
+    const country = String(req.body?.country || '').toUpperCase();
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    const active = req.body?.active ? 1 : 0;
+    const conn = await getConnection();
+    const r = await conn.request()
+      .input('c', sql.NVarChar(10), country)
+      .input('a', sql.Bit, active)
+      .query('UPDATE watchlists SET active = @a WHERE country_code = @c');
+    res.json({ active: !!active, updated: r.rowsAffected?.[0] || 0 });
+  } catch (err) {
+    console.error('Error toggling watchlists', err);
+    res.status(500).json({ error: 'Failed to update watchlist' });
+  }
+});
+
+app.put('/api/watchlists/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+    const conn = await getConnection();
+    const rq = conn.request().input('id', sql.Int, id);
+    const sets = [];
+    if (req.body?.name != null) { sets.push('name = @name'); rq.input('name', sql.NVarChar(200), String(req.body.name).trim()); }
+    if (req.body?.country != null) {
+      const c = String(req.body.country).toUpperCase();
+      if (!/^[A-Z]{2}$/.test(c)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+      sets.push('country_code = @c'); rq.input('c', sql.NVarChar(10), c);
+    }
+    if (req.body?.urls != null) { sets.push('urls = @u'); rq.input('u', sql.NVarChar(sql.MAX), JSON.stringify(cleanUrlList(req.body.urls))); }
+    if (req.body?.active != null) { sets.push('active = @a'); rq.input('a', sql.Bit, req.body.active ? 1 : 0); }
+    if (!sets.length) return res.status(400).json({ error: 'nothing to update' });
+    await rq.query(`UPDATE watchlists SET ${sets.join(', ')} WHERE id = @id`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error updating watchlist', err);
+    res.status(500).json({ error: 'Failed to update watchlist' });
+  }
+});
+
+app.delete('/api/watchlists/:id', async (req, res) => {
+  try {
+    const conn = await getConnection();
+    await conn.request().input('id', sql.Int, parseInt(req.params.id, 10))
+      .query('DELETE FROM watchlists WHERE id = @id');
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error deleting watchlist', err);
+    res.status(500).json({ error: 'Failed to delete watchlist' });
+  }
+});
+
+app.get('/api/scrape-runs', async (req, res) => {
+  try {
+    const limit = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 20));
+    const conn = await getConnection();
+    const rq = conn.request().input('n', sql.Int, limit);
+    let where = '';
+    if (/^[A-Za-z]{2}$/.test(req.query.country || '')) {
+      where = ' WHERE country_code = @c';
+      rq.input('c', sql.NVarChar(10), String(req.query.country).toUpperCase());
+    }
+    const r = await rq.query(`SELECT TOP (@n) * FROM scrape_runs${where} ORDER BY id DESC`);
+    res.json(r.recordset.map((row) => {
+      let errors = [];
+      try { errors = JSON.parse(row.errors || '[]'); } catch { errors = []; }
+      const running = !isRealDate(row.finished_at);
+      return {
+        id: Number(row.id),
+        watchlistId: Number(row.watchlist_id),
+        watchlistName: row.watchlist_name || '',
+        startedAt: row.started_at,
+        finishedAt: running ? null : row.finished_at,
+        running,
+        linksTotal: Number(row.links_total),
+        linksDone: Number(row.links_done),
+        newCount: Number(row.new_count),
+        updatedCount: Number(row.updated_count),
+        skippedCount: Number(row.skipped_count),
+        failedCount: Number(row.failed_count),
+        errors,
+      };
+    }));
+  } catch (err) {
+    console.error('Error fetching scrape runs', err);
+    res.status(500).json({ error: 'Failed to fetch scrape runs' });
   }
 });
 

@@ -10,6 +10,8 @@ dist/
 
 # runtime-generated tender images / uploads
 data/
+# dev-only input folder for scripts/bulk-process.mjs
+tables/
 
 # logs & OS cruft
 *.log

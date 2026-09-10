@@ -4,6 +4,7 @@ import fssync from 'fs';
 import path from 'path';
 import Anthropic from '@anthropic-ai/sdk';
 import sql from 'mssql/msnodesqlv8.js';
+import { getPool } from '../lib/db.mjs';
 import {
   extractionPrompt,
   parseTendersJson,
@@ -12,8 +13,7 @@ import {
   resolveEntityId,
   insertTender,
   todayISO,
-  ensureSchema,
-} from './lib/extraction.mjs';
+} from '../lib/extraction.mjs';
 
 /*
  * Dev helper: run every image in ./tables through Claude and insert the
@@ -25,10 +25,6 @@ import {
 const COUNTRY = (process.env.BULK_COUNTRY || 'JO').toUpperCase();
 const anthropic = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5';
-const dbConfig = {
-  connectionString:
-    'Driver={ODBC Driver 17 for SQL Server};Server=localhost;Database=TenderJoDB;Trusted_Connection=yes;',
-};
 
 async function processImage(imagePath, pool, sourceId) {
   const buffer = await fs.readFile(imagePath);
@@ -67,8 +63,7 @@ async function processImage(imagePath, pool, sourceId) {
 }
 
 async function main() {
-  const pool = await new sql.ConnectionPool(dbConfig).connect();
-  await ensureSchema(pool);
+  const pool = await getPool();
   const src = await pool.request().input('region', sql.NVarChar(10), COUNTRY)
     .query('SELECT TOP 1 id FROM sources WHERE region = @region ORDER BY id');
   const sourceId = src.recordset[0]?.id ?? 0;

@@ -10,6 +10,7 @@
 
 import { chromium } from 'playwright';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { promises as dns } from 'node:dns';
 
 // ── SSRF guard ────────────────────────────────────────────────────────────
@@ -329,7 +330,7 @@ export async function extractTenderFromUrl(
   url,
   anthropic,
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
-  { maxDetailPages = 25, fallbackCountry, sinceDate } = {},
+  { maxDetailPages = 25, fallbackCountry, sinceDate, priorHash, onRootHash } = {},
 ) {
   const errors = [];
   let root;
@@ -340,6 +341,16 @@ export async function extractTenderFromUrl(
     root = await renderPage(url, { sort: true, scroll: true });
   } catch (err) {
     return { tenders: [], errors: [{ url, error: `Could not load page: ${err.message}` }] };
+  }
+
+  // Content fingerprint of the rendered listing text. A scheduled re-scrape
+  // passes the last run's hash as `priorHash`; if the page reads the same we
+  // return here WITHOUT calling Claude — this is what keeps a 1000-link nightly
+  // sweep cheap when most portals published nothing.
+  const rootHash = crypto.createHash('sha256').update(root.text || '').digest('hex');
+  if (typeof onRootHash === 'function') onRootHash(rootHash);
+  if (priorHash && priorHash === rootHash) {
+    return { tenders: [], errors: [], unchanged: true, message: 'Page text unchanged since last visit — skipped.' };
   }
 
   // Always parse the page we were handed.

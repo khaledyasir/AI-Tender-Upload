@@ -6,6 +6,7 @@ import {
   normaliseTender,
   rowKey,
   IMG_PATH_RE,
+  diffTender,
 } from '../lib/extraction.mjs';
 
 test('parseTendersJson: plain object', () => {
@@ -91,4 +92,45 @@ test('IMG_PATH_RE: local image yes, pdf/doc/external no', () => {
   assert.ok(!IMG_PATH_RE.test('/data/JO/tenders/x.pdf'));
   assert.ok(!IMG_PATH_RE.test('/data/JO/tenders/x.docx'));
   assert.ok(!IMG_PATH_RE.test('https://portal.example/file.jpg'));
+});
+
+test('diffTender: identical → no change', () => {
+  const a = { deadline: '2026-10-01', tenderPrice: '25 JOD', noticeType: 'مناقصة' };
+  assert.deepEqual(diffTender(a, { ...a }), { changed: false });
+});
+
+test('diffTender: later deadline → Extended', () => {
+  const r = diffTender(
+    { deadline: '2026-10-01', tenderPrice: '25 JOD', noticeType: 'مناقصة' },
+    { deadline: '2026-10-15', tenderPrice: '25 JOD', noticeType: 'مناقصة' },
+  );
+  assert.equal(r.changed, true);
+  assert.equal(r.status, 'Extended');
+  assert.deepEqual(r.fields, ['deadline']);
+});
+
+test('diffTender: price change → Modified', () => {
+  const r = diffTender(
+    { deadline: '2026-10-01', tenderPrice: '25 JOD' },
+    { deadline: '2026-10-01', tenderPrice: '40 JOD' },
+  );
+  assert.equal(r.status, 'Modified');
+  assert.deepEqual(r.fields, ['tenderPrice']);
+});
+
+test('diffTender: cancellation notice → Cancelled even with no field diff', () => {
+  const r = diffTender(
+    { deadline: '2026-10-01', noticeType: 'مناقصة' },
+    { deadline: '2026-10-01', noticeType: 'اشعار الالغاء' },
+  );
+  assert.equal(r.changed, true);
+  assert.equal(r.status, 'Cancelled');
+});
+
+test('diffTender: blank incoming fields are ignored', () => {
+  const r = diffTender(
+    { deadline: '2026-10-01', tenderPrice: '25 JOD', noticeType: 'مناقصة' },
+    { deadline: '', tenderPrice: '', noticeType: '' },
+  );
+  assert.deepEqual(r, { changed: false });
 });

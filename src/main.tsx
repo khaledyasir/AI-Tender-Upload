@@ -38,6 +38,7 @@ import { CategoryTreeSelect, getCategoryLabel } from "./CategoryTreeSelect";
 import { clearToken, getToken } from "./auth";
 import { CountryPicker } from "./CountryPicker";
 import { Login } from "./Login";
+import { Scheduled } from "./Scheduled";
 import {
   Country,
   Category,
@@ -120,7 +121,7 @@ function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState(0);
   const [showUpload, setShowUpload] = useState(false);
-  const [ingestMode, setIngestMode] = useState<"images" | "url">("images");
+  const [ingestMode, setIngestMode] = useState<"images" | "url" | "scheduled">("images");
   const [tenderUrl, setTenderUrl] = useState("");
   const [urlBusy, setUrlBusy] = useState(false);
   const [urlError, setUrlError] = useState("");
@@ -146,8 +147,10 @@ function App() {
       via?: "image" | "url" | "batch";
       duplicates?: number; // already-in-DB tenders skipped this run
       message?: string; // e.g. "3 new · skipped 5 older…"
+      sourceUrl?: string; // the URL just imported — offer to add it to the watchlist
     } | null
   >(null);
+  const [watchAdd, setWatchAdd] = useState<"" | "adding" | "done" | "exists" | "err">("");
   // "Nothing new" outcome — a modal the user must dismiss so they don't just
   // hit Extract again.
   const [blockingNotice, setBlockingNotice] = useState<string | null>(null);
@@ -456,11 +459,12 @@ function App() {
 
   const importFromUrl = async () => {
     if (!tenderUrl.trim() || !sourceId) return;
+    const importedUrl = tenderUrl.trim();
     setUrlBusy(true);
     setUrlError("");
     setUrlNotice("");
     try {
-      const out = await extractOneUrl(tenderUrl.trim());
+      const out = await extractOneUrl(importedUrl);
       if (out.skipped) {
         setBlockingNotice(out.skipped);
         return;
@@ -492,6 +496,7 @@ function App() {
       setTenders(freshList.map(completeTender));
       setTenderTab("review");
       setTenderUrl("");
+      setWatchAdd("");
       setExtractionSummary({
         tenders: rows.length,
         images: 0,
@@ -500,6 +505,7 @@ function App() {
         via: "url",
         duplicates: duplicates + serverDupes,
         message: out.note,
+        sourceUrl: importedUrl,
       });
     } catch (err) {
       setUrlError(err instanceof Error ? err.message : "Unknown error");
@@ -822,6 +828,12 @@ function App() {
             <Globe2 size={15} /> {text(language, "URL", "رابط")}
           </button>
           <button
+            className={ingestMode === "scheduled" ? "active" : ""}
+            onClick={() => setIngestMode("scheduled")}
+          >
+            <CalendarDays size={15} /> {text(language, "Scheduled", "المجدولة")}
+          </button>
+          <button
             className="topbar-signout"
             title={text(language, "Sign out", "تسجيل الخروج")}
             onClick={async () => {
@@ -841,6 +853,9 @@ function App() {
 
       <div className="page-layout">
         <main className="main-content">
+          {ingestMode === "scheduled" ? (
+            <Scheduled language={language} country={countryCode} />
+          ) : (
           <div className="content-wrap">
             <section className="hero">
               <div>
@@ -1296,6 +1311,7 @@ function App() {
               </div>
             </section>
           </div>
+          )}
         </main>
       </div>
       {/* Processing Overlay — image upload (has %) or URL extraction (indeterminate) */}
@@ -1929,6 +1945,43 @@ function App() {
               <div className="summary-warn" style={{ borderColor: "#c7d9d6", background: "#f1f8f6", color: "#2a6d6f" }}>
                 <CheckCircle2 size={13} />
                 {extractionSummary.message}
+              </div>
+            )}
+            {extractionSummary.via === "url" && extractionSummary.sourceUrl && (
+              <div className="summary-watch">
+                <button
+                  className="ghost-button"
+                  disabled={watchAdd === "adding" || watchAdd === "done" || watchAdd === "exists"}
+                  onClick={async () => {
+                    setWatchAdd("adding");
+                    try {
+                      const res = await fetch("/api/watchlists/append", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ country: countryCode, url: extractionSummary.sourceUrl }),
+                      });
+                      const d = (await res.json().catch(() => ({}))) as { added?: number };
+                      setWatchAdd(!res.ok ? "err" : d.added ? "done" : "exists");
+                    } catch {
+                      setWatchAdd("err");
+                    }
+                  }}
+                >
+                  <List size={14} />
+                  {watchAdd === "done"
+                    ? text(language, `Added to ${countryCode} scheduled links`, `أُضيف إلى روابط ${countryCode} المجدولة`)
+                    : watchAdd === "exists"
+                      ? text(language, "Already scheduled", "مجدول بالفعل")
+                      : watchAdd === "err"
+                        ? text(language, "Could not add — use the Scheduled tab", "تعذّرت الإضافة — استخدم تبويب المجدولة")
+                        : watchAdd === "adding"
+                          ? text(language, "Adding…", "جارٍ الإضافة…")
+                          : text(
+                              language,
+                              `Add this page to ${countryCode} scheduled links`,
+                              `أضف هذه الصفحة إلى روابط ${countryCode} المجدولة`,
+                            )}
+                </button>
               </div>
             )}
             <div className="summary-actions">
