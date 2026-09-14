@@ -1,6 +1,6 @@
 import { FormEvent, useState } from "react";
 import { AlertCircle, Lock } from "lucide-react";
-import { setToken } from "./auth";
+import { setToken, setUser } from "./auth";
 
 export function Login({ onAuth }: { onAuth: () => void }) {
   const [username, setUsername] = useState("");
@@ -20,9 +20,10 @@ export function Login({ onAuth }: { onAuth: () => void }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: username.trim(), password }),
       });
-      const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { token?: string; user?: string; error?: string };
       if (!res.ok || !data.token) throw new Error(data.error || "Invalid username or password");
       setToken(data.token, remember);
+      setUser(data.user || username.trim(), remember);
       onAuth();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");

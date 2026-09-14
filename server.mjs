@@ -6,6 +6,7 @@ import sql from 'mssql/msnodesqlv8.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { extractTenderFromUrl } from './extract-url.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
 import {
@@ -540,6 +541,28 @@ app.delete('/api/watchlists/:id', async (req, res) => {
   }
 });
 
+// Manual trigger for the scheduled scraper ("Run Now" in the Scheduled tab).
+// Spawns the same scrape-job.mjs the Windows Task Scheduler runs, detached, so
+// the HTTP request returns immediately — progress shows up via the existing
+// scrape_runs polling. scrape-job.mjs's own "already running" guard still
+// applies, so double-clicking Run Now is harmless.
+app.post('/api/scrape-runs/run-now', async (req, res) => {
+  const country = String(req.body?.country || '').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  try {
+    const child = spawn(process.execPath, ['scrape-job.mjs', '--country', country], {
+      cwd: process.cwd(),
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    res.json({ started: true });
+  } catch (err) {
+    console.error('Error starting scrape run', err);
+    res.status(500).json({ error: 'Failed to start the scrape' });
+  }
+});
+
 app.get('/api/scrape-runs', async (req, res) => {
   try {
     const limit = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 20));
@@ -648,6 +671,24 @@ app.post('/api/tenders/bulk', async (req, res) => {
     console.error('Error bulk-saving tenders', err);
     res.status(500).json({ error: 'Failed to save tenders', detail: err.message });
   }
+});
+
+// Supplementary attachments (PDF/PNG/JPG) added in the review modal — separate
+// from the auto-extracted `attachment` image/doc, stored as a list on the tender.
+const ATTACHMENT_TYPES = [...IMAGE_TYPES, 'application/pdf'];
+app.post('/api/upload-attachment', upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+  if (!ATTACHMENT_TYPES.includes(req.file.mimetype))
+    return res.status(400).json({ error: 'Use an image (JPG/PNG/WEBP) or PDF' });
+  const countryCode = (req.body.country || 'JO').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(countryCode))
+    return res.status(400).json({ error: 'country must be a 2-letter ISO code' });
+  const dir = path.join(dataBaseDir, countryCode, 'attachments');
+  fs.mkdirSync(dir, { recursive: true });
+  const ext = EXT_BY_TYPE[req.file.mimetype] || 'bin';
+  const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(dir, fileName), req.file.buffer);
+  res.json({ url: `/data/${countryCode}/attachments/${fileName}`, name: req.file.originalname });
 });
 
 app.post('/api/tenders', async (req, res) => {

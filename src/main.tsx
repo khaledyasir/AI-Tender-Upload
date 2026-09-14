@@ -30,13 +30,16 @@ import {
   FileStack,
   FileText,
   Sparkles,
-  LogOut,
   Lock,
+  Paperclip,
 } from "lucide-react";
 import "./styles.css";
 import { CategoryTreeSelect, getCategoryLabel } from "./CategoryTreeSelect";
-import { clearToken, getToken } from "./auth";
+import { clearToken, getToken, getUser, getAvatar, setAvatar } from "./auth";
+import { loadDraft, saveDraft, clearDraft } from "./drafts";
 import { CountryPicker } from "./CountryPicker";
+import { ProfileMenu } from "./ProfileMenu";
+import { Profile } from "./Profile";
 import { Login } from "./Login";
 import { Scheduled } from "./Scheduled";
 import {
@@ -121,7 +124,18 @@ function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState(0);
   const [showUpload, setShowUpload] = useState(false);
-  const [ingestMode, setIngestMode] = useState<"images" | "url" | "scheduled">("images");
+  const [ingestMode, setIngestMode] = useState<"images" | "url" | "scheduled" | "profile">("images");
+  const username = getUser();
+  const [avatarUrl, setAvatarUrl] = useState(() => getAvatar());
+  const signOut = async () => {
+    try {
+      await fetch("/api/logout", { method: "POST" });
+    } catch {
+      /* ignore */
+    }
+    clearToken();
+    location.reload();
+  };
   const [tenderUrl, setTenderUrl] = useState("");
   const [urlBusy, setUrlBusy] = useState(false);
   const [urlError, setUrlError] = useState("");
@@ -157,6 +171,42 @@ function App() {
   const [tenderEdits, setTenderEdits] = useState<Record<number, Partial<Tender>>>({});
   const [publishWarn, setPublishWarn] = useState(false); // missing-fields confirm dialog open
   const [translating, setTranslating] = useState(false);
+  const [focusFieldKey, setFocusFieldKey] = useState<string | null>(null); // jump target from the missing-fields dialog
+  const [attachBusy, setAttachBusy] = useState(false);
+  const [attachError, setAttachError] = useState("");
+  const [attachDrag, setAttachDrag] = useState(false);
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const [viewActiveIndex, setViewActiveIndex] = useState(0); // which doc/image the modal viewer shows
+  useEffect(() => setViewActiveIndex(0), [selected.id]);
+
+  // Restore an unsaved draft the moment a tender enters edit mode (crash/refresh
+  // recovery). Only when the modal is still on the same row.
+  useEffect(() => {
+    if (editingTenderId == null || selected.id !== editingTenderId) return;
+    const draft = loadDraft(editingTenderId);
+    if (draft && Object.keys(draft).length) {
+      setTenderEdits((prev) => ({ ...prev, [editingTenderId]: { ...prev[editingTenderId], ...draft } }));
+      setSelected((prev) => ({ ...prev, ...draft }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingTenderId]);
+
+  // Mirror in-progress edits to localStorage as they happen.
+  useEffect(() => {
+    if (editingTenderId == null) return;
+    const edits = tenderEdits[editingTenderId];
+    if (edits && Object.keys(edits).length) saveDraft(editingTenderId, edits);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingTenderId, tenderEdits]);
+
+  // "Go back & edit" / clicking a missing field jumps straight to that input.
+  useEffect(() => {
+    if (!focusFieldKey || editingTenderId == null) return;
+    const el = document.querySelector<HTMLElement>(`[data-field="${focusFieldKey}"]`);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    el?.focus();
+    setFocusFieldKey(null);
+  }, [focusFieldKey, editingTenderId]);
   const activeCountry =
     countries.find((country) => country.code === countryCode) ?? countries[0];
   const brandName = activeCountry.code === "JO"
@@ -662,11 +712,13 @@ function App() {
     URL.revokeObjectURL(link.href);
   };
 
-  const updateTender = (id: number, field: string, value: string) => {
+  const updateTender = (id: number, field: string, value: string | string[]) => {
     const numericFields = ["categoryId", "entityId", "sourceId", "confidence"];
-    const nextValue = numericFields.includes(field)
-      ? Number(value) || 0
-      : value;
+    const nextValue = Array.isArray(value)
+      ? value
+      : numericFields.includes(field)
+        ? Number(value) || 0
+        : value;
     setTenderEdits((prev) => ({
       ...prev,
       [id]: { ...(prev[id] || {}), [field]: nextValue },
@@ -694,6 +746,7 @@ function App() {
       });
       const saved = (await res.json().catch(() => ({}))) as { id?: number };
       if (saved.id && !updatedTender.id) updatedTender.id = Number(saved.id);
+      if (res.ok) clearDraft(id); // only drop the local safety-net once the DB confirms it
     } catch (err) {
       console.error("Failed to save to DB:", err);
     }
@@ -791,6 +844,66 @@ function App() {
     }
   };
 
+  // Upload one or more supplementary attachments (PDF/PNG/JPG) for the tender
+  // currently open in the review modal, appending each URL to attachmentUrls.
+  const uploadAttachments = async (fileList: FileList | File[]) => {
+    const list = Array.from(fileList).filter(
+      (f) => /^image\/(jpeg|png|webp|gif)$/.test(f.type) || f.type === "application/pdf",
+    );
+    if (!list.length) {
+      setAttachError(text(language, "Use an image (JPG/PNG/WEBP) or PDF", "استخدم صورة (JPG/PNG/WEBP) أو PDF"));
+      return;
+    }
+    setAttachBusy(true);
+    setAttachError("");
+    try {
+      const urls: string[] = [];
+      for (const file of list) {
+        const body = new FormData();
+        body.append("file", file);
+        body.append("country", selected.country || countryCode);
+        const res = await fetch("/api/upload-attachment", { method: "POST", body });
+        const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+        if (!res.ok || !data.url) throw new Error(data.error || `HTTP ${res.status}`);
+        urls.push(data.url);
+      }
+      updateTender(selected.id, "attachmentUrls", [...(selected.attachmentUrls ?? []), ...urls]);
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : text(language, "Upload failed", "فشل الرفع"));
+    } finally {
+      setAttachBusy(false);
+    }
+  };
+  const removeAttachment = (url: string) => {
+    updateTender(selected.id, "attachmentUrls", (selected.attachmentUrls ?? []).filter((u) => u !== url));
+  };
+
+  // Keyboard-first review: Esc closes the detail modal, Ctrl/Cmd+Enter publishes.
+  // Drafts are autosaved (see the effects above), so Esc mid-edit loses nothing.
+  useEffect(() => {
+    if (!showDetailModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (publishWarn) { setPublishWarn(false); return; }
+        setShowDetailModal(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        const missing = missingFieldsFor(selected);
+        if (missing.length) setPublishWarn(true);
+        else approveTender();
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "u") {
+        e.preventDefault();
+        attachInputRef.current?.click();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showDetailModal, publishWarn, selected]);
+
   return (
     <div
       className={`app-shell ${files.length ? "has-upload" : ""}`}
@@ -805,14 +918,6 @@ function App() {
             onError={(e) => { e.currentTarget.style.display = "none"; }}
           />
           <strong>{brandName}</strong>
-        </div>
-        <div className="topbar-center">
-          <CountryPicker
-            selected={activeCountry}
-            language={language}
-            onLanguageChange={setLanguage}
-            onSelect={(country) => setCountryCode(country.code)}
-          />
         </div>
         <nav className="topbar-nav">
           <button
@@ -833,28 +938,40 @@ function App() {
           >
             <CalendarDays size={15} /> {text(language, "Scheduled", "المجدولة")}
           </button>
-          <button
-            className="topbar-signout"
-            title={text(language, "Sign out", "تسجيل الخروج")}
-            onClick={async () => {
-              try {
-                await fetch("/api/logout", { method: "POST" });
-              } catch {
-                /* ignore */
-              }
-              clearToken();
-              location.reload();
-            }}
-          >
-            <LogOut size={15} /> {text(language, "Sign out", "خروج")}
-          </button>
         </nav>
+        <div className="topbar-center">
+          <CountryPicker
+            selected={activeCountry}
+            language={language}
+            onLanguageChange={setLanguage}
+            onSelect={(country) => setCountryCode(country.code)}
+          />
+          <ProfileMenu
+            language={language}
+            username={username}
+            avatarUrl={avatarUrl}
+            onOpenProfile={() => setIngestMode("profile")}
+            onSignOut={signOut}
+          />
+        </div>
       </header>
 
       <div className="page-layout">
         <main className="main-content">
           {ingestMode === "scheduled" ? (
             <Scheduled language={language} country={countryCode} />
+          ) : ingestMode === "profile" ? (
+            <Profile
+              language={language}
+              username={username}
+              avatarUrl={avatarUrl}
+              country={activeCountry}
+              onAvatarChange={(url) => {
+                setAvatar(url);
+                setAvatarUrl(url);
+              }}
+              onSignOut={signOut}
+            />
           ) : (
           <div className="content-wrap">
             <section className="hero">
@@ -1235,6 +1352,41 @@ function App() {
                                 {tender.sourceName || sourceLabel(tender.sourceId) || "—"}
                               </span>
                               <div className="row-actions">
+                                {(() => {
+                                  const primaryDoc = tender.imageUrl || tender.attachment || tender.attachmentUrls?.[0] || "";
+                                  const docCount = (tender.imageUrl || tender.attachment ? 1 : 0) + (tender.attachmentUrls?.length || 0);
+                                  return (
+                                    <>
+                                      {primaryDoc && (
+                                        <button
+                                          className="row-action row-action--icon"
+                                          aria-label={text(language, "View document", "عرض المستند")}
+                                          title={text(language, "View document", "عرض المستند")}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            window.open(primaryDoc, "_blank", "noopener");
+                                          }}
+                                        >
+                                          <FileText size={15} />
+                                          {docCount > 1 && <span className="row-action-badge">{docCount}</span>}
+                                        </button>
+                                      )}
+                                      {tender.sourceUrl && (
+                                        <button
+                                          className="row-action row-action--icon"
+                                          aria-label={text(language, "View source link", "عرض رابط المصدر")}
+                                          title={text(language, "View source link", "عرض رابط المصدر")}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            window.open(tender.sourceUrl, "_blank", "noopener");
+                                          }}
+                                        >
+                                          <Globe2 size={15} />
+                                        </button>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                                 <button
                                   className="row-action"
                                   aria-label={text(language, "View tender in edit mode", "عرض العطاء وتعديله")}
@@ -1392,48 +1544,81 @@ function App() {
                   ].filter((u): u is string => !!u && u !== imgSrc),
                 ),
               );
+              type ViewKind = "image" | "pdf" | "other";
+              const viewItems: { url: string; kind: ViewKind; label: string }[] = [];
+              if (imgSrc) viewItems.push({ url: imgSrc, kind: "image", label: text(language, "Source image", "الصورة المصدر") });
+              docLinks.forEach((u, i) => {
+                viewItems.push({
+                  url: u,
+                  kind: /\.pdf(\?|#|$)/i.test(u) ? "pdf" : "other",
+                  label: u.startsWith("/data/")
+                    ? u.split("/").pop() || text(language, "Attached file", "ملف مرفق")
+                    : `${text(language, "Spec document", "وثيقة المواصفات")}${docLinks.length > 1 ? " " + (i + 1) : ""}`,
+                });
+              });
+              const active = viewItems[Math.min(viewActiveIndex, Math.max(0, viewItems.length - 1))];
+              const hasToolbar = viewItems.length > 0 || !!selected.sourceUrl;
+
               return (
-                <div
-                  className={`modal-image ${imgSrc ? "clickable" : ""}`}
-                  onClick={() => imgSrc && setFullScreenImage(imgSrc)}
-                  role={imgSrc ? "button" : undefined}
-                  tabIndex={imgSrc ? 0 : -1}
-                  title={imgSrc ? "View full image" : undefined}
-                  onKeyDown={(event) => {
-                    if (imgSrc && (event.key === "Enter" || event.key === " ")) setFullScreenImage(imgSrc);
-                  }}
-                >
-                  {imgSrc ? (
-                    <>
-                      <img src={imgSrc} alt="Tender source" />
-                      <span className="image-watermark">{brandName}</span>
-                      <span className="image-view-hint">{text(language, "Click to view full image", "اضغط لعرض الصورة كاملة")}</span>
-                    </>
-                  ) : docLinks.length || selected.sourceUrl ? (
-                    <div className="modal-doc-links" onClick={(e) => e.stopPropagation()}>
-                      <FileText size={30} />
-                      <span>
-                        {selected.sourceUrl
-                          ? text(language, "Extracted from a portal link", "مستخرج من رابط بوابة")
-                          : text(language, "Uploaded document — no image", "مستند مرفوع — لا توجد صورة")}
-                      </span>
-                      {docLinks.map((u, i) => (
-                        <a key={u} href={u} target="_blank" rel="noreferrer" className="doc-link">
-                          <Download size={13} />{" "}
-                          {u.startsWith("/data/")
-                            ? text(language, "Open uploaded file", "فتح الملف المرفوع")
-                            : `${text(language, "Spec document", "وثيقة المواصفات")}${docLinks.length > 1 ? " " + (i + 1) : ""}`}
-                        </a>
-                      ))}
-                      {selected.sourceUrl && (
-                        <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="doc-link doc-link--muted">
-                          <Globe2 size={13} /> {text(language, "Open source page", "فتح صفحة المصدر")}
-                        </a>
+                <div className={`modal-image ${hasToolbar ? "has-viewer" : ""}`}>
+                  {hasToolbar && (
+                    <div className="viewer-toolbar" onClick={(e) => e.stopPropagation()}>
+                      <div className="viewer-quicklinks">
+                        {active && (
+                          <a href={active.url} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open in a new tab", "فتح في تبويب جديد")}>
+                            <Download size={13} /> {text(language, "Open document", "فتح المستند")}
+                          </a>
+                        )}
+                        {selected.sourceUrl && (
+                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="viewer-quicklink viewer-quicklink--muted" title={text(language, "Open the source page", "فتح صفحة المصدر")}>
+                            <Globe2 size={13} /> {text(language, "Source page", "صفحة المصدر")}
+                          </a>
+                        )}
+                      </div>
+                      {viewItems.length > 1 && (
+                        <select
+                          className="viewer-select"
+                          value={viewItems.indexOf(active)}
+                          onChange={(e) => setViewActiveIndex(Number(e.target.value))}
+                        >
+                          {viewItems.map((item, i) => (
+                            <option key={item.url} value={i}>{item.label}</option>
+                          ))}
+                        </select>
                       )}
                     </div>
-                  ) : (
-                    <FileImage size={42} aria-label="No source image" />
                   )}
+                  <div
+                    className={`viewer-stage ${active?.kind === "image" ? "clickable" : ""}`}
+                    onClick={() => active?.kind === "image" && setFullScreenImage(active.url)}
+                    role={active?.kind === "image" ? "button" : undefined}
+                    tabIndex={active?.kind === "image" ? 0 : -1}
+                    title={active?.kind === "image" ? "View full image" : undefined}
+                    onKeyDown={(event) => {
+                      if (active?.kind === "image" && (event.key === "Enter" || event.key === " ")) setFullScreenImage(active.url);
+                    }}
+                  >
+                    {!active ? (
+                      <FileImage size={42} aria-label="No source image" />
+                    ) : active.kind === "image" ? (
+                      <>
+                        <img src={active.url} alt="Tender source" />
+                        <span className="image-watermark">{brandName}</span>
+                        <span className="image-view-hint">{text(language, "Click to view full image", "اضغط لعرض الصورة كاملة")}</span>
+                      </>
+                    ) : active.kind === "pdf" ? (
+                      <iframe
+                        className="modal-pdf-frame"
+                        src={active.url}
+                        title={text(language, "Attached document", "المستند المرفق")}
+                      />
+                    ) : (
+                      <div className="viewer-unsupported">
+                        <FileText size={30} />
+                        <span>{text(language, "No inline preview for this file — open it above.", "لا تتوفر معاينة لهذا الملف — افتحه من الأعلى.")}</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               );
             })()}
@@ -1459,7 +1644,7 @@ function App() {
                   <>
                     <div className="edit-field">
                       <label>{text(language, "Tender number", "رقم العطاء")}</label>
-                      <input type="text" value={selected.tenderNumber} onChange={(e) => updateTender(selected.id, "tenderNumber", e.target.value)} />
+                      <input data-field="tenderNumber" type="text" value={selected.tenderNumber} onChange={(e) => updateTender(selected.id, "tenderNumber", e.target.value)} />
                     </div>
                     <div className="edit-field">
                       <label>{text(language, "Tender status", "حالة العطاء")}</label>
@@ -1483,11 +1668,11 @@ function App() {
                           </>
                         )}
                       </label>
-                      <input type="text" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
+                      <input data-field="tndrNameEn" type="text" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
                     </div>
                     <div className="edit-field edit-field-wide" dir="rtl">
                       <label>اسم العطاء (عربي)</label>
-                      <input type="text" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
+                      <input data-field="tndrNameAr" type="text" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
                     </div>
                     <div className={`edit-field${!selected.entityName?.trim() ? " edit-field-warn" : ""}`}>
                       <label>
@@ -1501,7 +1686,7 @@ function App() {
                           </>
                         )}
                       </label>
-                      <input type="text" list="entities-list" value={selected.entityName} onChange={(e) => updateTender(selected.id, "entityName", e.target.value)} />
+                      <input data-field="entityName" type="text" list="entities-list" value={selected.entityName} onChange={(e) => updateTender(selected.id, "entityName", e.target.value)} />
                       <datalist id="entities-list">
                         {entities.map((en) => (
                           <option key={en.id} value={language === "ar" ? en.name_ar : en.name_en} />
@@ -1519,8 +1704,8 @@ function App() {
                       </select>
                     </div>
                     <div className="edit-field"><label>{text(language, "Publish date", "تاريخ النشر")}</label><input type="text" value={selected.publishDate} onChange={(e) => updateTender(selected.id, "publishDate", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Deadline", "الموعد النهائي")}</label><input type="text" value={selected.deadline} onChange={(e) => updateTender(selected.id, "deadline", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Tender price", "سعر العطاء")}</label><input type="text" value={selected.tenderPrice} onChange={(e) => updateTender(selected.id, "tenderPrice", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Deadline", "الموعد النهائي")}</label><input data-field="deadline" type="text" value={selected.deadline} onChange={(e) => updateTender(selected.id, "deadline", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Tender price", "سعر العطاء")}</label><input data-field="tenderPrice" type="text" value={selected.tenderPrice} onChange={(e) => updateTender(selected.id, "tenderPrice", e.target.value)} /></div>
                     <div className="edit-field">
                       <label>{text(language, "Source", "المصدر")}</label>
                       <select value={selected.sourceId ? String(selected.sourceId) : "0"} onChange={(e) => updateTender(selected.id, "sourceId", e.target.value)}>
@@ -1544,8 +1729,8 @@ function App() {
                     <div className="edit-field"><label>{text(language, "Bid bond", "كفالة العطاء")}</label><input type="text" value={selected.bidBond ?? ""} onChange={(e) => updateTender(selected.id, "bidBond", e.target.value)} /></div>
                     <div className="edit-field"><label>{text(language, "Submission location", "مكان التقديم")}</label><input type="text" value={selected.submissionLocation ?? ""} onChange={(e) => updateTender(selected.id, "submissionLocation", e.target.value)} /></div>
                     <div className="edit-field edit-field-wide"><label>{text(language, "Qualifications", "المؤهلات المطلوبة")}</label><textarea value={selected.qualifications ?? ""} onChange={(e) => updateTender(selected.id, "qualifications", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide"><label>{text(language, "Description (English)", "الوصف (إنجليزي)")}</label><textarea value={selected.descriptionEn ?? ""} onChange={(e) => updateTender(selected.id, "descriptionEn", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide" dir="rtl"><label>الوصف (عربي)</label><textarea value={selected.descriptionAr ?? ""} onChange={(e) => updateTender(selected.id, "descriptionAr", e.target.value)} /></div>
+                    <div className="edit-field edit-field-wide"><label>{text(language, "Description (English)", "الوصف (إنجليزي)")}</label><textarea data-field="descriptionEn" value={selected.descriptionEn ?? ""} onChange={(e) => updateTender(selected.id, "descriptionEn", e.target.value)} /></div>
+                    <div className="edit-field edit-field-wide" dir="rtl"><label>الوصف (عربي)</label><textarea data-field="descriptionAr" value={selected.descriptionAr ?? ""} onChange={(e) => updateTender(selected.id, "descriptionAr", e.target.value)} /></div>
                   </>
                 ) : (
                   <>
@@ -1599,6 +1784,53 @@ function App() {
                     <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
                   </>
                 )}
+              </div>
+
+              {/* Supplementary attachments — separate from the auto-extracted
+                  source image/doc above. Drag files in, or Ctrl+U. */}
+              <div
+                className={`attach-zone${attachDrag ? " attach-zone--over" : ""}`}
+                onDragOver={(e) => { e.preventDefault(); setAttachDrag(true); }}
+                onDragLeave={() => setAttachDrag(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setAttachDrag(false);
+                  if (e.dataTransfer.files.length) uploadAttachments(e.dataTransfer.files);
+                }}
+              >
+                <div className="attach-zone-head">
+                  <Paperclip size={13} />
+                  <span>{text(language, "Attachments", "المرفقات")}</span>
+                  <button type="button" className="attach-add" onClick={() => attachInputRef.current?.click()} disabled={attachBusy}>
+                    {attachBusy ? <Loader size={12} className="spin" /> : <FilePlus2 size={12} />}
+                    {text(language, "Add file", "إضافة ملف")}
+                  </button>
+                  <input
+                    ref={attachInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+                    multiple
+                    hidden
+                    onChange={(e) => { if (e.target.files?.length) uploadAttachments(e.target.files); e.target.value = ""; }}
+                  />
+                </div>
+                {(selected.attachmentUrls ?? []).length > 0 ? (
+                  <ul className="attach-chips">
+                    {(selected.attachmentUrls ?? []).map((u) => (
+                      <li key={u} className="attach-chip">
+                        <a href={u} target="_blank" rel="noreferrer" dir="ltr">{u.split("/").pop()}</a>
+                        <button type="button" onClick={() => removeAttachment(u)} title={text(language, "Remove", "إزالة")}>
+                          <X size={11} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="attach-hint">
+                    {text(language, "Drop PDF/PNG/JPG files here, or press Ctrl+U", "أفلت ملفات PDF أو PNG أو JPG هنا، أو اضغط Ctrl+U")}
+                  </p>
+                )}
+                {attachError && <p className="attach-error">{attachError}</p>}
               </div>
 
               {selected.confidence > 0 && (
@@ -1683,7 +1915,17 @@ function App() {
                 <ul className="warn-field-list">
                   {missing.map((f) => (
                     <li key={f.key}>
-                      <span>{text(language, f.en, f.ar)}</span>
+                      <button
+                        type="button"
+                        className="warn-field-jump"
+                        onClick={() => {
+                          setPublishWarn(false);
+                          setFocusFieldKey(String(f.key));
+                          setEditingTenderId(selected.id);
+                        }}
+                      >
+                        {text(language, f.en, f.ar)}
+                      </button>
                       <button
                         type="button"
                         className="field-waive"
@@ -1700,6 +1942,7 @@ function App() {
                   className="primary-button full-width"
                   onClick={() => {
                     setPublishWarn(false);
+                    setFocusFieldKey(missing[0] ? String(missing[0].key) : null);
                     setEditingTenderId(selected.id);
                   }}
                 >

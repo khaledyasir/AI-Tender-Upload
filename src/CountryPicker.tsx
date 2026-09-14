@@ -43,7 +43,8 @@ export function CountryPicker({
       >
         <img
           className="country-flag-image"
-          src={`https://flagcdn.com/24x18/${selected.code.toLowerCase()}.png`}
+          src={`/flags/${selected.code.toLowerCase()}.svg`}
+          onError={(e) => { e.currentTarget.src = "/flags/global.svg"; }}
           alt=""
         />
         <strong>{selected.name}</strong>
@@ -71,7 +72,8 @@ export function CountryPicker({
               >
                 <img
                   className="country-flag-image"
-                  src={`https://flagcdn.com/24x18/${country.code.toLowerCase()}.png`}
+                  src={`/flags/${country.code.toLowerCase()}.svg`}
+                  onError={(e) => { e.currentTarget.src = "/flags/global.svg"; }}
                   alt=""
                 />
                 <span>{country.name}</span>

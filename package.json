@@ -34,6 +34,8 @@
     "vite": "^8.2.2"
   },
   "devDependencies": {
+    "@playwright/mcp": "^0.0.80",
+    "@playwright/test": "^1.63.0",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
     "typescript": "^7.0.2"

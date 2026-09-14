@@ -850,6 +850,8 @@ body {
   transition: border-color .14s var(--tj-ease), background .14s var(--tj-ease), color .14s var(--tj-ease);
 }
 .row-action:hover { border-color: var(--tj-teal); background: var(--tj-teal-tint); }
+.row-action--icon { position: relative; width: 30px; min-width: 30px; padding: 0; }
+.row-action-badge { position: absolute; top: -6px; inset-inline-end: -6px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 999px; background: var(--tj-teal-strong, #145f65); color: #fff; font-size: 9px; font-weight: 800; line-height: 15px; text-align: center; }
 
 .empty-state { padding: 60px 30px; color: var(--tj-ink-mute); font-size: 12px; line-height: 1.6; }
 
@@ -1067,13 +1069,6 @@ body {
   .topbar-nav { grid-row: 1; grid-column: 2; justify-self: end; }
 }
 
-/* ── URL-tender detail: spec-doc links instead of an image ────────────── */
-.modal-doc-links { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 20px; text-align: center; color: #5a7779; }
-.modal-doc-links > span { font-size: 11px; color: #7c9698; }
-.modal-doc-links .doc-link { display: inline-flex; align-items: center; gap: 6px; padding: 8px 13px; border: 1px solid #bcd7d3; border-radius: 5px; background: #f4fbfa; color: var(--teal); font-size: 11px; font-weight: 700; text-decoration: none; }
-.modal-doc-links .doc-link:hover { background: #e7f6f3; }
-.modal-doc-links .doc-link--muted { border-color: #d6e0e0; background: #f6f8f8; color: #6a8385; }
-
 /* ── "Mark N/A" waive button on required fields ───────────────────────── */
 .field-waive { margin-left: 8px; padding: 2px 8px; border: 1px solid #cdb39f; border-radius: 10px; background: #fbf3ea; color: #97612f; font-size: 9px; font-weight: 700; cursor: pointer; }
 .field-waive:hover { background: #f4e6d5; }
@@ -1208,3 +1203,185 @@ body {
 .sched-links a { color: var(--tj-teal-strong); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .sched-links a:hover { text-decoration: underline; }
 .sched-links .wl-del { margin-inline-start: auto; }
+
+/* ── Topbar rearrange: menu centered, account controls in the corner ─────
+   (.topbar-nav / .topbar-center keep all their existing rules above — this
+   just relocates them within the 3-column topbar grid.) */
+.topbar-nav { justify-self: center; }
+.topbar-center { justify-self: end; display: flex; align-items: center; gap: 10px; }
+/* The region dropdown (430px) used to open from the button's left edge, which
+   worked when the picker sat centered in the topbar. Now that it's in the
+   right corner, that pushed most of the menu off-screen — anchor it to the
+   button's right edge instead so it opens inward. */
+/* .country-picker forces direction:ltr on itself (country names stay in
+   English regardless of app language — see line 43), so inset-inline-end
+   here resolves against ITS OWN ltr direction, not the page's, and never
+   flips for Arabic. Anchor explicitly off the page's [dir] instead: in LTR
+   the button sits at the topbar's right edge (menu opens leftward); in RTL
+   the whole topbar-center column mirrors to the left edge (menu opens
+   rightward) — confirmed against the live DOM, not guessed. */
+.topbar-center .country-picker-menu { left: auto; right: 0; }
+[dir="rtl"] .topbar-center .country-picker-menu { right: auto; left: 0; }
+
+/* ── Profile menu (topbar) — matches the region pill's height/shape so the
+   two controls read as one account cluster, not two mismatched buttons. ── */
+.profile-menu { position: relative; }
+.profile-menu-button {
+  height: 52px; display: flex; align-items: center; gap: 9px;
+  padding: 8px 14px 8px 8px; border: 1px solid var(--tj-border-strong); border-radius: 26px;
+  background: #fff; color: var(--tj-ink-soft); box-shadow: var(--tj-sh-xs);
+  transition: border-color .15s var(--tj-ease), box-shadow .15s var(--tj-ease);
+}
+.profile-menu-button:hover { border-color: #b4d3d3; box-shadow: var(--tj-sh-sm); }
+.profile-menu-button[aria-expanded="true"] { border-color: var(--tj-teal); box-shadow: var(--tj-ring); }
+.profile-menu-button strong {
+  max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--tj-ink); font-size: 13px; font-weight: 700;
+}
+.profile-avatar {
+  display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%;
+  background: linear-gradient(160deg, #248c95 0%, #14565d 100%); color: #eafaf6;
+  font: 800 13px 'Manrope', sans-serif; flex: 0 0 auto;
+  object-fit: cover; /* when it's an <img> (a real profile picture) instead of a letter */
+}
+.profile-avatar-lg { width: 38px; height: 38px; font-size: 16px; }
+.profile-avatar-xl { width: 64px; height: 64px; font-size: 26px; }
+.profile-avatar-wrap { position: relative; flex: 0 0 auto; }
+.profile-avatar-edit {
+  position: absolute; inset-inline-end: -4px; bottom: -4px;
+  display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%;
+  border: 2px solid #fff; background: var(--tj-teal); color: #fff; box-shadow: var(--tj-sh-xs);
+}
+.profile-avatar-edit:hover { background: var(--tj-teal-strong); }
+.profile-menu-dropdown {
+  position: absolute; top: 58px; inset-inline-end: 0; width: 220px; z-index: 20;
+  border: 1px solid var(--tj-border); border-radius: var(--tj-r); background: #fff;
+  box-shadow: var(--tj-sh-lg); overflow: hidden; padding: 6px;
+}
+.profile-menu-who {
+  display: flex; align-items: center; gap: 10px; padding: 10px 8px 12px;
+  border-bottom: 1px solid var(--tj-border); margin-bottom: 6px;
+}
+.profile-menu-who strong { font-size: 13px; color: var(--tj-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-menu-dropdown button {
+  width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px 8px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--tj-ink-soft);
+  font-size: 12.5px; text-align: start;
+}
+.profile-menu-dropdown button:hover { background: var(--tj-teal-tint); color: var(--tj-teal-strong); }
+.profile-menu-dropdown button.profile-menu-signout { color: #b5461f; }
+.profile-menu-dropdown button.profile-menu-signout:hover { background: #fef2ec; color: #b5461f; }
+
+/* ── Profile page ─────────────────────────────────────────────────────── */
+.profile-card {
+  display: flex; align-items: center; gap: 20px;
+  padding: 24px 26px; margin-bottom: 20px;
+  background: #fff; border: 1px solid var(--tj-border); border-radius: var(--tj-r-lg);
+  box-shadow: var(--tj-sh-sm);
+}
+.profile-card h2 { margin: 0 0 6px; font: 800 20px 'Manrope', sans-serif; color: var(--tj-ink); }
+.profile-role {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: 999px; background: var(--tj-teal-tint); color: var(--tj-teal-strong);
+  font-size: 11px; font-weight: 700;
+}
+.profile-note { margin: 12px 0 0; max-width: 560px; color: var(--tj-ink-soft); font-size: 12.5px; line-height: 1.6; }
+.profile-details { list-style: none; margin: 0; padding: 6px 0; }
+.profile-details li { display: flex; justify-content: space-between; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--tj-border); font-size: 13px; }
+.profile-details li:last-child { border-bottom: 0; }
+.profile-details span { color: var(--tj-ink-mute); }
+.profile-details strong { color: var(--tj-ink); }
+.danger-button {
+  display: inline-flex; align-items: center; gap: 8px; margin-top: 20px;
+  padding: 11px 16px; border: 1px solid #f0c7b4; border-radius: var(--tj-r);
+  background: #fef5f0; color: #b5461f; font-size: 12px; font-weight: 700;
+}
+.danger-button:hover { background: #fbe7dc; }
+
+/* ── Background: grid overlay across the whole page ───────────────────────
+   Lives on .app-shell (min-height:100vh, no max-width) so it tiles edge-to-
+   edge and for the full page length — not just behind the centered
+   max-width:1440px content column. .content-wrap stays transparent over it,
+   keeping only its corner glow; solid cards (.hero, .table-panel, …) paint
+   over the grid as normal. */
+.app-shell {
+  background-color: var(--tj-bg);
+  background-image:
+    linear-gradient(rgba(20,86,93,.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(20,86,93,.05) 1px, transparent 1px);
+  background-size: 30px 30px;
+}
+.content-wrap {
+  background-color: transparent;
+  background-image:
+    radial-gradient(1100px 380px at 100% -8%, rgba(33,139,147,.08), transparent 62%),
+    radial-gradient(760px 300px at -5% 0%, rgba(239,106,30,.05), transparent 60%);
+  background-size: auto;
+}
+.login-screen {
+  background-color: #eef2f2;
+  background-image:
+    linear-gradient(rgba(20,86,93,.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(20,86,93,.05) 1px, transparent 1px),
+    radial-gradient(1200px 600px at 50% -10%, #e7f4f2, transparent 60%);
+  background-size: 30px 30px, 30px 30px, auto;
+}
+
+/* ── RTL: Arabic interface text should actually flow right-to-left ───────
+   .page-layout / .main-content forced direction:ltr for a historical
+   sidebar-era layout; that also cancelled the rtl direction inherited from
+   .app-shell[dir="rtl"], leaving every Arabic UI string left-aligned no
+   matter the language toggle. Scoped to [dir="rtl"] so English is untouched. */
+[dir="rtl"] .page-layout,
+[dir="rtl"] .main-content { direction: rtl; }
+
+[dir="rtl"] table,
+[dir="rtl"] .center-source,
+[dir="rtl"] .tender-card,
+[dir="rtl"] .cat-tree-trigger,
+[dir="rtl"] .summary-warn,
+[dir="rtl"] .bm-batch-head > span,
+[dir="rtl"] .warn-field-list { text-align: right; }
+
+/* ── Scheduled: Run now / status actions row ─────────────────────────── */
+.sched-hero-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* ── Missing-fields dialog: click a field name to jump straight to it ──── */
+.warn-field-jump { border: 0; background: none; padding: 0; color: inherit; font: inherit; text-align: start; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.warn-field-jump:hover { color: var(--teal, #2d8b95); }
+
+/* ── Profile: local-cache row ────────────────────────────────────────── */
+.profile-cache-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 20px; flex-wrap: wrap; }
+
+/* ── Document viewer panel: toolbar (quick-open links + a picker when there's
+   more than one attachment) above a stage dedicated purely to rendering the
+   selected item. PDFs render via the browser's own viewer — zoom/rotate/Ctrl+F
+   come for free, no pdf.js needed. ─────────────────────────────────────── */
+.modal-image.has-viewer { display: flex; flex-direction: column; place-items: stretch; min-height: 480px; }
+.viewer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; background: rgba(255,255,255,.85); border-bottom: 1px solid var(--tj-border, #e2e8e8); flex: 0 0 auto; }
+.viewer-quicklinks { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.viewer-quicklink { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border: 1px solid #bcd7d3; border-radius: 20px; background: #f4fbfa; color: var(--teal, #2d8b95); font-size: 11px; font-weight: 700; text-decoration: none; }
+.viewer-quicklink:hover { background: #e7f6f3; }
+.viewer-quicklink--muted { border-color: #d6e0e0; background: #f6f8f8; color: #6a8385; }
+.viewer-select { padding: 6px 10px; border: 1px solid var(--tj-border-strong, #cdd9d9); border-radius: 8px; background: #fff; color: var(--tj-ink, #123638); font-size: 11.5px; font-weight: 600; max-width: 220px; }
+.viewer-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; cursor: default; }
+.viewer-stage.clickable { cursor: zoom-in; }
+.modal-pdf-frame { width: 100%; height: 100%; min-height: 420px; border: 0; background: #fff; }
+.viewer-unsupported { display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 20px; text-align: center; color: #5a7779; font-size: 11.5px; }
+
+/* ── Supplementary attachments dropzone + chips ─────────────────────── */
+.attach-zone { margin-top: 14px; padding: 12px 14px; border: 1.5px dashed var(--tj-border-strong, #cdd9d9); border-radius: var(--tj-r, 10px); background: #fafcfc; transition: border-color .15s, background .15s; }
+.attach-zone--over { border-color: var(--tj-teal, #2d8b95); background: var(--tj-teal-tint, #eaf5f4); }
+.attach-zone-head { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: var(--tj-ink-soft, #5a7779); }
+.attach-zone-head span { flex: 1; }
+.attach-add { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border: 1px solid var(--tj-border-strong, #cdd9d9); border-radius: 20px; background: #fff; color: var(--tj-ink-soft, #5a7779); font-size: 11px; font-weight: 700; cursor: pointer; }
+.attach-add:hover { border-color: var(--tj-teal, #2d8b95); color: var(--tj-teal, #2d8b95); }
+.attach-add:disabled { opacity: .6; cursor: default; }
+.attach-hint { margin: 8px 0 0; font-size: 11.5px; color: var(--tj-ink-soft, #8a9a9a); }
+.attach-error { margin: 8px 0 0; font-size: 11.5px; color: #b5461f; }
+.attach-chips { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 7px; }
+.attach-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; border: 1px solid var(--tj-border, #e2e8e8); border-radius: 20px; background: #fff; font-size: 11.5px; }
+.attach-chip a { color: var(--tj-ink, #123638); text-decoration: none; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-chip a:hover { text-decoration: underline; }
+.attach-chip button { display: grid; place-items: center; width: 16px; height: 16px; border: 0; border-radius: 50%; background: #f0f4f4; color: #5a7779; cursor: pointer; }
+.attach-chip button:hover { background: #fdeee6; color: #b5461f; }

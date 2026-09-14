@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Loader, CheckCircle2, CalendarDays, Plus, X, Play, Pause } from "lucide-react";
+import { AlertCircle, Loader, CheckCircle2, CalendarDays, Plus, X, Play, Pause, Zap } from "lucide-react";
 import { text } from "./lib";
 
 type Lang = "en" | "ar";
@@ -149,6 +149,18 @@ export function Scheduled({ language, country }: { language: Lang; country: stri
     }
   };
 
+  const [runNowBusy, setRunNowBusy] = useState(false);
+  const runNow = async () => {
+    setRunNowBusy(true);
+    try {
+      await post("/api/scrape-runs/run-now", { country });
+      // The job takes a moment to insert its scrape_runs row; poll shortly after.
+      setTimeout(load, 1500);
+    } finally {
+      setRunNowBusy(false);
+    }
+  };
+
   return (
     <div className="content-wrap scheduled">
       <section className="hero">
@@ -163,12 +175,25 @@ export function Scheduled({ language, country }: { language: Lang; country: stri
           </p>
         </div>
         {links.length > 0 && (
-          <button className="primary-button" disabled={busy} onClick={toggleActive}>
-            {active ? <Pause size={15} /> : <Play size={15} />}
-            {active
-              ? text(language, "Scraping on", "الفحص مُفعّل")
-              : text(language, "Scraping off", "الفحص متوقف")}
-          </button>
+          <div className="sched-hero-actions">
+            <button
+              className="ghost-button"
+              disabled={runNowBusy || !!running}
+              onClick={runNow}
+              title={text(language, "Run the scraper now instead of waiting for the schedule", "شغّل الفحص الآن بدلاً من انتظار الجدولة")}
+            >
+              <Zap size={14} />
+              {running
+                ? text(language, "Running…", "قيد التشغيل…")
+                : text(language, "Run now", "شغّل الآن")}
+            </button>
+            <button className="primary-button" disabled={busy} onClick={toggleActive}>
+              {active ? <Pause size={15} /> : <Play size={15} />}
+              {active
+                ? text(language, "Scraping on", "الفحص مُفعّل")
+                : text(language, "Scraping off", "الفحص متوقف")}
+            </button>
+          </div>
         )}
       </section>
 
