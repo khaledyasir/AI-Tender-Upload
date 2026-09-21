@@ -1,9 +1,16 @@
-/* Auth (temporary local gate — real auth comes from the TenderJo company
-   database / employee accounts later). Importing this module also installs the
-   fetch interceptor, so it must be imported before any /api call. */
+/* Auth — multi-user, DB-backed (server.mjs + lib/user-auth.mjs). Importing
+   this module also installs the fetch interceptor, so it must be imported
+   before any /api call. */
+
+export type Role = "viewer" | "editor" | "admin";
+const ROLE_RANK: Record<Role, number> = { viewer: 1, editor: 2, admin: 3 };
+// Client-side gating is UX only (hide buttons that would just 403) — the
+// server enforces the real boundary on every write/delete/admin route.
+export const hasRole = (role: Role | "", min: Role) => ROLE_RANK[(role || "viewer") as Role] >= ROLE_RANK[min];
 
 const TOKEN_KEY = "tjo_token";
 const USER_KEY = "tjo_user";
+const ROLE_KEY = "tjo_role";
 
 export const getToken = (): string => {
   try {
@@ -34,6 +41,23 @@ export const setUser = (u: string, remember: boolean) => {
   try {
     (remember ? localStorage : sessionStorage).setItem(USER_KEY, u);
     (remember ? sessionStorage : localStorage).removeItem(USER_KEY);
+  } catch {
+    /* storage blocked */
+  }
+};
+
+export const getRole = (): Role => {
+  try {
+    return ((localStorage.getItem(ROLE_KEY) || sessionStorage.getItem(ROLE_KEY) || "viewer") as Role);
+  } catch {
+    return "viewer";
+  }
+};
+
+export const setRole = (r: string, remember: boolean) => {
+  try {
+    (remember ? localStorage : sessionStorage).setItem(ROLE_KEY, r);
+    (remember ? sessionStorage : localStorage).removeItem(ROLE_KEY);
   } catch {
     /* storage blocked */
   }
@@ -92,6 +116,8 @@ export const clearToken = () => {
     sessionStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
     sessionStorage.removeItem(USER_KEY);
+    localStorage.removeItem(ROLE_KEY);
+    sessionStorage.removeItem(ROLE_KEY);
     localStorage.removeItem(AVATAR_KEY);
   } catch {
     /* ignore */

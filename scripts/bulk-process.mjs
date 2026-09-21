@@ -5,6 +5,7 @@ import path from 'path';
 import Anthropic from '@anthropic-ai/sdk';
 import sql from 'mssql/msnodesqlv8.js';
 import { getPool } from '../lib/db.mjs';
+import { logUsage } from '../lib/usage.mjs';
 import {
   extractionPrompt,
   parseTendersJson,
@@ -47,6 +48,7 @@ async function processImage(imagePath, pool, sourceId) {
       ],
     }],
   });
+  logUsage('bulk_dev', CLAUDE_MODEL, claude.usage);
   const txt = claude.content.find((c) => c.type === 'text')?.text || '';
   const rows = parseTendersJson(txt)?.tenders || salvageTenderObjects(txt);
   if (!rows.length) throw new Error('Claude returned no tenders');

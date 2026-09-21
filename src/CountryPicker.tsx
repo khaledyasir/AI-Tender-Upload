@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Globe2 } from "lucide-react";
 import { Country, countries, text } from "./lib";
 
+const flagSrc = (code: string) => (code === "WW" ? "/flags/global.svg" : `/flags/${code.toLowerCase()}.svg`);
+
 export function CountryPicker({
   selected,
   language,
@@ -43,11 +45,12 @@ export function CountryPicker({
       >
         <img
           className="country-flag-image"
-          src={`/flags/${selected.code.toLowerCase()}.svg`}
+          src={flagSrc(selected.code)}
           onError={(e) => { e.currentTarget.src = "/flags/global.svg"; }}
           alt=""
         />
         <strong>{selected.name}</strong>
+        <span className="country-abbr">{selected.code}</span>
         <span className="country-language">{language === "en" ? "ENGLISH" : "العربية"}</span>
         <ChevronDown size={16} />
       </button>
@@ -72,11 +75,11 @@ export function CountryPicker({
               >
                 <img
                   className="country-flag-image"
-                  src={`/flags/${country.code.toLowerCase()}.svg`}
+                  src={flagSrc(country.code)}
                   onError={(e) => { e.currentTarget.src = "/flags/global.svg"; }}
                   alt=""
                 />
-                <span>{country.name}</span>
+                <span>{country.name} <span className="country-abbr">{country.code}</span></span>
                 {country.code === selected.code && <Check size={16} />}
               </button>
             ))}

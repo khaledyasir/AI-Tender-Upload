@@ -10,6 +10,8 @@ dist/
 
 # runtime-generated tender images / uploads
 data/
+# local DB backups (ad-hoc dumps, not source)
+backups/
 # dev-only input folder for scripts/bulk-process.mjs
 tables/
 

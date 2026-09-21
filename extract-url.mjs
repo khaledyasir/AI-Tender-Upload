@@ -12,6 +12,7 @@ import { chromium } from 'playwright';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import { promises as dns } from 'node:dns';
+import { logUsage } from './lib/usage.mjs';
 
 // ── SSRF guard ────────────────────────────────────────────────────────────
 // The server renders whatever URL it is handed, so refuse anything that points
@@ -78,6 +79,67 @@ export const NOISE_RE = /(logout|signout|login|\/print\b|mailto:|javascript:|\.(
 export const CHILD_RE = /(details|itemid=|announcementsdetails|\/bidding\/\d|buyingtender\/index\/\d|[?&](id|idx|item|tender|no)=\d|\/\d{3,}(\/|$|\?))/i;
 
 export const sameHost = (a, b) => { try { return new URL(a).host === new URL(b).host; } catch { return false; } };
+
+// Turn a raw Playwright/network error into a short, specific reason a
+// non-technical reviewer can act on (shown on hover over a "failed" link).
+export function categorizeError(err) {
+  const msg = String(err?.message || err || '');
+  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(msg)) return 'Domain not found — dead link';
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(msg)) return 'Server refused the connection';
+  if (/ERR_CONNECTION_(TIMED_OUT|CLOSED|RESET)|Timeout.*exceeded|ETIMEDOUT/i.test(msg)) return 'Page took too long to load (timeout)';
+  if (/ERR_CERT|CERT_/i.test(msg)) return 'Invalid SSL certificate on that site';
+  if (/blocked address|not allowed|internal host/i.test(msg)) return 'Blocked for safety (points at an internal/private address)';
+  if (/download/i.test(msg)) return 'Link is a file download, not a page';
+  if (/could not resolve host/i.test(msg)) return 'Domain not found — dead link';
+  return msg || 'Unknown error';
+}
+
+// Bilingual "this link leads to tenders" keyword match — used only to find a
+// fallback link on a site's home page when the original URL is dead.
+const TENDER_LINK_RE = /(tenders?|bids?|procurement|\brfp\b|\brfq\b|notices|opportunit(y|ies)|مناقصات?|عطاءات?|منافسات?|\bطرح\b|اعلانات|إعلانات)/i;
+
+// A given URL is dead (DNS failure, refused connection, timeout, …). Some
+// portals move their tender listing without the old link redirecting — try
+// the site's own home page and follow whichever link looks like it leads to
+// tenders, one hop, best-effort. Returns { root, via } or null.
+async function tryDomainFallback(url) {
+  let origin;
+  try { origin = new URL(url).origin; } catch { return null; }
+  if (origin.replace(/\/$/, '') === url.replace(/\/$/, '')) return null; // the failed url WAS the homepage
+  try {
+    await assertFetchableUrl(origin);
+    const home = await renderPage(origin, { sort: false, scroll: false });
+    const candidate = home.anchors.find((a) => TENDER_LINK_RE.test(a.text) || TENDER_LINK_RE.test(a.href));
+    if (!candidate) return null;
+    await assertFetchableUrl(candidate.href);
+    const root = await renderPage(candidate.href, { sort: true, scroll: true });
+    return { root, via: candidate.href };
+  } catch {
+    return null;
+  }
+}
+
+// A single tender's spec docs, not a whole portal's document archive — and a
+// listing page's doc links can't be reliably attributed to one row among
+// several. Real bug this guards against: a Libyan portal listing page handed
+// every one of its 30 PDF links to each tender extracted from it. Attach the
+// full list only when there's exactly one tender on the page (unambiguous);
+// pair 1:1 only when the counts line up (e.g. jafdop's table); otherwise
+// attach nothing rather than guess.
+const MAX_DOC_LINKS_PER_TENDER = 5;
+// `allowFullSet` gates the single-row case: only trust "every doc link on this
+// page belongs to this one tender" when the page's own URL looks like a single
+// tender's permalink (CHILD_RE) — an index/listing URL (e.g. "?start=45") that
+// happened to yield just one confidently-extracted row is still a listing page
+// with other, unrelated documents scattered on it.
+function attributeDocLinks(rows, docLinks, allowFullSet = true) {
+  if (rows.length === 1 && allowFullSet) {
+    rows[0].docLinks = docLinks.slice(0, MAX_DOC_LINKS_PER_TENDER);
+  } else if (rows.length > 1 && rows.length === docLinks.length) {
+    rows.forEach((r, i) => { r.docLinks = [docLinks[i]]; });
+  }
+  return rows;
+}
 
 // Parse an ISO-ish date string to epoch ms (date part only); null if unparseable.
 export const pubMs = (isoish) => {
@@ -151,7 +213,7 @@ async function autoScroll(page, { rounds = 12, pauseMs = 800, maxRows = 300 } = 
   await page.evaluate(() => window.scrollTo(0, 0));
 }
 
-/** Render one URL. Returns { text, links, docLinks, finalUrl }. Throws on nav failure. */
+/** Render one URL. Returns { text, links, anchors, docLinks, finalUrl }. Throws on nav failure. */
 async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false } = {}) {
   const browser = await getBrowser();
   const context = await browser.newContext({
@@ -174,9 +236,11 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     if (sort) await sortByDateDesc(page);
     if (scroll) await autoScroll(page);
 
-    const hrefs = await page.$$eval('a[href]', (as) =>
-      as.map((a) => a.href).filter((h) => /^https?:/i.test(h)),
+    const rawAnchors = await page.$$eval('a[href]', (as) =>
+      as.map((a) => ({ href: a.href, text: (a.textContent || '').trim().slice(0, 120) }))
+        .filter((a) => /^https?:/i.test(a.href)),
     );
+    const hrefs = rawAnchors.map((a) => a.href);
 
     const text = await page.evaluate((sel) => {
       document.querySelectorAll(sel).forEach((el) => el.remove());
@@ -187,9 +251,12 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     }, STRIP_SELECTOR);
 
     const links = [...new Set(hrefs)];
+    const seenHref = new Set();
+    const anchors = rawAnchors.filter((a) => (seenHref.has(a.href) ? false : (seenHref.add(a.href), true)));
     return {
       text,
       links,
+      anchors, // {href, text}[], deduped — used to find a fallback "tenders" link on a dead page's home domain
       docLinks: links.filter((h) => DOC_RE.test(h) || DOC_URL_RE.test(h)), // DOM order
       finalUrl: page.url(),
     };
@@ -273,6 +340,7 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }) {
       },
     ],
   });
+  logUsage('url_extract', model, resp.usage); // fire-and-forget — never block extraction on a logging write
   const call = resp.content.find((c) => c.type === 'tool_use');
   return call?.input?.tenders ?? [];
 }
@@ -330,8 +398,24 @@ export async function extractTenderFromUrl(
   url,
   anthropic,
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
-  { maxDetailPages = 25, fallbackCountry, sinceDate, priorHash, onRootHash } = {},
+  { maxDetailPages = 25, fallbackCountry, sinceDate, priorHash, onRootHash, isFallback = false } = {},
 ) {
+  // A "dead" link is often NOT a network failure — most portals serve a normal
+  // 200 for a moved/retired page (soft-404, generic homepage), which loads
+  // fine but yields zero tenders. So the domain fallback below is tried both
+  // on an outright load failure AND, later, when the page loaded but nothing
+  // was found on it — one retry, never a fallback of a fallback.
+  const runFallback = async (why) => {
+    if (isFallback) return null;
+    const fb = await tryDomainFallback(url);
+    if (!fb) return null;
+    const result = await extractTenderFromUrl(fb.via, anthropic, model, {
+      maxDetailPages, fallbackCountry, sinceDate, isFallback: true,
+    });
+    const fbNote = `${why} — followed the site's own tenders link instead: ${fb.via}`;
+    return { ...result, note: result.note ? `${fbNote} · ${result.note}` : fbNote, fallbackVia: fb.via };
+  };
+
   const errors = [];
   let root;
   try {
@@ -340,7 +424,9 @@ export async function extractTenderFromUrl(
     // (e.g. ungm.org/Public/Notice) — sort newest-first and scroll to load rows.
     root = await renderPage(url, { sort: true, scroll: true });
   } catch (err) {
-    return { tenders: [], errors: [{ url, error: `Could not load page: ${err.message}` }] };
+    const fb = await runFallback('Original link was dead');
+    if (fb) return fb;
+    return { tenders: [], errors: [{ url, error: categorizeError(err) }] };
   }
 
   // Content fingerprint of the rendered listing text. A scheduled re-scrape
@@ -353,9 +439,13 @@ export async function extractTenderFromUrl(
     return { tenders: [], errors: [], unchanged: true, message: 'Page text unchanged since last visit — skipped.' };
   }
 
-  // Always parse the page we were handed.
-  const rootRows = (await llmExtract(anthropic, model, root))
-    .map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: root.docLinks }));
+  // Always parse the page we were handed. docLinks starts empty — final
+  // attribution happens once every page in this crawl has been rendered (see
+  // the recurrence pass below `isIndex`), not here.
+  const rootRows = (await llmExtract(anthropic, model, root)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
+  const pages = [
+    { finalUrl: root.finalUrl, docLinks: root.docLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
+  ];
 
   // Incremental guard. Compares the tender's *publish* date only (a future
   // deadline says nothing about when it was announced).
@@ -371,12 +461,6 @@ export async function extractTenderFromUrl(
         message: `Newest tender on the page was published ${new Date(Math.max(...stamps)).toISOString().slice(0, 10)}, before ${sinceDate} — nothing new.`,
       };
     }
-  }
-
-  // If the index lists N tenders and exposes N document links in DOM order,
-  // pair them up — that's how jafdop's /Home/Bidding table is laid out.
-  if (rootRows.length > 1 && rootRows.length === root.docLinks.length) {
-    rootRows.forEach((r, i) => { r.docLinks = [root.docLinks[i]]; });
   }
 
   // Child detail pages linked from here (skip files, noise, self, the doc links).
@@ -398,19 +482,42 @@ export async function extractTenderFromUrl(
       (r) => (r.d.tenderNumber || '').trim() && (r.d.submissionDeadline || r.d.publishDate),
     ).length >= rootRows.length * 0.8;
   const isIndex = !CHILD_RE.test(url) && detailLinks.length >= 3 && !rootRich;
-  const raw = [...rootRows];
 
   if (isIndex) {
     const results = await pool(detailLinks, 3, async (link) => {
       await assertFetchableUrl(link);
       const page = await renderPage(link);
       const found = await llmExtract(anthropic, model, page);
-      return found.map((d) => ({ d, sourceUrl: page.finalUrl, docLinks: page.docLinks }));
+      return {
+        finalUrl: page.finalUrl,
+        docLinks: page.docLinks,
+        rows: found.map((d) => ({ d, sourceUrl: page.finalUrl, docLinks: [] })),
+        allowFullSet: true, // detail links were already filtered through CHILD_RE
+      };
     });
     for (const r of results) {
-      if (r.ok) raw.push(...r.value);
+      if (r.ok) pages.push(r.value);
       else errors.push({ url: r.item, error: r.error });
     }
+  }
+
+  // A document link that shows up on 2+ distinct pages within this one crawl
+  // is a persistent widget (sidebar "circulars" archive, footer "forms" list),
+  // not something specific to any one tender — real example: a Libyan ports
+  // authority site with no isolable main-content region, where every tender
+  // page carried the same ~59-link circulars sidebar, each one independently
+  // "confidently" attached (single tender, own detail page) before this check
+  // existed. Strip anything recurring before attribution runs at all.
+  const seenOnPages = new Map();
+  for (const { docLinks } of pages) {
+    for (const u of new Set(docLinks)) seenOnPages.set(u, (seenOnPages.get(u) || 0) + 1);
+  }
+  const siteWide = new Set([...seenOnPages].filter(([, n]) => n >= 2).map(([u]) => u));
+
+  const raw = [];
+  for (const { docLinks, rows, allowFullSet } of pages) {
+    attributeDocLinks(rows, docLinks.filter((u) => !siteWide.has(u)), allowFullSet);
+    raw.push(...rows);
   }
 
   // Merge-dedupe by tender number / title: a later, more complete hit fills the
@@ -459,6 +566,8 @@ export async function extractTenderFromUrl(
   }
 
   if (!tenders.length && !errors.length) {
+    const fb = await runFallback('Original link loaded but had no tenders on it');
+    if (fb) return fb;
     errors.push({ url, error: 'Page loaded but no tender could be extracted (login wall or unusual layout?).' });
   }
   return { tenders, errors, note };

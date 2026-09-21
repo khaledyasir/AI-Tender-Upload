@@ -17,11 +17,12 @@
 // per-watchlist transaction only if partial runs turn out to matter.
 
 import 'dotenv/config';
-import crypto from 'node:crypto';
 import sql from 'mssql/msnodesqlv8.js';
 import Anthropic from '@anthropic-ai/sdk';
-import { extractTenderFromUrl, assertFetchableUrl, DOC_RE, DOC_URL_RE } from './extract-url.mjs';
+import { extractTenderFromUrl, assertFetchableUrl } from './extract-url.mjs';
 import { getPool } from './lib/db.mjs';
+import { getPriorHash, saveUrlState, bumpFail } from './lib/url-state.mjs';
+import { enrichFromPdf } from './lib/pdf-enrich.mjs';
 import {
   resolveEntityId,
   findDuplicateTender,
@@ -29,8 +30,6 @@ import {
   diffTender,
   insertTender,
   updateTender,
-  sourceBlockFor,
-  DOCX_TYPE,
 } from './lib/extraction.mjs';
 
 const args = process.argv.slice(2);
@@ -47,14 +46,12 @@ const ONLY_WATCHLIST = opt('watchlist');
 const PER_LIST_LIMIT = parseInt(opt('limit'), 10) || 0; // 0 = all
 const CONCURRENCY = Math.max(1, Math.min(8, parseInt(process.env.SCRAPE_CONCURRENCY || '4', 10)));
 
-// PDF enrichment: when the listing omits a required field, open the linked spec
-// document and let Claude fill just that field. OFF by default — turn on with
-// SCRAPE_FETCH_PDFS=1 once TenderJo's servers can reach the portals' file hosts.
+// PDF enrichment (lib/pdf-enrich.mjs): when the listing omits a required
+// field, open the linked spec document and let Claude fill it in. OFF by
+// default — turn on with SCRAPE_FETCH_PDFS=1 once TenderJo's servers can
+// reach the portals' file hosts.
 const FETCH_PDFS = process.env.SCRAPE_FETCH_PDFS === '1';
-const PDF_MAX_BYTES = 12 * 1024 * 1024;
-const PDF_FILL_FIELDS = ['deadline', 'tenderPrice', 'bidBond'];
 
-const urlHash = (u) => crypto.createHash('sha256').update(u).digest('hex');
 const isRealDate = (d) => d && new Date(d).getFullYear() > 1901;
 const sinceOf = (d) => (isRealDate(d) ? new Date(d).toISOString().slice(0, 10) : '');
 
@@ -185,12 +182,7 @@ async function runWatchlist(pool, anthropic, model, w) {
 }
 
 async function scrapeOne(pool, anthropic, model, url, w, since) {
-  const h = urlHash(url);
-  const prior = await pool
-    .request()
-    .input('h', sql.NVarChar(64), h)
-    .query('SELECT content_hash FROM scrape_url_state WHERE url_hash = @h');
-  const priorHash = prior.recordset[0]?.content_hash || '';
+  const priorHash = await getPriorHash(pool, url);
 
   let rootHash = '';
   const out = await extractTenderFromUrl(url, anthropic, model, {
@@ -203,7 +195,7 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
   // Unchanged page — no Claude call happened. Refresh the fingerprint's
   // timestamp and move on.
   if (out.unchanged) {
-    if (!DRY && rootHash) await saveUrlState(pool, h, url, rootHash, 'unchanged');
+    if (!DRY && rootHash) await saveUrlState(pool, url, rootHash, 'unchanged');
     return { unchanged: true, newC: 0, updC: 0 };
   }
   // A load/parse failure with nothing to show for it → count as failed.
@@ -246,77 +238,10 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
 
   // Save the fingerprint only AFTER the inserts succeed, so a failed save is
   // retried (not silently skipped) next run.
-  if (!DRY && rootHash) await saveUrlState(pool, h, url, rootHash, 'ok');
+  if (!DRY && rootHash) await saveUrlState(pool, url, rootHash, 'ok');
   return { unchanged: false, newC, updC };
 }
 
-// Download the tender's linked spec document and let Claude read the fields the
-// listing page left blank. Best-effort: any failure leaves the tender untouched.
-// Gated by SCRAPE_FETCH_PDFS (see top of file).
-async function enrichFromPdf(t, anthropic, model) {
-  const link = (t.attachmentUrls || []).find((u) => DOC_RE.test(u) || DOC_URL_RE.test(u)) || t.attachment || '';
-  if (!link || !/^https?:\/\//i.test(link)) return;
-  const missing = PDF_FILL_FIELDS.filter((f) => !(t[f] || '').toString().trim());
-  if (!missing.length) return;
-  try {
-    await assertFetchableUrl(link);
-    const resp = await fetch(link, { redirect: 'follow', signal: AbortSignal.timeout(30000) });
-    if (!resp.ok) return;
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.length > PDF_MAX_BYTES || buf.length < 100) return;
-    const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    const mediaType =
-      ct.includes('pdf') || /\.pdf(\?|#|$)/i.test(link) ? 'application/pdf' :
-      ct.includes('word') || /\.docx?(\?|#|$)/i.test(link) ? DOCX_TYPE : '';
-    if (!mediaType) return;
-    const block = await sourceBlockFor(mediaType, buf);
-    const r = await anthropic.messages.create({
-      model,
-      max_tokens: 700,
-      system:
-        'You read ONE government tender document and reply with ONLY a compact JSON object. ' +
-        'Allowed keys: "deadline" (ISO 8601), "tenderPrice" (e.g. "25 JOD"), "bidBond" (amount or "%"). ' +
-        'Include a key only if the document clearly states it. No prose, no markdown.',
-      messages: [
-        { role: 'user', content: [block, { type: 'text', text: `Fill only these missing fields if present: ${missing.join(', ')}.` }] },
-      ],
-    });
-    const txt = r.content.find((c) => c.type === 'text')?.text || '';
-    const obj = JSON.parse((txt.match(/\{[\s\S]*\}/) || ['{}'])[0]);
-    for (const f of missing) {
-      if (obj[f] && String(obj[f]).trim()) t[f] = String(obj[f]).trim();
-    }
-  } catch {
-    /* leave the tender as extracted */
-  }
-}
-
-async function saveUrlState(pool, h, url, contentHash, status) {
-  await pool
-    .request()
-    .input('h', sql.NVarChar(64), h)
-    .input('u', sql.NVarChar(1000), url)
-    .input('c', sql.NVarChar(64), contentHash)
-    .input('s', sql.NVarChar(20), status)
-    .query(`
-      MERGE scrape_url_state AS tgt
-      USING (SELECT @h AS url_hash) AS src ON tgt.url_hash = src.url_hash
-      WHEN MATCHED THEN UPDATE SET content_hash = @c, last_seen_at = GETDATE(), last_status = @s, fail_count = 0
-      WHEN NOT MATCHED THEN INSERT (url_hash, url, content_hash, last_status) VALUES (@h, @u, @c, @s);`);
-}
-
-async function bumpFail(pool, url) {
-  const h = urlHash(url);
-  await pool
-    .request()
-    .input('h', sql.NVarChar(64), h)
-    .input('u', sql.NVarChar(1000), url)
-    .query(`
-      MERGE scrape_url_state AS tgt
-      USING (SELECT @h AS url_hash) AS src ON tgt.url_hash = src.url_hash
-      WHEN MATCHED THEN UPDATE SET last_seen_at = GETDATE(), last_status = 'failed', fail_count = fail_count + 1
-      WHEN NOT MATCHED THEN INSERT (url_hash, url, last_status, fail_count) VALUES (@h, @u, 'failed', 1);`);
-}
 
 main().catch((err) => {
   console.error(err);

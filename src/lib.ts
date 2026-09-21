@@ -26,6 +26,7 @@ export type Tender = {
   attachment?: string;
   imageUrl?: string;
   attachmentUrls?: string[]; // spec-doc links when the tender came from a URL
+  notes?: string; // free-text internal note — single shared field until per-employee accounts exist
   sourceUrl?: string; // the portal page it was extracted from
   openingDate?: string;
   confidence: number;
@@ -42,6 +43,9 @@ export type QueueItem = {
   status: "pending" | "running" | "done" | "skipped" | "failed";
   found: number;
   note?: string;
+  lastSeenAt?: string; // when this exact URL was last checked, any previous run — lets the user pick a starting point
+  lastStatus?: string;
+  durationMs?: number; // how long this link took to check, this run
 };
 
 export type SourceRow = { id: number; name_en: string; name_ar: string; region: string };
@@ -100,6 +104,7 @@ export const fieldTranslations: Record<string, string> = {
   submission_location: "مكان التقديم",
   description_en: "الوصف (إنجليزي)",
   description_ar: "الوصف (عربي)",
+  notes: "ملاحظات",
   uploaded_at: "تاريخ الرفع",
   confidence: "نسبة ثقة الذكاء الاصطناعي",
 };
@@ -127,6 +132,7 @@ export const noticeTypeText = (language: "en" | "ar", ar: string) => {
 };
 
 export const countries: Country[] = [
+  { code: "WW", name: "Global", arabicName: "عالمي", flag: "🌐" },
   { code: "JO", name: "Jordan", arabicName: "الأردن", flag: "🇯🇴" },
   { code: "AE", name: "United Arab Emirates", arabicName: "الإمارات", flag: "🇦🇪" },
   { code: "BH", name: "Bahrain", arabicName: "البحرين", flag: "🇧🇭" },
@@ -243,4 +249,18 @@ export const formatUploadDate = (value?: string) => {
   return Number.isNaN(date.getTime())
     ? value
     : new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" }).format(date);
+};
+
+// Coarse "how long ago" for a link's last-checked timestamp in the bookmark
+// queue — precise-enough for "should I start from here", not a clock.
+export const timeAgo = (iso: string, language: "en" | "ar") => {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return text(language, "just now", "الآن");
+  const mins = Math.floor(ms / 60000);
+  if (mins < 1) return text(language, "just now", "الآن");
+  if (mins < 60) return text(language, `${mins}m ago`, `قبل ${mins} د`);
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return text(language, `${hours}h ago`, `قبل ${hours} س`);
+  const days = Math.floor(hours / 24);
+  return text(language, `${days}d ago`, `قبل ${days} يوم`);
 };

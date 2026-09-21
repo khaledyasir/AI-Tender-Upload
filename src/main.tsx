@@ -32,14 +32,20 @@ import {
   Sparkles,
   Lock,
   Paperclip,
+  History,
+  PlayCircle,
+  Clock,
+  Timer,
 } from "lucide-react";
 import "./styles.css";
 import { CategoryTreeSelect, getCategoryLabel } from "./CategoryTreeSelect";
-import { clearToken, getToken, getUser, getAvatar, setAvatar } from "./auth";
+import { clearToken, getToken, getUser, getAvatar, setAvatar, getRole, hasRole } from "./auth";
 import { loadDraft, saveDraft, clearDraft } from "./drafts";
 import { CountryPicker } from "./CountryPicker";
 import { ProfileMenu } from "./ProfileMenu";
 import { Profile } from "./Profile";
+import { Usage } from "./Usage";
+import { Users } from "./Users";
 import { Login } from "./Login";
 import { Scheduled } from "./Scheduled";
 import {
@@ -66,7 +72,20 @@ import {
   isImageSrc,
   REQUIRED_FIELDS,
   formatUploadDate,
+  timeAgo,
 } from "./lib";
+import pkg from "../package.json";
+
+const MAX_QUEUE = 250; // bookmark-batch queue cap
+
+type RunLogEntry = {
+  url: string;
+  status: QueueItem["status"];
+  reason: string;
+  tendersFound: number;
+  tendersSaved: number;
+  durationMs: number;
+};
 
 function App() {
   const [countryCode, setCountryCode] = useState("JO");
@@ -124,8 +143,10 @@ function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState(0);
   const [showUpload, setShowUpload] = useState(false);
-  const [ingestMode, setIngestMode] = useState<"images" | "url" | "scheduled" | "profile">("images");
+  const [ingestMode, setIngestMode] = useState<"images" | "url" | "approved" | "scheduled" | "profile" | "usage" | "users">("images");
   const username = getUser();
+  const role = getRole();
+  const canWrite = hasRole(role, "editor"); // client-side UX only — server is the real gate on every write route
   const [avatarUrl, setAvatarUrl] = useState(() => getAvatar());
   const signOut = async () => {
     try {
@@ -142,14 +163,56 @@ function App() {
   const [urlNotice, setUrlNotice] = useState(""); // e.g. "nothing new since <date>"
   const [sinceDate, setSinceDate] = useState(""); // only import tenders published on/after this
   const [queue, setQueue] = useState<QueueItem[]>([]); // bookmark-file batch
-  const [queueLimit, setQueueLimit] = useState(1); // process only the first N of the queue
+  // Raw text of the "Batch size" input — kept separate from the clamped number
+  // below so the field can be freely cleared/retyped (a controlled <input
+  // type="number"> that clamps on every keystroke fights backspace: deleting
+  // the last digit makes the DOM value "", Number("") is 0, so a naive
+  // `onChange` snaps it straight back to 1 before the user can type a new one).
+  const [queueLimitText, setQueueLimitText] = useState("10");
+  const queueLimit = Math.max(1, Math.min(MAX_QUEUE, parseInt(queueLimitText, 10) || 1)); // batch size: how many PENDING links "Run"/"Continue" processes per click
   const [queueRunning, setQueueRunning] = useState(false);
+  const queueStopRef = useRef(false); // set by the Stop button; checked between links, not mid-fetch
+  const [lastRun, setLastRun] = useState<{
+    totalMs: number;
+    entries: RunLogEntry[];
+    savedCount: number;
+    failed: number;
+    noNew: number;
+    stopped: boolean;
+  } | null>(null);
+  // Saved bookmarks: the queue persists per country, so uploading a bookmarks
+  // file today and coming back tomorrow shows the same list, still clickable
+  // — it's not just in-memory state that a reload throws away.
+  const queueLoadedForRef = useRef<string | null>(null); // which country's queue is currently in `queue`
+  useEffect(() => {
+    queueLoadedForRef.current = null;
+    fetch(`/api/bookmark-queue?country=${countryCode}`)
+      .then((r) => r.json())
+      .then((d: { items?: QueueItem[] }) => {
+        setQueue(Array.isArray(d.items) ? d.items : []);
+        queueLoadedForRef.current = countryCode;
+      })
+      .catch(() => { queueLoadedForRef.current = countryCode; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [countryCode]);
+  useEffect(() => {
+    if (queueLoadedForRef.current !== countryCode) return; // don't clobber the saved queue before it's loaded
+    const t = setTimeout(() => {
+      fetch("/api/bookmark-queue", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ country: countryCode, items: queue }),
+      }).catch(() => {});
+    }, 800);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queue]);
+
   const [uploadError, setUploadError] = useState("");
   const [fullScreenImage, setFullScreenImage] = useState<string | null>(null);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showFilter, setShowFilter] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("All");
-  const [tenderTab, setTenderTab] = useState<"review" | "approved">("review");
   const [uploadedImagePreviews, setUploadedImagePreviews] = useState<string[]>([]);
   const [editingTenderId, setEditingTenderId] = useState<number | null>(null);
   const [extractionSummary, setExtractionSummary] = useState<
@@ -228,7 +291,9 @@ function App() {
         .filter(
           (tender) =>
             tender.country === countryCode &&
-            tenderKind(tender) === ingestMode &&
+            // Approved is a unified view across both ingest methods; Images/URL
+            // each only show what THEY brought in, still under review.
+            (ingestMode === "approved" || tenderKind(tender) === ingestMode) &&
             (categoryFilter === "All" ||
               String(tender.categoryId) === categoryFilter) &&
             `${tender.tndrNameEn} ${tender.tndrNameAr} ${tender.entityName} ${tender.tenderNumber} ${tender.id}`
@@ -246,7 +311,13 @@ function App() {
     () => filtered.filter((t) => t.reviewState === "Approved"),
     [filtered],
   );
-  const tabTenders = tenderTab === "approved" ? approvedTenders : reviewTenders;
+  const tabTenders = ingestMode === "approved" ? approvedTenders : reviewTenders;
+  // Nav badge — a stable country-wide count, unaffected by the category/search
+  // filters (those only apply to whichever list is currently on screen).
+  const approvedCount = useMemo(
+    () => tenders.filter((t) => t.country === countryCode && t.reviewState === "Approved").length,
+    [tenders, countryCode],
+  );
 
   const sourceLabel = (id?: number | null) => {
     const s = sources.find((row) => row.id === id);
@@ -364,7 +435,6 @@ function App() {
         setSelected(focus);
         setEditingTenderId(focus.id);
       }
-      setTenderTab("review");
       setProgress(100);
       // Show the extraction summary; the user presses OK to continue.
       setShowUpload(false);
@@ -404,10 +474,12 @@ function App() {
         errors?: { url: string; error: string }[];
         error?: string;
         skipped?: boolean;
+        unchanged?: boolean; // page is byte-identical to the last successful check — see lib/url-state.mjs
         message?: string;
         note?: string;
       } | null;
-      if (data?.skipped) return { tenders: [], skipped: data.message || "nothing new" };
+      if (data?.skipped || data?.unchanged)
+        return { tenders: [], skipped: data.message || "nothing new" };
       if (!res.ok || !data?.tenders?.length)
         return {
           tenders: [],
@@ -419,50 +491,9 @@ function App() {
     }
   };
 
-  // Cross-run dedupe key: tender number within a country. With no number, fall
-  // back to title + a disambiguator (issuing entity, or the source-page host)
-  // so two unrelated tenders with similar generic titles don't collapse.
-  const tenderDedupeKey = (t: Partial<Tender>) => {
-    const c = (t.country || countryCode).toUpperCase();
-    const num = (t.tenderNumber || "").trim().toLowerCase();
-    if (num) return `${c}|#${num}`;
-    const title = (t.tndrNameAr || t.tndrNameEn || "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase()
-      .slice(0, 60);
-    if (!title) return "";
-    let host = "";
-    try {
-      host = t.sourceUrl ? new URL(t.sourceUrl).host : "";
-    } catch {
-      /* ignore */
-    }
-    const disambig = (t.entityName || "").trim().toLowerCase() || host;
-    return `${c}|${disambig}|${title}`;
-  };
-
-  // Split freshly-extracted tenders into ones not already in the database and a
-  // count of the ones that were (same tender number → already pulled).
-  const splitAgainstExisting = (incoming: Partial<Tender>[]) => {
-    const have = new Set(tenders.map(tenderDedupeKey).filter(Boolean));
-    const fresh: Partial<Tender>[] = [];
-    let duplicates = 0;
-    for (const t of incoming) {
-      const k = tenderDedupeKey(t);
-      if (k && have.has(k)) {
-        duplicates++;
-        continue;
-      }
-      if (k) have.add(k); // also collapse repeats within this run
-      fresh.push(t);
-    }
-    return { fresh, duplicates };
-  };
-
   // Save extracted rows in one bulk transaction. Returns the completed rows
-  // (with DB ids) plus how many the server rejected as already-on-file (a
-  // backstop for stale client dedupe state).
+  // (with DB ids). No dedupe against what's already on file — every tender
+  // found gets saved as its own row, duplicates included; clean-up is manual.
   const saveExtracted = async (raw: Partial<Tender>[]) => {
     const rows = raw.map((t) =>
       completeTender({
@@ -473,17 +504,8 @@ function App() {
       }),
     );
     const { results } = await bulkSave(rows);
-    let serverDupes = 0;
-    const kept: Tender[] = [];
-    rows.forEach((t, i) => {
-      const r = results[i];
-      if (r?.duplicate) serverDupes++;
-      else {
-        if (r?.id) t.id = Number(r.id);
-        kept.push(t);
-      }
-    });
-    return { rows: kept, serverDupes };
+    rows.forEach((t, i) => { if (results[i]?.id) t.id = Number(results[i].id); });
+    return { rows };
   };
 
   // POST tenders to the bulk endpoint, chunked to the server's per-call cap.
@@ -520,31 +542,9 @@ function App() {
         return;
       }
       if (out.error) throw new Error(out.error);
-      const { fresh, duplicates } = splitAgainstExisting(out.tenders);
-      if (!fresh.length) {
-        setBlockingNotice(
-          text(
-            language,
-            `All ${duplicates} tender${duplicates === 1 ? "" : "s"} on the page were already pulled earlier — nothing new to save.`,
-            `جميع العطاءات (${duplicates}) في الصفحة تم سحبها سابقاً — لا يوجد جديد لحفظه.`,
-          ),
-        );
-        return;
-      }
-      const { rows, serverDupes } = await saveExtracted(fresh);
-      if (!rows.length) {
-        setBlockingNotice(
-          text(
-            language,
-            "Every tender on the page was already on file — nothing new saved.",
-            "كل عطاء في الصفحة موجود مسبقاً — لم يُحفظ أي جديد.",
-          ),
-        );
-        return;
-      }
+      const { rows } = await saveExtracted(out.tenders);
       const freshList = (await (await fetch(tendersUrl)).json()) as Tender[];
       setTenders(freshList.map(completeTender));
-      setTenderTab("review");
       setTenderUrl("");
       setWatchAdd("");
       setExtractionSummary({
@@ -553,7 +553,7 @@ function App() {
         failed: 0,
         firstId: rows[0]?.id ?? 0,
         via: "url",
-        duplicates: duplicates + serverDupes,
+        duplicates: 0,
         message: out.note,
         sourceUrl: importedUrl,
       });
@@ -564,90 +564,209 @@ function App() {
     }
   };
 
-  // Parse an exported browser bookmarks file into a link queue.
-  const MAX_QUEUE = 80;
+  // Parse an exported browser bookmarks file into a link queue. Appends onto
+  // whatever's already queued (dedup'd) instead of replacing it, so a second
+  // file — or the same file re-exported with a few more bookmarks — can be
+  // dropped in while a batch is already running.
   const loadBookmarks = async (file: File) => {
     setUrlError("");
     setUrlNotice("");
     const doc = new DOMParser().parseFromString(await file.text(), "text/html");
-    let urls = Array.from(
+    const found = Array.from(
       new Set(
         Array.from(doc.querySelectorAll("a[href]"))
           .map((a) => a.getAttribute("href") || "")
           .filter((h) => /^https?:\/\//i.test(h)),
       ),
     );
-    if (!urls.length) {
+    if (!found.length) {
       setUrlError(text(language, "No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."));
-      setQueue([]);
       return;
     }
-    if (urls.length > MAX_QUEUE) {
-      urls = urls.slice(0, MAX_QUEUE);
+    const existing = new Set(queue.map((it) => it.url));
+    const roomLeft = Math.max(0, MAX_QUEUE - queue.length);
+    let added = found.filter((u) => !existing.has(u));
+    const truncated = added.length > roomLeft;
+    added = added.slice(0, roomLeft);
+    if (!added.length) {
       setUrlNotice(
-        text(language, `Using the first ${MAX_QUEUE} links.`, `سيتم استخدام أول ${MAX_QUEUE} رابط.`),
+        truncated
+          ? text(language, `Queue is already at the ${MAX_QUEUE}-link cap.`, `القائمة وصلت إلى الحد الأقصى ${MAX_QUEUE} رابط.`)
+          : text(language, "Those links are already in the queue.", "هذه الروابط موجودة بالفعل في القائمة."),
+      );
+      return;
+    }
+    setQueue((q) => [...q, ...added.map((url) => ({ url, status: "pending" as const, found: 0 }))]);
+    // queueLimit is a batch size (how many per click), not tied to queue length,
+    // so newly added links just join the pending pool — they're picked up by
+    // this run's next batch if it's still going, or by the next "Continue".
+    if (truncated) {
+      setUrlNotice(
+        text(language, `Added ${added.length} — the rest would exceed the ${MAX_QUEUE}-link cap.`, `أُضيف ${added.length} — البقية تتجاوز الحد الأقصى ${MAX_QUEUE} رابط.`),
       );
     }
-    setQueue(urls.map((url) => ({ url, status: "pending", found: 0 })));
-    setQueueLimit(urls.length);
+    // Look up which of these were already checked before (any earlier run —
+    // this session or not), so the list shows it and "Start from here" has
+    // something to go on. Best-effort: a failed lookup just leaves items
+    // showing as never-checked, nothing breaks.
+    fetch("/api/url-state/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ urls: added }),
+    })
+      .then((r) => r.json())
+      .then((states: Record<string, { lastSeenAt?: string; lastStatus?: string }>) => {
+        if (!states || !Object.keys(states).length) return;
+        setQueue((q) =>
+          q.map((it) => (states[it.url] ? { ...it, lastSeenAt: states[it.url].lastSeenAt, lastStatus: states[it.url].lastStatus } : it)),
+        );
+      })
+      .catch(() => {});
   };
 
-  // Work through the queue one link at a time: skip (nothing new / site down) →
-  // next; collect everything found, then save in one pass.
+  // Mark every PENDING link before this one as manually skipped, so the next
+  // Run/Continue starts exactly here instead of at the top of the list.
+  const startFromHere = (idx: number) => {
+    setQueue((q) =>
+      q.map((it, i) =>
+        i < idx && it.status === "pending"
+          ? { ...it, status: "skipped", found: 0, note: text(language, "Skipped — you chose to start from a later link", "تم التخطي — اخترت البدء من رابط لاحق") }
+          : it,
+      ),
+    );
+  };
+
+  // Work through up to `queueLimit` PENDING links (not a fixed index range —
+  // "Continue" re-runs this on whatever's still pending, so it never re-does
+  // links that already finished). Each link is saved to the DB as soon as it's
+  // extracted, not batched up for one save at the very end — so Stop, a crash,
+  // or a reload can lose at most the ONE link that was mid-flight, never the
+  // links already done in this run.
   const runQueue = async () => {
-    if (!sourceId || !queue.length || queueRunning) return;
+    if (!sourceId || queueRunning) return;
+    const pending = queue.map((it, i) => (it.status === "pending" ? i : -1)).filter((i) => i >= 0);
+    if (!pending.length) return;
+    const batch = pending.slice(0, Math.max(1, queueLimit));
+
     setQueueRunning(true);
+    queueStopRef.current = false;
     setUrlError("");
     setUrlNotice("");
-    const collected: Partial<Tender>[] = [];
+    const runStartedAt = Date.now();
+    let savedCount = 0;
     let failed = 0;
     let noNew = 0;
-    const runCount = Math.min(queue.length, Math.max(1, queueLimit));
-    for (let i = 0; i < runCount; i++) {
-      const item = queue[i];
-      setQueue((q) => q.map((it, idx) => (idx === i ? { ...it, status: "running" } : it)));
+    let firstSavedId = 0;
+    let stopped = false;
+    const logEntries: RunLogEntry[] = [];
+
+    for (const idx of batch) {
+      if (queueStopRef.current) { stopped = true; break; }
+      const item = queue[idx];
+      const itemStart = Date.now();
+      setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running" } : it)));
       const out = await extractOneUrl(item.url);
+      const durationMs = Date.now() - itemStart;
       let next: QueueItem;
-      if (out.skipped) { noNew++; next = { ...item, status: "skipped", found: 0, note: out.skipped }; }
-      else if (out.error) { failed++; next = { ...item, status: "failed", found: 0, note: out.error }; }
-      else {
-        collected.push(...out.tenders);
-        next = { ...item, status: "done", found: out.tenders.length };
+      let tendersSaved = 0;
+      // No dedupe against what's already on file — every tender this link
+      // yields gets saved as its own row.
+      if (out.skipped) {
+        noNew++;
+        next = { ...item, status: "skipped", found: 0, note: out.skipped, durationMs };
+      } else if (out.error) {
+        failed++;
+        next = { ...item, status: "failed", found: 0, note: out.error, durationMs };
+      } else if (out.tenders.length) {
+        const { rows } = await saveExtracted(out.tenders);
+        savedCount += rows.length;
+        tendersSaved = rows.length;
+        if (!firstSavedId && rows[0]?.id) firstSavedId = rows[0].id;
+        next = { ...item, status: "done", found: out.tenders.length, durationMs, note: out.note };
+      } else {
+        next = { ...item, status: "done", found: 0, durationMs };
       }
-      setQueue((q) => q.map((it, idx) => (idx === i ? next : it)));
+      setQueue((q) => q.map((it, j) => (j === idx ? next : it)));
+      logEntries.push({
+        url: item.url,
+        status: next.status,
+        reason: next.note || "",
+        tendersFound: next.found,
+        tendersSaved,
+        durationMs,
+      });
     }
-    const { fresh: toSave, duplicates } = splitAgainstExisting(collected);
-
-    const { rows, serverDupes } = toSave.length
-      ? await saveExtracted(toSave)
-      : { rows: [] as Tender[], serverDupes: 0 };
-    const totalDupes = duplicates + serverDupes;
     setQueueRunning(false);
+    const totalMs = Date.now() - runStartedAt;
+    setLastRun({ totalMs, entries: logEntries, savedCount, failed, noNew, stopped });
 
-    // Nothing new across the whole batch → a modal the user must acknowledge.
-    if (!rows.length) {
-      setBlockingNotice(
-        text(
-          language,
-          `Batch finished — no new tenders. ${totalDupes} already on file, ${noNew} link(s) had nothing new, ${failed} failed.`,
-          `انتهت الدفعة — لا عطاءات جديدة. ${totalDupes} موجودة مسبقاً، ${noNew} رابط بلا جديد، ${failed} فشل.`,
-        ),
+    if (stopped) {
+      setUrlNotice(
+        savedCount
+          ? text(language, `Stopped — ${savedCount} new tender(s) already saved before you stopped it.`, `تم الإيقاف — تم حفظ ${savedCount} عطاء جديد قبل الإيقاف.`)
+          : text(language, "Stopped.", "تم الإيقاف."),
       );
+    }
+
+    if (!savedCount) {
+      if (!stopped) {
+        setBlockingNotice(
+          text(
+            language,
+            `Batch finished — no new tenders. ${noNew} link(s) had nothing new, ${failed} failed.`,
+            `انتهت الدفعة — لا عطاءات جديدة. ${noNew} رابط بلا جديد، ${failed} فشل.`,
+          ),
+        );
+      }
       return;
     }
 
     const fresh = (await (await fetch(tendersUrl)).json()) as Tender[];
     setTenders(fresh.map(completeTender));
-    setTenderTab("review");
     setExtractionSummary({
-      tenders: rows.length,
+      tenders: savedCount,
       images: 0,
       failed,
-      firstId: rows[0]?.id ?? 0,
+      firstId: firstSavedId,
       via: "batch",
-      duplicates: totalDupes,
+      duplicates: 0,
     });
   };
+
+  // Full detail of the most recently finished batch — feeds the "Download log"
+  // button. Kept in memory only; nothing is written to disk automatically.
+  const downloadRunLog = () => {
+    if (!lastRun) return;
+    const payload = {
+      generatedAt: new Date().toISOString(),
+      country: countryCode,
+      totalDurationSec: +(lastRun.totalMs / 1000).toFixed(1),
+      linksProcessed: lastRun.entries.length,
+      tendersSaved: lastRun.savedCount,
+      failed: lastRun.failed,
+      skippedNoNew: lastRun.noNew,
+      stoppedEarly: lastRun.stopped,
+      links: lastRun.entries.map((e) => ({ ...e, durationSec: +(e.durationMs / 1000).toFixed(1) })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `batch-log-${countryCode}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  };
+  const stopQueue = () => { queueStopRef.current = true; };
+
+  // This queue runs in the browser tab, not on the server — a reload or closed
+  // tab genuinely stops it (unlike the scheduled scraper, which runs server-
+  // side). Per-item saving above means you lose at most the one link that was
+  // mid-flight, not the whole batch, but warn before it happens regardless.
+  useEffect(() => {
+    if (!queueRunning) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [queueRunning]);
   const exportCsv = () => {
     const headers = [
       "tender_id",
@@ -797,7 +916,7 @@ function App() {
       } else {
         setShowDetailModal(false);
         setEditingTenderId(null);
-        setTenderTab("approved");
+        setIngestMode("approved");
       }
     } catch (err) {
       console.error("Approval failed:", err);
@@ -918,6 +1037,9 @@ function App() {
             onError={(e) => { e.currentTarget.style.display = "none"; }}
           />
           <strong>{brandName}</strong>
+          <span className="beta-badge" title={text(language, "Pre-launch build — expect rough edges", "نسخة ما قبل الإطلاق — قد تظهر بعض المشاكل")}>
+            {text(language, "BETA", "تجريبي")} <span className="beta-version">v{pkg.version}</span>
+          </span>
         </div>
         <nav className="topbar-nav">
           <button
@@ -933,11 +1055,13 @@ function App() {
             <Globe2 size={15} /> {text(language, "URL", "رابط")}
           </button>
           <button
-            className={ingestMode === "scheduled" ? "active" : ""}
-            onClick={() => setIngestMode("scheduled")}
+            className={ingestMode === "approved" ? "active" : ""}
+            onClick={() => setIngestMode("approved")}
           >
-            <CalendarDays size={15} /> {text(language, "Scheduled", "المجدولة")}
+            <CheckCircle2 size={15} /> {text(language, "Approved", "معتمد")}
+            {approvedCount > 0 && <span className="nav-badge">{approvedCount}</span>}
           </button>
+          {/* Scheduled tab hidden for now — backend/watchlists still run, just no nav entry. */}
         </nav>
         <div className="topbar-center">
           <CountryPicker
@@ -949,8 +1073,11 @@ function App() {
           <ProfileMenu
             language={language}
             username={username}
+            role={role}
             avatarUrl={avatarUrl}
             onOpenProfile={() => setIngestMode("profile")}
+            onOpenUsage={() => setIngestMode("usage")}
+            onOpenUsers={() => setIngestMode("users")}
             onSignOut={signOut}
           />
         </div>
@@ -960,6 +1087,10 @@ function App() {
         <main className="main-content">
           {ingestMode === "scheduled" ? (
             <Scheduled language={language} country={countryCode} />
+          ) : ingestMode === "usage" ? (
+            <Usage language={language} />
+          ) : ingestMode === "users" ? (
+            <Users language={language} />
           ) : ingestMode === "profile" ? (
             <Profile
               language={language}
@@ -996,36 +1127,14 @@ function App() {
             {ingestMode === "url" && (
               <section className="upload-center url-center">
                 <div>
-                  <h2>{text(language, "Import tenders from a URL", "استيراد العطاءات من رابط")}</h2>
+                  <h2>{text(language, "Batch link checker", "فاحص الروابط الدفعي")}</h2>
                   <p>
                     {text(
                       language,
-                      "Paste a single tender page or a listing page. Every tender found becomes a review row.",
-                      "الصق رابط صفحة عطاء واحد أو صفحة قائمة. كل عطاء يتم العثور عليه يصبح صفاً للمراجعة.",
+                      "Load a bookmarks file and work through it in batches. Every tender found becomes a review row.",
+                      "حمّل ملف إشارات مرجعية واعمل عليه على دفعات. كل عطاء يتم العثور عليه يصبح صفاً للمراجعة.",
                     )}
                   </p>
-                </div>
-                <div className="url-entry">
-                  <input
-                    type="url"
-                    dir="ltr"
-                    placeholder="https://…"
-                    value={tenderUrl}
-                    onChange={(event) => setTenderUrl(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && tenderUrl.trim() && sourceId && !urlBusy) importFromUrl();
-                    }}
-                  />
-                  <button
-                    className="primary-button"
-                    disabled={!tenderUrl.trim() || !sourceId || urlBusy}
-                    onClick={importFromUrl}
-                  >
-                    <Globe2 size={15} />
-                    {urlBusy
-                      ? text(language, "Reading the page…", "جارٍ قراءة الصفحة…")
-                      : text(language, "Extract tenders", "استخراج العطاءات")}
-                  </button>
                 </div>
                 <div className="center-source">
                   <span>tender_source</span>
@@ -1070,16 +1179,18 @@ function App() {
                     <span className="url-since-opt">{text(language, "optional", "اختياري")}</span>
                   )}
                 </div>
-                <div className="bm-batch">
+
+                <div className="bm-batch bm-batch--primary">
                   <div className="bm-batch-head">
                     <FileText size={15} />
                     <span>{text(language, "Or run a batch from a bookmarks file", "أو شغّل دفعة من ملف إشارات مرجعية")}</span>
                     <label className="bm-upload">
-                      {text(language, "Choose .html", "اختر ملف .html")}
+                      {queue.length
+                        ? text(language, "Add more links", "إضافة روابط أخرى")
+                        : text(language, "Choose .html", "اختر ملف .html")}
                       <input
                         type="file"
                         accept=".html,.htm,text/html"
-                        disabled={queueRunning}
                         onChange={(e) => {
                           const f = e.target.files?.[0];
                           if (f) loadBookmarks(f);
@@ -1088,78 +1199,171 @@ function App() {
                       />
                     </label>
                   </div>
-                  {queue.length > 0 && (
-                    <>
-                      <ul className="bm-list">
-                        {queue.map((it, i) => (
-                          <li
-                            key={it.url + i}
-                            className={`bm-item bm-${it.status}${i >= queueLimit ? " bm-out" : ""}`}
-                          >
-                            <span className="bm-status">
-                              {it.status === "running" ? (
-                                <Loader size={13} className="spin" />
-                              ) : it.status === "done" ? (
-                                <CheckCircle2 size={13} />
-                              ) : it.status === "failed" ? (
-                                <AlertCircle size={13} />
-                              ) : it.status === "skipped" ? (
-                                <ArrowRight size={13} />
-                              ) : (
-                                <span className="bm-dot" />
-                              )}
-                            </span>
-                            <span className="bm-url" title={it.note || it.url}>
-                              {it.url.replace(/^https?:\/\//, "")}
-                            </span>
-                            <span className="bm-meta">
-                              {it.status === "done"
-                                ? `+${it.found}`
-                                : it.status === "skipped"
-                                  ? text(language, "no new", "لا جديد")
-                                  : it.status === "failed"
-                                    ? text(language, "failed", "فشل")
-                                    : ""}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                      <div className="bm-actions">
-                        <label className="bm-limit">
-                          {text(language, "First", "أول")}
-                          <input
-                            type="number"
-                            min={1}
-                            max={queue.length}
-                            value={queueLimit}
-                            disabled={queueRunning}
-                            onChange={(e) =>
-                              setQueueLimit(
-                                Math.max(1, Math.min(queue.length, Number(e.target.value) || 1)),
-                              )
-                            }
-                          />
-                          {text(language, `of ${queue.length}`, `من ${queue.length}`)}
-                        </label>
-                        <button
-                          className="primary-button"
-                          disabled={!sourceId || queueRunning}
-                          onClick={runQueue}
-                        >
-                          <Globe2 size={15} />
-                          {queueRunning
-                            ? text(language, "Running…", "جارٍ التنفيذ…")
-                            : text(language, `Run ${queueLimit} link${queueLimit === 1 ? "" : "s"}`, `تشغيل ${queueLimit} رابط`)}
-                        </button>
-                        {!queueRunning && (
-                          <button className="url-since-clear" onClick={() => setQueue([])}>
-                            {text(language, "Clear list", "مسح القائمة")}
-                          </button>
-                        )}
-                      </div>
-                    </>
-                  )}
+                  {queue.length > 0 && (() => {
+                    const pendingCount = queue.filter((it) => it.status === "pending").length;
+                    const doneCount = queue.filter((it) => it.status === "done").length;
+                    const failedCount = queue.filter((it) => it.status === "failed").length;
+                    const skippedCount = queue.filter((it) => it.status === "skipped").length;
+                    const nextBatchSize = Math.min(pendingCount, Math.max(1, queueLimit));
+                    let pendingSeen = 0;
+                    return (
+                      <>
+                        <ul className="bm-list">
+                          {queue.map((it, i) => {
+                            const inNextBatch = it.status === "pending" && pendingSeen < nextBatchSize;
+                            if (it.status === "pending") pendingSeen++;
+                            const reason =
+                              it.status === "failed" || it.status === "skipped" ? it.note || "" : "";
+                            return (
+                              <li
+                                key={it.url + i}
+                                className={`bm-item bm-${it.status}${it.status === "pending" && !inNextBatch ? " bm-out" : ""}`}
+                              >
+                                <span className="bm-num">{i + 1}</span>
+                                <span className="bm-status">
+                                  {it.status === "running" ? (
+                                    <Loader size={13} className="spin" />
+                                  ) : it.status === "done" ? (
+                                    <CheckCircle2 size={13} />
+                                  ) : it.status === "failed" ? (
+                                    <AlertCircle size={13} />
+                                  ) : it.status === "skipped" ? (
+                                    <ArrowRight size={13} />
+                                  ) : (
+                                    <span className="bm-dot" />
+                                  )}
+                                </span>
+                                <a
+                                  className="bm-url"
+                                  href={it.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  title={[reason, it.lastSeenAt && `${text(language, "Last checked", "آخر فحص")}: ${new Date(it.lastSeenAt).toLocaleString()}`, it.url].filter(Boolean).join(" — ")}
+                                >
+                                  {it.url.replace(/^https?:\/\//, "")}
+                                </a>
+                                {it.status === "pending" && it.lastSeenAt && (
+                                  <span className="bm-lastseen">
+                                    <History size={11} /> {timeAgo(it.lastSeenAt, language)}
+                                  </span>
+                                )}
+                                {it.durationMs != null && (
+                                  <span className="bm-duration">
+                                    <Clock size={10} /> {(it.durationMs / 1000).toFixed(1)}s
+                                  </span>
+                                )}
+                                <span className="bm-meta" title={reason}>
+                                  {it.status === "done"
+                                    ? `+${it.found}`
+                                    : reason
+                                      ? reason.length > 26 ? reason.slice(0, 25) + "…" : reason
+                                      : it.status === "skipped"
+                                        ? text(language, "no new", "لا جديد")
+                                        : it.status === "failed"
+                                          ? text(language, "failed", "فشل")
+                                          : ""}
+                                </span>
+                                {it.status === "pending" && i > 0 && (
+                                  <button
+                                    type="button"
+                                    className="bm-starthere"
+                                    title={text(language, "Start the queue here — skip everything above", "ابدأ القائمة من هنا — تخطَّ كل ما فوق")}
+                                    onClick={() => startFromHere(i)}
+                                  >
+                                    <PlayCircle size={13} />
+                                  </button>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                        <p className="bm-summary">
+                          {text(
+                            language,
+                            `${doneCount} done · ${pendingCount} pending · ${skippedCount} no-new · ${failedCount} failed`,
+                            `${doneCount} منجز · ${pendingCount} قيد الانتظار · ${skippedCount} بلا جديد · ${failedCount} فشل`,
+                          )}
+                          {lastRun && (
+                            <>
+                              {" · "}
+                              <Timer size={11} className="bm-summary-icon" />
+                              {text(language, `last run took ${(lastRun.totalMs / 1000).toFixed(1)}s`, `استغرق آخر تشغيل ${(lastRun.totalMs / 1000).toFixed(1)} ث`)}
+                              {" · "}
+                              <button type="button" className="bm-log-link" onClick={downloadRunLog}>
+                                <Download size={11} /> {text(language, "Download log", "تنزيل السجل")}
+                              </button>
+                            </>
+                          )}
+                        </p>
+                        <div className="bm-actions">
+                          <label className="bm-limit">
+                            {text(language, "Batch size", "حجم الدفعة")}
+                            <input
+                              type="number"
+                              min={1}
+                              max={MAX_QUEUE}
+                              value={queueLimitText}
+                              disabled={queueRunning}
+                              onChange={(e) => setQueueLimitText(e.target.value)}
+                              onBlur={() => setQueueLimitText(String(queueLimit))}
+                            />
+                          </label>
+                          {queueRunning ? (
+                            <button className="danger-button" onClick={stopQueue}>
+                              <X size={15} /> {text(language, "Stop", "إيقاف")}
+                            </button>
+                          ) : (
+                            <button
+                              className="primary-button"
+                              disabled={!sourceId || !pendingCount || !canWrite}
+                              title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
+                              onClick={runQueue}
+                            >
+                              <Globe2 size={15} />
+                              {doneCount + failedCount + skippedCount > 0
+                                ? text(language, `Continue — ${nextBatchSize} more`, `متابعة — ${nextBatchSize} أخرى`)
+                                : text(language, `Run ${nextBatchSize} link${nextBatchSize === 1 ? "" : "s"}`, `تشغيل ${nextBatchSize} رابط`)}
+                            </button>
+                          )}
+                          {!queueRunning && (
+                            <button className="url-since-clear" onClick={() => setQueue([])}>
+                              {text(language, "Clear list", "مسح القائمة")}
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
+
+                <details className="url-single">
+                  <summary>{text(language, "Or check a single link", "أو تحقق من رابط واحد")}</summary>
+                  <div className="url-entry">
+                    <input
+                      type="url"
+                      dir="ltr"
+                      placeholder="https://…"
+                      value={tenderUrl}
+                      onChange={(event) => setTenderUrl(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && tenderUrl.trim() && sourceId && !urlBusy) importFromUrl();
+                      }}
+                    />
+                    <button
+                      className="primary-button"
+                      disabled={!tenderUrl.trim() || !sourceId || urlBusy || !canWrite}
+                      title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
+                      onClick={importFromUrl}
+                    >
+                      <Globe2 size={15} />
+                      {urlBusy
+                        ? text(language, "Reading the page…", "جارٍ قراءة الصفحة…")
+                        : text(language, "Extract tenders", "استخراج العطاءات")}
+                    </button>
+                  </div>
+                </details>
+
                 {!sourceId && (
                   <p style={{ margin: 0, color: "#ae5e3c", fontSize: 10, fontWeight: 700 }}>
                     {text(language, "⚠ Select a source before extracting.", "⚠ اختر مصدراً قبل الاستخراج.")}
@@ -1247,22 +1451,15 @@ function App() {
             )}
 
             <section className="table-panel">
-              {/* Status Tabs */}
               <div className="tender-tabs">
-                <button
-                  className={`tender-tab ${tenderTab === "review" ? "active" : ""}`}
-                  onClick={() => setTenderTab("review")}
-                >
-                  {text(language, "Under Review", "قيد المراجعة")}
-                  <span className="tab-badge tab-badge-review">{reviewTenders.length}</span>
-                </button>
-                <button
-                  className={`tender-tab ${tenderTab === "approved" ? "active" : ""}`}
-                  onClick={() => setTenderTab("approved")}
-                >
-                  {text(language, "Approved", "معتمد")}
-                  <span className="tab-badge tab-badge-approved">{approvedTenders.length}</span>
-                </button>
+                <span className="tender-tab tender-tab--label">
+                  {ingestMode === "approved"
+                    ? text(language, "Approved", "معتمد")
+                    : text(language, "Under Review", "قيد المراجعة")}
+                  <span className={`tab-badge ${ingestMode === "approved" ? "tab-badge-approved" : "tab-badge-review"}`}>
+                    {tabTenders.length}
+                  </span>
+                </span>
                 <div className="tender-tabs-toolbar">
                   <div className="search-wrap">
                     <Search size={16} />
@@ -1326,7 +1523,7 @@ function App() {
                         key={tender.id}
                         onClick={() => {
                           setSelected(tender);
-                          setEditingTenderId(tender.id);
+                          if (canWrite) setEditingTenderId(tender.id); // viewers get the read-only Field view instead
                           setShowDetailModal(true);
                         }}
                         className={
@@ -1394,7 +1591,7 @@ function App() {
                                   onClick={(event) => {
                                     event.stopPropagation();
                                     setSelected(tender);
-                                    setEditingTenderId(tender.id);
+                                    if (canWrite) setEditingTenderId(tender.id);
                                     setShowDetailModal(true);
                                   }}
                                 >
@@ -1455,7 +1652,7 @@ function App() {
                 </table>
                 {!tabTenders.length && (
                   <div className="empty-state">
-                    {tenderTab === "approved"
+                    {ingestMode === "approved"
                       ? text(language, "No approved tenders yet. Publish some to see them here.", "لا توجد عطاءات معتمدة بعد. انشر بعضها لترى النتائج هنا.")
                       : <>{text(language, "No tenders under review for", "لا توجد عطاءات قيد المراجعة لـ")} {activeCountry.name}.</>}
                   </div>
@@ -1629,7 +1826,7 @@ function App() {
                   <h2>{selected.tndrNameEn || text(language, "Untitled tender", "عطاء بدون عنوان")}</h2>
                   <p dir="rtl" style={{ fontFamily: "'Cairo', sans-serif" }}>{selected.tndrNameAr || "لا يوجد عنوان عربي"}</p>
                 </div>
-                {editingTenderId !== selected.id && (
+                {editingTenderId !== selected.id && canWrite && (
                   <button
                     className="edit-button"
                     onClick={() => setEditingTenderId(selected.id)}
@@ -1731,6 +1928,14 @@ function App() {
                     <div className="edit-field edit-field-wide"><label>{text(language, "Qualifications", "المؤهلات المطلوبة")}</label><textarea value={selected.qualifications ?? ""} onChange={(e) => updateTender(selected.id, "qualifications", e.target.value)} /></div>
                     <div className="edit-field edit-field-wide"><label>{text(language, "Description (English)", "الوصف (إنجليزي)")}</label><textarea data-field="descriptionEn" value={selected.descriptionEn ?? ""} onChange={(e) => updateTender(selected.id, "descriptionEn", e.target.value)} /></div>
                     <div className="edit-field edit-field-wide" dir="rtl"><label>الوصف (عربي)</label><textarea data-field="descriptionAr" value={selected.descriptionAr ?? ""} onChange={(e) => updateTender(selected.id, "descriptionAr", e.target.value)} /></div>
+                    <div className="edit-field edit-field-wide">
+                      <label>{text(language, "Notes", "ملاحظات")}</label>
+                      <textarea
+                        placeholder={text(language, "Internal notes — status, follow-ups, anything worth flagging for the next person reviewing this tender.", "ملاحظات داخلية — الحالة، المتابعات، أي شيء يستحق الإشارة إليه للمراجع التالي.")}
+                        value={selected.notes ?? ""}
+                        onChange={(e) => updateTender(selected.id, "notes", e.target.value)}
+                      />
+                    </div>
                   </>
                 ) : (
                   <>
@@ -1781,30 +1986,34 @@ function App() {
                     <Field label="submission_location" value={selected.submissionLocation || "—"} />
                     <Field label="description_en" value={selected.descriptionEn || "—"} />
                     <Field label="description_ar" value={selected.descriptionAr || "—"} />
+                    <Field label="notes" value={selected.notes || "—"} />
                     <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
                   </>
                 )}
               </div>
 
               {/* Supplementary attachments — separate from the auto-extracted
-                  source image/doc above. Drag files in, or Ctrl+U. */}
+                  source image/doc above. Drag files in, or Ctrl+U. Viewers see
+                  the existing chips (read-only) but can't add/remove. */}
               <div
                 className={`attach-zone${attachDrag ? " attach-zone--over" : ""}`}
-                onDragOver={(e) => { e.preventDefault(); setAttachDrag(true); }}
-                onDragLeave={() => setAttachDrag(false)}
-                onDrop={(e) => {
+                onDragOver={canWrite ? (e) => { e.preventDefault(); setAttachDrag(true); } : undefined}
+                onDragLeave={canWrite ? () => setAttachDrag(false) : undefined}
+                onDrop={canWrite ? (e) => {
                   e.preventDefault();
                   setAttachDrag(false);
                   if (e.dataTransfer.files.length) uploadAttachments(e.dataTransfer.files);
-                }}
+                } : undefined}
               >
                 <div className="attach-zone-head">
                   <Paperclip size={13} />
                   <span>{text(language, "Attachments", "المرفقات")}</span>
-                  <button type="button" className="attach-add" onClick={() => attachInputRef.current?.click()} disabled={attachBusy}>
-                    {attachBusy ? <Loader size={12} className="spin" /> : <FilePlus2 size={12} />}
-                    {text(language, "Add file", "إضافة ملف")}
-                  </button>
+                  {canWrite && (
+                    <button type="button" className="attach-add" onClick={() => attachInputRef.current?.click()} disabled={attachBusy}>
+                      {attachBusy ? <Loader size={12} className="spin" /> : <FilePlus2 size={12} />}
+                      {text(language, "Add file", "إضافة ملف")}
+                    </button>
+                  )}
                   <input
                     ref={attachInputRef}
                     type="file"
@@ -1819,15 +2028,19 @@ function App() {
                     {(selected.attachmentUrls ?? []).map((u) => (
                       <li key={u} className="attach-chip">
                         <a href={u} target="_blank" rel="noreferrer" dir="ltr">{u.split("/").pop()}</a>
-                        <button type="button" onClick={() => removeAttachment(u)} title={text(language, "Remove", "إزالة")}>
-                          <X size={11} />
-                        </button>
+                        {canWrite && (
+                          <button type="button" onClick={() => removeAttachment(u)} title={text(language, "Remove", "إزالة")}>
+                            <X size={11} />
+                          </button>
+                        )}
                       </li>
                     ))}
                   </ul>
                 ) : (
                   <p className="attach-hint">
-                    {text(language, "Drop PDF/PNG/JPG files here, or press Ctrl+U", "أفلت ملفات PDF أو PNG أو JPG هنا، أو اضغط Ctrl+U")}
+                    {canWrite
+                      ? text(language, "Drop PDF/PNG/JPG files here, or press Ctrl+U", "أفلت ملفات PDF أو PNG أو JPG هنا، أو اضغط Ctrl+U")
+                      : text(language, "No attachments.", "لا مرفقات.")}
                   </p>
                 )}
                 {attachError && <p className="attach-error">{attachError}</p>}
@@ -1864,7 +2077,7 @@ function App() {
                         : text(language, "Translate → عربي", "ترجمة ← عربي")}
                     </button>
                   )}
-                {(() => {
+                {canWrite && (() => {
                   const missing = missingFieldsFor(selected);
                   const incomplete = missing.length > 0;
                   return (
@@ -2083,7 +2296,8 @@ function App() {
 
             <button
               className="primary-button full-width"
-              disabled={!files.length || !sourceId || (progress > 0 && progress < 100)}
+              disabled={!files.length || !sourceId || (progress > 0 && progress < 100) || !canWrite}
+              title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
               onClick={processFiles}
             >
               {progress > 0 && progress < 100

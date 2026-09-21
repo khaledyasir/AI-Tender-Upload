@@ -68,7 +68,7 @@
 .topbar-center .country-picker-button:before { content: none; }
 .topbar-center .country-picker-button .country-flag { display: inline !important; font-size: 23px; }
 .topbar-center .country-picker-button .country-flag-image { display: block !important; width: 28px; height: 20px; object-fit: cover; border-radius: 2px; }
-.topbar-center .country-picker-button strong { display: inline !important; flex: 1; color: #243442; font-size: 14px; text-align: left; }
+.topbar-center .country-picker-button strong { display: inline !important; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #243442; font-size: 14px; text-align: left; }
 .topbar-center .country-picker-button .country-language { display: inline !important; padding: 5px 9px; border-radius: 15px; background: #eaf4f2; color: var(--teal); font-size: 10px; font-weight: 700; }
 .topbar-center .country-picker-button svg { display: block !important; margin-left: 0; color: #24727b; }
 .topbar-center .country-picker-menu { position: absolute; top: 60px; left: 0; width: 430px; display: grid; grid-template-columns: 205px 205px; max-height: 625px; overflow: hidden; border: 1px solid #d4e0e0; border-radius: 14px; background: #fff; box-shadow: 0 12px 34px rgba(23,72,74,.19); }
@@ -1058,9 +1058,14 @@ body {
 .bm-meta { flex: 0 0 auto; font-weight: 700; color: #6c8583; }
 .bm-item.bm-done .bm-meta { color: #1c9a6f; }
 .bm-item.bm-failed .bm-meta { color: #c9603a; }
+.bm-lastseen { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; color: #93a3a3; font-size: 9.5px; white-space: nowrap; }
+.bm-starthere { display: grid; place-items: center; flex: 0 0 auto; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: #93a3a3; }
+.bm-starthere:hover { background: var(--tj-teal-tint, #eaf5f4); color: var(--tj-teal, #218b93); }
 .bm-item.bm-out { opacity: .38; }
+.bm-summary { margin: 8px 2px 0; color: #6a8383; font: 10px monospace; }
 .bm-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
 .bm-actions .primary-button { padding: 9px 15px; }
+.bm-actions .danger-button { margin: 0; padding: 9px 15px; }
 .bm-limit { display: inline-flex; align-items: center; gap: 6px; color: #4f7173; font-size: 11px; font-weight: 700; }
 .bm-limit input { width: 56px; padding: 6px 8px; border: 1px solid #c4dcd9; border-radius: 6px; background: #fff; color: #24575b; font-size: 12px; font-family: inherit; }
 .bm-limit input:focus { outline: 0; border-color: var(--teal); }
@@ -1111,7 +1116,11 @@ body {
    ti-mark.png ≈ 682×631, ti-logo.png ≈ 1651×548                            */
 .topbar { height: 86px; padding-top: 6px; padding-bottom: 6px; }
 .page-layout { min-height: calc(100vh - 86px); }
-.logo { gap: 11px; }
+/* .logo sits in a fixed 260px topbar column (line 102) — mark + brand name +
+   beta badge together are too wide for one row at some brand-name lengths
+   ("TenderJordan" etc.), and without flex-wrap the badge's own text wrapped
+   mid-word ("BE" / "TA"). Let the badge drop to its own line instead. */
+.logo { gap: 8px 11px; flex-wrap: wrap; }
 .logo-mark { height: 50px; width: auto; object-fit: contain; display: block; }
 .logo strong { font-size: 23px; }
 .login-logo-img { display: block; width: 200px; max-width: 60%; height: auto; margin: 2px auto 10px; }
@@ -1130,6 +1139,7 @@ body {
 .watchlists .hero { align-items: flex-start; }
 /* a global rule hides .hero > .primary-button (the old Upload button) — re-show ours */
 .watchlists .hero > .primary-button { display: inline-flex; }
+.users .hero > .primary-button { display: inline-flex; }
 .wl-form { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 640px; }
 .wl-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; color: var(--tj-ink-soft); }
 .wl-form input, .wl-form textarea {
@@ -1385,3 +1395,100 @@ body {
 .attach-chip a:hover { text-decoration: underline; }
 .attach-chip button { display: grid; place-items: center; width: 16px; height: 16px; border: 0; border-radius: 50%; background: #f0f4f4; color: #5a7779; cursor: pointer; }
 .attach-chip button:hover { background: #fdeee6; color: #b5461f; }
+
+/* ── Usage dashboard ──────────────────────────────────────────────────── */
+.usage-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
+.usage-stat { display: flex; flex-direction: column; gap: 4px; padding: 16px 18px; background: #fff; border: 1px solid var(--tj-border); border-radius: var(--tj-r-lg); box-shadow: var(--tj-sh-sm); }
+.usage-stat-label { display: inline-flex; align-items: center; gap: 5px; color: var(--tj-ink-soft); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px; }
+.usage-stat strong { font-size: 26px; font-weight: 800; color: var(--tj-ink); font-variant-numeric: tabular-nums; }
+.usage-stat-sub { color: var(--tj-ink-soft); font-size: 11px; }
+
+.usage-chart-wrap { position: relative; padding: 18px 20px 10px; }
+.usage-chart { width: 100%; height: 160px; display: block; overflow: visible; }
+.usage-chart-baseline { stroke: var(--tj-border); stroke-width: 1; }
+.usage-bar { fill: var(--tj-teal); transition: fill .12s var(--tj-ease); cursor: default; }
+.usage-bar--hover { fill: var(--tj-teal-strong); }
+.usage-tooltip {
+  position: absolute; bottom: 34px; transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 1px; padding: 7px 10px;
+  border-radius: 6px; background: var(--tj-ink); color: #fff; font-size: 10.5px;
+  white-space: nowrap; pointer-events: none; box-shadow: var(--tj-sh-sm); z-index: 2;
+}
+.usage-tooltip strong { font-size: 10.5px; font-weight: 700; }
+
+/* ── Batch link checker: made the focus of the URL tab ──────────────────── */
+.bm-batch--primary {
+  width: 100%; padding: 18px 20px; border: 1.5px solid var(--tj-teal, #218b93);
+  border-style: solid; background: #fff; box-shadow: var(--tj-sh-sm, 0 2px 10px rgba(20,86,93,.06));
+}
+.bm-batch--primary .bm-batch-head { font-size: 13px; }
+.bm-num { flex: 0 0 auto; width: 20px; color: #b6c6c6; font: 700 10px monospace; text-align: right; }
+.bm-url { text-decoration: none; }
+.bm-url:hover { text-decoration: underline; }
+.bm-duration { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; color: #a9bcbc; font-size: 9.5px; white-space: nowrap; }
+.bm-summary-icon { vertical-align: -1px; margin-inline-end: 2px; }
+.bm-log-link { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: none; color: var(--teal); font: inherit; font-weight: 700; cursor: pointer; }
+.bm-log-link:hover { text-decoration: underline; }
+
+/* single-URL import demoted to a secondary, collapsed option */
+.url-single { width: min(650px, 100%); margin-top: 4px; }
+.url-single summary { cursor: pointer; color: #6c8583; font-size: 11.5px; font-weight: 700; padding: 4px 0; list-style: none; }
+.url-single summary::-webkit-details-marker { display: none; }
+.url-single summary::before { content: "▸ "; }
+.url-single[open] summary::before { content: "▾ "; }
+.url-single .url-entry { margin-top: 8px; }
+
+/* ── Profile: danger zone (ALLOW_DB_RESET testing-only button) ─────────── */
+.danger-zone { border-color: #f0c7b4; background: #fffaf7; }
+.danger-zone .wl-head h2 { display: flex; align-items: center; gap: 7px; color: #b5461f; }
+.danger-zone-confirm { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.danger-zone-confirm input { padding: 9px 12px; border: 1px solid #f0c7b4; border-radius: var(--tj-r, 8px); background: #fff; color: #b5461f; font-size: 12px; font-family: inherit; width: 180px; }
+.danger-zone-confirm input:focus { outline: 0; border-color: #b5461f; }
+.danger-zone-confirm .danger-button { margin: 0; }
+.danger-zone-confirm .danger-button:disabled { opacity: .5; cursor: default; }
+
+/* ── Approved tab (standalone nav entry) ─────────────────────────────── */
+.tender-tab--label { cursor: default; color: #4c6668; }
+.nav-badge { display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px; background: var(--tj-teal, #218b93); color: #fff; font-size: 9.5px; font-weight: 800; }
+.topbar-nav button.active .nav-badge { background: var(--tj-teal-strong, #15626a); }
+
+/* ── Beta badge (next to the logo) ───────────────────────────────────── */
+/* .logo > span (line 4, legacy) blanket-styles any direct <span> child of
+   .logo as the old letter-mark (display:grid, 35x35, dark box) — it beats a
+   bare .beta-badge class on specificity, so the selector here must scope
+   through .logo too (2 classes > 1 class + 1 tag) and explicitly reset every
+   property that rule sets. */
+.logo > .beta-badge { display: inline-flex; place-items: normal; flex: 0 0 auto; align-items: center; gap: 4px; width: auto; height: auto; padding: 2px 7px; border: 1px solid #f0c9a0; border-radius: 999px; background: #fff6ea; color: #a9691f; font: 800 9px 'DM Sans', sans-serif; letter-spacing: .3px; text-transform: uppercase; white-space: nowrap; cursor: default; }
+.beta-version { color: #c68a3d; font-weight: 700; text-transform: none; letter-spacing: 0; white-space: nowrap; }
+
+/* ── Region abbreviation (e.g. "JO", "WW" for Global) ───────────────────── */
+.country-abbr { flex: 0 0 auto; padding: 1px 5px; border-radius: 4px; background: #eef4f4; color: #7c9698; font: 700 9.5px monospace; letter-spacing: .3px; }
+/* .topbar-center span { display: none; } (line 245, legacy) blanket-hides any
+   bare <span> under .topbar-center — beats a single-class selector on
+   specificity, so the override must match or exceed it (2 classes here). */
+.topbar-center .country-abbr, .topbar-center .profile-menu-role { display: inline-block; }
+.topbar-center .country-picker-button .country-abbr { margin-inline-end: 2px; }
+.topbar-center .country-picker-list button .country-abbr { background: #f4f8f8; }
+.topbar-center .country-picker-list button.selected .country-abbr { background: #d7f0ec; color: var(--tj-teal-strong, #15626a); }
+
+/* ── Manage-users page ───────────────────────────────────────────────── */
+.profile-menu-who > div { display: flex; flex-direction: column; gap: 2px; }
+.profile-menu-role { align-self: flex-start; padding: 1px 6px; border-radius: 4px; background: var(--tj-teal-tint, #eaf5f4); color: var(--tj-teal-strong, #15626a); font-size: 9px; font-weight: 800; text-transform: uppercase; letter-spacing: .3px; }
+.role-legend { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; }
+.role-legend-item { padding: 14px 16px; border-inline-end: 1px solid var(--tj-border, #e3e9e9); }
+.role-legend-item:last-child { border-inline-end: none; }
+.role-legend-title { display: flex; align-items: center; gap: 6px; color: var(--tj-ink, #143c3d); font-size: 12.5px; margin-bottom: 6px; }
+.role-legend-item p { margin: 0; color: var(--tj-ink-soft, #587173); font-size: 11.5px; line-height: 1.5; }
+@media (max-width: 720px) {
+  .role-legend { grid-template-columns: 1fr; }
+  .role-legend-item { border-inline-end: none; border-bottom: 1px solid var(--tj-border, #e3e9e9); }
+  .role-legend-item:last-child { border-bottom: none; }
+}
+.user-form { display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap; padding: 16px; }
+.user-form label { display: flex; flex-direction: column; gap: 5px; color: var(--tj-ink-soft, #587173); font-size: 10.5px; font-weight: 700; }
+.user-form input, .user-form select { padding: 9px 11px; border: 1px solid var(--tj-border-strong, #cdd9d9); border-radius: var(--tj-r, 8px); background: #fff; color: var(--tj-ink, #143c3d); font-size: 12.5px; font-family: inherit; min-width: 160px; }
+.user-row-inactive { opacity: .5; }
+.user-you { color: var(--tj-ink-soft, #8a9a9a); font-weight: 400; }
+.user-role-icon { margin-inline-start: 6px; color: var(--tj-ink-soft, #8a9a9a); vertical-align: middle; }
+.user-row-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.wl-table select { padding: 5px 8px; border: 1px solid var(--tj-border, #e2e8e8); border-radius: 6px; background: #fff; font-size: 11.5px; font-family: inherit; }

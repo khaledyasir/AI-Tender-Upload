@@ -9,6 +9,10 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { extractTenderFromUrl } from './extract-url.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
+import { logUsage } from './lib/usage.mjs';
+import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
+import { enrichFromPdf } from './lib/pdf-enrich.mjs';
+import { ROLES, hashPassword, verifyPassword, requireRole } from './lib/user-auth.mjs';
 import {
   todayISO,
   extractionPrompt,
@@ -21,7 +25,6 @@ import {
   EXT_BY_TYPE,
   sourceBlockFor,
   resolveEntityId,
-  findDuplicateTender,
   insertTender,
   updateTender,
   mapTenderRow,
@@ -45,36 +48,201 @@ app.use((req, res, next) => {
   next();
 });
 // ── Auth ───────────────────────────────────────────────────────────────────
-// Temporary single-account gate. Swap for the TenderJo company DB / employee
-// admin accounts later — only /api/login, /api/logout and the middleware change.
-const ADMIN_USER = process.env.ADMIN_USER || 'admin';
-const ADMIN_PASS = process.env.ADMIN_PASS || 'tenderjo2026';
-const sessions = new Set(); // in-memory bearer tokens (cleared on restart)
+// Multi-user accounts, DB-backed (lib/user-auth.mjs). The very first account
+// is seeded from ADMIN_USER/ADMIN_PASS on first run (lib/db.mjs) so a fresh
+// clone can still log in; every account after that is created through the
+// admin's "Manage users" page and lives only in the database. Sessions map a
+// bearer token to {id, username, role} so routes can check permission level,
+// not just "is logged in".
+const sessions = new Map(); // token -> { id, username, role, createdAt } — cleared on restart
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // a leaked token shouldn't work forever
+
+// Brute-force guard: 5 bad passwords for a username locks it out for 5
+// minutes. In-memory (resets on restart) — enough for a small internal team,
+// not a substitute for a real WAF if this ever faces the open internet.
+const loginAttempts = new Map(); // lowercased username -> { count, lockedUntil }
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 5 * 60 * 1000;
+function loginLockedSecondsLeft(username) {
+  const rec = loginAttempts.get(username.toLowerCase());
+  return rec?.lockedUntil && Date.now() < rec.lockedUntil ? Math.ceil((rec.lockedUntil - Date.now()) / 1000) : 0;
+}
+function recordLoginFailure(username) {
+  const key = username.toLowerCase();
+  const rec = loginAttempts.get(key) || { count: 0, lockedUntil: 0 };
+  rec.count += 1;
+  if (rec.count >= LOGIN_MAX_ATTEMPTS) { rec.lockedUntil = Date.now() + LOGIN_LOCKOUT_MS; rec.count = 0; }
+  loginAttempts.set(key, rec);
+}
+const clearLoginFailures = (username) => loginAttempts.delete(username.toLowerCase());
 
 // Reject unauthenticated /api/* BEFORE the body parser runs, so anonymous
 // callers can't force a 50 MB parse.
 app.use('/api', (req, res, next) => {
   if (req.method === 'OPTIONS' || req.path === '/login' || req.path === '/logout') return next();
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  if (sessions.has(token)) return next();
-  res.status(401).json({ error: 'Authentication required' });
+  const session = sessions.get(token);
+  if (!session || Date.now() - session.createdAt > SESSION_TTL_MS) {
+    sessions.delete(token);
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  req.user = session;
+  next();
 });
 
 app.use(express.json({ limit: '50mb' }));
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', async (req, res) => {
   const { username, password } = req.body || {};
-  if (username === ADMIN_USER && password === ADMIN_PASS) {
+  if (!username || !password) return res.status(401).json({ error: 'Invalid username or password' });
+  const lockedFor = loginLockedSecondsLeft(username);
+  if (lockedFor > 0) return res.status(429).json({ error: `Too many failed attempts. Try again in ${lockedFor}s.` });
+  try {
+    const conn = await getConnection();
+    const r = await conn.request().input('u', sql.NVarChar(50), String(username).trim())
+      .query('SELECT id, username, password_hash, password_salt, role, active FROM users WHERE username = @u');
+    const row = r.recordset[0];
+    // Run the same scrypt-cost check either way — if a missing user short-
+    // circuited before ever hashing, response time would leak which
+    // usernames exist (a real, measurable side channel).
+    const ok = row
+      ? row.active && verifyPassword(password, row.password_salt, row.password_hash)
+      : (verifyPassword(password, 'a'.repeat(32), '00'.repeat(64)), false);
+    if (!ok) {
+      recordLoginFailure(username);
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    clearLoginFailures(username);
     const token = crypto.randomUUID();
-    sessions.add(token);
-    return res.json({ token, user: username });
+    sessions.set(token, { id: row.id, username: row.username, role: row.role, createdAt: Date.now() });
+    res.json({ token, user: row.username, role: row.role });
+  } catch (err) {
+    console.error('Error logging in', err);
+    res.status(500).json({ error: 'Login failed' });
   }
-  res.status(401).json({ error: 'Invalid username or password' });
 });
 
 app.post('/api/logout', (req, res) => {
   sessions.delete((req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
   res.json({ ok: true });
+});
+
+// Lets the frontend re-check its own role without a fresh login — e.g. after
+// an admin changes this user's permissions, the NEXT request will 403 and the
+// UI can re-fetch this to explain why, instead of just failing silently.
+app.get('/api/me', (req, res) => {
+  res.json({ username: req.user.username, role: req.user.role });
+});
+
+// ── User management (admin-only) ────────────────────────────────────────
+// Three fixed roles — viewer (read-only), editor (read+write), admin
+// (+ delete, + manage users, + the danger-zone DB reset). Never returns a
+// password hash/salt to the client, under any role.
+app.get('/api/users', requireRole('admin'), async (req, res) => {
+  try {
+    const conn = await getConnection();
+    const r = await conn.request().query(
+      'SELECT id, username, role, active, created_at, created_by FROM users ORDER BY id',
+    );
+    res.json(r.recordset);
+  } catch (err) {
+    console.error('Error listing users', err);
+    res.status(500).json({ error: 'Failed to list users' });
+  }
+});
+
+app.post('/api/users', requireRole('admin'), async (req, res) => {
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  const role = String(req.body?.role || '');
+  if (username.length < 3 || username.length > 50)
+    return res.status(400).json({ error: 'Username must be 3-50 characters' });
+  if (password.length < 8)
+    return res.status(400).json({ error: 'Password must be at least 8 characters' });
+  if (!ROLES.includes(role))
+    return res.status(400).json({ error: `role must be one of: ${ROLES.join(', ')}` });
+  try {
+    const conn = await getConnection();
+    const dupe = await conn.request().input('u', sql.NVarChar(50), username)
+      .query('SELECT id FROM users WHERE username = @u');
+    if (dupe.recordset.length) return res.status(409).json({ error: 'That username is already taken' });
+    const { salt, hash } = hashPassword(password);
+    const ins = await conn.request()
+      .input('u', sql.NVarChar(50), username)
+      .input('h', sql.NVarChar(200), hash)
+      .input('s', sql.NVarChar(64), salt)
+      .input('r', sql.NVarChar(20), role)
+      .input('cb', sql.NVarChar(50), req.user.username)
+      .query(
+        `INSERT INTO users (username, password_hash, password_salt, role, created_by) ` +
+        `OUTPUT INSERTED.id VALUES (@u, @h, @s, @r, @cb)`,
+      );
+    res.status(201).json({ id: ins.recordset[0].id, username, role });
+  } catch (err) {
+    console.error('Error creating user', err);
+    res.status(500).json({ error: 'Failed to create user' });
+  }
+});
+
+// Change a user's role and/or active flag. Can't demote/deactivate the last
+// active admin — that would lock everyone out of user management for good.
+app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  const { role, active } = req.body || {};
+  if (role != null && !ROLES.includes(role))
+    return res.status(400).json({ error: `role must be one of: ${ROLES.join(', ')}` });
+  try {
+    const conn = await getConnection();
+    const target = await conn.request().input('id', sql.Int, id).query('SELECT * FROM users WHERE id = @id');
+    if (!target.recordset.length) return res.status(404).json({ error: 'User not found' });
+    const willDemote = role != null && role !== 'admin' && target.recordset[0].role === 'admin';
+    const willDeactivate = active === false && target.recordset[0].active;
+    if ((willDemote || willDeactivate) && target.recordset[0].role === 'admin') {
+      const admins = await conn.request().query(
+        "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1",
+      );
+      if (Number(admins.recordset[0].n) <= 1)
+        return res.status(400).json({ error: 'Cannot remove the last active admin' });
+    }
+    const sets = [];
+    const rq = conn.request().input('id', sql.Int, id);
+    if (role != null) { sets.push('role = @r'); rq.input('r', sql.NVarChar(20), role); }
+    if (active != null) { sets.push('active = @a'); rq.input('a', sql.Bit, active ? 1 : 0); }
+    if (!sets.length) return res.status(400).json({ error: 'nothing to update' });
+    await rq.query(`UPDATE users SET ${sets.join(', ')} WHERE id = @id`);
+    // A deactivated/demoted user's existing sessions should stop working now,
+    // not whenever they happen to expire.
+    for (const [tok, s] of sessions) if (s.id === id) sessions.delete(tok);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error updating user', err);
+    res.status(500).json({ error: 'Failed to update user' });
+  }
+});
+
+app.delete('/api/users/:id', requireRole('admin'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  if (id === req.user.id) return res.status(400).json({ error: "You can't delete your own account" });
+  try {
+    const conn = await getConnection();
+    const target = await conn.request().input('id', sql.Int, id).query('SELECT role, active FROM users WHERE id = @id');
+    if (!target.recordset.length) return res.status(404).json({ error: 'User not found' });
+    if (target.recordset[0].role === 'admin' && target.recordset[0].active) {
+      const admins = await conn.request().query(
+        "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1",
+      );
+      if (Number(admins.recordset[0].n) <= 1)
+        return res.status(400).json({ error: 'Cannot remove the last active admin' });
+    }
+    await conn.request().input('id', sql.Int, id).query('DELETE FROM users WHERE id = @id');
+    for (const [tok, s] of sessions) if (s.id === id) sessions.delete(tok);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error deleting user', err);
+    res.status(500).json({ error: 'Failed to delete user' });
+  }
 });
 
 // 20 MB/file — a base64 PDF must still fit Anthropic's 32 MB request limit.
@@ -100,11 +268,14 @@ if (serveBuiltUI) app.use(express.static(distDir));
 // prompt / JSON recovery / normalisation / DB path live in ./lib/extraction.mjs
 
 // Retry transient Anthropic errors (rate limits / overload / network blips).
-async function callClaudeWithRetry(params, tries = 3) {
+// `kind` tags the spend for the usage dashboard (image_extract | translate).
+async function callClaudeWithRetry(params, tries = 3, kind = 'image_extract') {
   let lastErr;
   for (let attempt = 1; attempt <= tries; attempt++) {
     try {
-      return await anthropic.messages.create(params);
+      const resp = await anthropic.messages.create(params);
+      logUsage(kind, params.model, resp.usage); // fire-and-forget — never block the response on a logging write
+      return resp;
     } catch (err) {
       lastErr = err;
       const s = err?.status;
@@ -181,7 +352,7 @@ async function extractImageTenders(mediaType, buffer, currentDate, label) {
   return collected;
 }
 
-app.post('/api/extract-tenders', upload.array('images'), async (request, response) => {
+app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), async (request, response) => {
   if (!request.files || request.files.length === 0)
     return response.status(400).json({ error: 'No files uploaded' });
 
@@ -257,29 +428,106 @@ app.post('/api/extract-tenders', upload.array('images'), async (request, respons
 // Extract tenders from a portal URL (jafdop, university SharePoint pages, …).
 // Returns the same { tenders, errors } contract as /api/extract-tenders, so the
 // frontend reuses the review + save flow.
-app.post('/api/extract-tender-url', async (req, res) => {
+//
+// Shares scrape_url_state with the scheduled scraper (lib/url-state.mjs): if
+// the page's content is byte-identical to the last time THIS url was
+// successfully checked — via this endpoint or the scheduled job, either one —
+// it's skipped without a Claude call. This is what makes re-uploading the same
+// bookmarks file (or re-running "Import from URL" on a link you already did)
+// not silently redo work you already have.
+// Tell the frontend which of these links have been checked before (and when),
+// so a re-loaded bookmarks queue can show that and let the user pick a
+// starting point instead of blindly re-walking links they already did.
+app.post('/api/url-state/check', async (req, res) => {
+  const urls = Array.isArray(req.body?.urls) ? req.body.urls.filter((u) => typeof u === 'string').slice(0, 300) : [];
+  if (!urls.length) return res.json({});
+  try {
+    const conn = await getConnection();
+    res.json(await getUrlStates(conn, urls));
+  } catch (err) {
+    console.error('Error checking url state', err);
+    res.status(500).json({ error: 'Failed to check link history' });
+  }
+});
+
+// Bookmark-batch queue (URL tab) — saved per country so it survives a reload.
+// Bounded defensively: the queue UI itself caps at 250 links, this just
+// refuses to persist anything wildly larger than that.
+app.get('/api/bookmark-queue', async (req, res) => {
+  const country = String(req.query.country || '').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  try {
+    const conn = await getConnection();
+    const r = await conn.request().input('c', sql.NVarChar(10), country)
+      .query('SELECT items_json FROM bookmark_queue WHERE country_code = @c');
+    let items = [];
+    try { items = JSON.parse(r.recordset[0]?.items_json || '[]'); } catch { items = []; }
+    res.json({ items: Array.isArray(items) ? items : [] });
+  } catch (err) {
+    console.error('Error loading bookmark queue', err);
+    res.status(500).json({ error: 'Failed to load saved bookmarks' });
+  }
+});
+
+app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
+  const country = String(req.body?.country || '').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  const items = Array.isArray(req.body?.items) ? req.body.items : null;
+  if (!items) return res.status(400).json({ error: 'expected { items: [...] }' });
+  if (items.length > 300) return res.status(400).json({ error: 'at most 300 items' });
+  try {
+    const conn = await getConnection();
+    await conn.request()
+      .input('c', sql.NVarChar(10), country)
+      .input('j', sql.NVarChar(sql.MAX), JSON.stringify(items))
+      .query(`
+        MERGE bookmark_queue AS tgt
+        USING (SELECT @c AS country_code) AS src ON tgt.country_code = src.country_code
+        WHEN MATCHED THEN UPDATE SET items_json = @j, updated_at = GETDATE()
+        WHEN NOT MATCHED THEN INSERT (country_code, items_json) VALUES (@c, @j);`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error saving bookmark queue', err);
+    res.status(500).json({ error: 'Failed to save bookmarks' });
+  }
+});
+
+app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   const { url, country, sourceId, sinceDate } = req.body || {};
   if (!url || !/^https?:\/\//i.test(url))
     return res.status(400).json({ error: 'A valid http(s) tender URL is required' });
   try {
+    const conn = await getConnection();
+    const priorHash = await getPriorHash(conn, url);
+    let rootHash = '';
     const out = await extractTenderFromUrl(url, anthropic, CLAUDE_MODEL, {
       fallbackCountry: country ? String(country).toUpperCase() : undefined,
       sinceDate: sinceDate || undefined,
+      priorHash,
+      onRootHash: (h) => { rootHash = h; },
     });
     for (const t of out.tenders) {
       if (country) t.country = String(country).toUpperCase();
       if (sourceId) t.sourceId = parseInt(sourceId, 10);
     }
-    // skipped (nothing new since sinceDate) is a normal 200 outcome, not an error.
-    res.status(out.tenders.length || out.skipped ? 200 : 502).json(out);
+    // Same gate as the scheduled scraper (SCRAPE_FETCH_PDFS) — off by default
+    // until the server's confirmed able to reach the portals' file hosts.
+    if (process.env.SCRAPE_FETCH_PDFS === '1') {
+      for (const t of out.tenders) await enrichFromPdf(t, anthropic, CLAUDE_MODEL);
+    }
+    if (rootHash) await saveUrlState(conn, url, rootHash, out.unchanged ? 'unchanged' : 'ok');
+    // skipped/unchanged (nothing new) is a normal 200 outcome, not an error.
+    res.status(out.tenders.length || out.skipped || out.unchanged ? 200 : 502).json(out);
   } catch (err) {
     console.error('[extract-url] failed:', err);
+    const conn = await getConnection().catch(() => null);
+    if (conn) await bumpFail(conn, url).catch(() => {});
     res.status(500).json({ error: `URL extraction failed: ${err.message}` });
   }
 });
 
 // Translate a single field (used by the "Translate → عربي" button on English-only tenders).
-app.post('/api/translate', async (req, res) => {
+app.post('/api/translate', requireRole('editor'), async (req, res) => {
   const { text: src, to } = req.body || {};
   if (!src || !src.trim()) return res.json({ text: '' });
   try {
@@ -290,7 +538,7 @@ app.post('/api/translate', async (req, res) => {
         `Translate the user's text into ${to === 'en' ? 'clear professional English' : 'Modern Standard Arabic'}. ` +
         'It is a government tender field. Reply with ONLY the translation — no quotes, no notes, no transliteration.',
       messages: [{ role: 'user', content: src.slice(0, 4000) }],
-    });
+    }, 3, 'translate');
     res.json({ text: r.content.find((c) => c.type === 'text')?.text?.trim() || '' });
   } catch (err) {
     console.error('[translate] failed:', err);
@@ -389,7 +637,7 @@ app.get('/api/watchlists', async (req, res) => {
   }
 });
 
-app.post('/api/watchlists', async (req, res) => {
+app.post('/api/watchlists', requireRole('editor'), async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
     const country = String(req.body?.country || '').toUpperCase();
@@ -414,7 +662,7 @@ app.post('/api/watchlists', async (req, res) => {
 // or { country, urls: [...] }. Targets the country's first active list (else the
 // oldest), creating "<CC> links" if there is none. Used by the Scheduled tab's
 // "Add links" form and the URL extractor's "add this page" button.
-app.post('/api/watchlists/append', async (req, res) => {
+app.post('/api/watchlists/append', requireRole('editor'), async (req, res) => {
   try {
     const country = String(req.body?.country || '').toUpperCase();
     if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
@@ -459,7 +707,7 @@ app.post('/api/watchlists/append', async (req, res) => {
 });
 
 // Remove one URL from whichever of a country's lists holds it.
-app.post('/api/watchlists/remove-url', async (req, res) => {
+app.post('/api/watchlists/remove-url', requireRole('editor'), async (req, res) => {
   try {
     const country = String(req.body?.country || '').toUpperCase();
     const url = String(req.body?.url || '').trim();
@@ -488,7 +736,7 @@ app.post('/api/watchlists/remove-url', async (req, res) => {
 });
 
 // Turn scheduled scraping on/off for a whole country at once.
-app.post('/api/watchlists/set-active', async (req, res) => {
+app.post('/api/watchlists/set-active', requireRole('editor'), async (req, res) => {
   try {
     const country = String(req.body?.country || '').toUpperCase();
     if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
@@ -505,7 +753,7 @@ app.post('/api/watchlists/set-active', async (req, res) => {
   }
 });
 
-app.put('/api/watchlists/:id', async (req, res) => {
+app.put('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
@@ -529,7 +777,7 @@ app.put('/api/watchlists/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/watchlists/:id', async (req, res) => {
+app.delete('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
   try {
     const conn = await getConnection();
     await conn.request().input('id', sql.Int, parseInt(req.params.id, 10))
@@ -546,7 +794,7 @@ app.delete('/api/watchlists/:id', async (req, res) => {
 // the HTTP request returns immediately — progress shows up via the existing
 // scrape_runs polling. scrape-job.mjs's own "already running" guard still
 // applies, so double-clicking Run Now is harmless.
-app.post('/api/scrape-runs/run-now', async (req, res) => {
+app.post('/api/scrape-runs/run-now', requireRole('editor'), async (req, res) => {
   const country = String(req.body?.country || '').toUpperCase();
   if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
   try {
@@ -560,6 +808,102 @@ app.post('/api/scrape-runs/run-now', async (req, res) => {
   } catch (err) {
     console.error('Error starting scrape run', err);
     res.status(500).json({ error: 'Failed to start the scrape' });
+  }
+});
+
+// Self-tracked Claude API spend for the "Usage" dashboard (Profile menu).
+// See lib/usage.mjs — everything here is derived from api_usage, which every
+// Claude call in the app writes to.
+app.get('/api/usage', requireRole('admin'), async (req, res) => {
+  try {
+    const conn = await getConnection();
+    const days = Math.max(1, Math.min(90, parseInt(req.query.days, 10) || 30));
+
+    const [today, series, byKind, allTime] = await Promise.all([
+      conn.request().query(
+        `SELECT ISNULL(SUM(cost_usd),0) AS cost, ISNULL(SUM(input_tokens),0) AS inputTokens,
+                ISNULL(SUM(output_tokens),0) AS outputTokens, COUNT(*) AS calls
+         FROM api_usage WHERE CAST(created_at AS DATE) = CAST(GETDATE() AS DATE)`,
+      ),
+      conn.request().input('days', sql.Int, days).query(
+        `SELECT CAST(created_at AS DATE) AS date, SUM(cost_usd) AS cost, COUNT(*) AS calls
+         FROM api_usage WHERE created_at >= DATEADD(day, -@days, CAST(GETDATE() AS DATE))
+         GROUP BY CAST(created_at AS DATE) ORDER BY date`,
+      ),
+      conn.request().input('days', sql.Int, days).query(
+        `SELECT kind, SUM(cost_usd) AS cost, SUM(input_tokens) AS inputTokens,
+                SUM(output_tokens) AS outputTokens, COUNT(*) AS calls
+         FROM api_usage WHERE created_at >= DATEADD(day, -@days, CAST(GETDATE() AS DATE))
+         GROUP BY kind ORDER BY cost DESC`,
+      ),
+      conn.request().query('SELECT ISNULL(SUM(cost_usd),0) AS cost, COUNT(*) AS calls FROM api_usage'),
+    ]);
+
+    res.json({
+      today: {
+        cost: Number(today.recordset[0].cost) || 0,
+        inputTokens: Number(today.recordset[0].inputTokens) || 0,
+        outputTokens: Number(today.recordset[0].outputTokens) || 0,
+        calls: Number(today.recordset[0].calls) || 0,
+      },
+      series: series.recordset.map((r) => ({
+        date: r.date.toISOString().slice(0, 10),
+        cost: Number(r.cost) || 0,
+        calls: Number(r.calls) || 0,
+      })),
+      byKind: byKind.recordset.map((r) => ({
+        kind: r.kind,
+        cost: Number(r.cost) || 0,
+        inputTokens: Number(r.inputTokens) || 0,
+        outputTokens: Number(r.outputTokens) || 0,
+        calls: Number(r.calls) || 0,
+      })),
+      allTime: { cost: Number(allTime.recordset[0].cost) || 0, calls: Number(allTime.recordset[0].calls) || 0 },
+    });
+  } catch (err) {
+    console.error('Error fetching usage', err);
+    res.status(500).json({ error: 'Failed to fetch usage' });
+  }
+});
+
+// ── Danger zone: full tender-data reset, for testing before a real launch ──
+// Off unless ALLOW_DB_RESET=1 is set in .env (never on by default — a fresh
+// clone / production deploy won't have this, on purpose). Even then, the
+// frontend requires typing "CLEAR" before it will call the POST route, and a
+// timestamped backup of tenders + watchlists is written to backups/ first.
+const ALLOW_DB_RESET = process.env.ALLOW_DB_RESET === '1';
+
+app.get('/api/admin/reset-database', requireRole('admin'), (req, res) => {
+  res.json({ enabled: ALLOW_DB_RESET });
+});
+
+app.post('/api/admin/reset-database', requireRole('admin'), async (req, res) => {
+  if (!ALLOW_DB_RESET)
+    return res.status(403).json({ error: 'Database reset is disabled. Set ALLOW_DB_RESET=1 in .env to enable it for testing.' });
+  if (req.body?.confirm !== 'CLEAR')
+    return res.status(400).json({ error: 'Confirmation text did not match.' });
+  try {
+    const conn = await getConnection();
+    const backupDir = path.join(process.cwd(), 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const tendersDump = await conn.request().query('SELECT * FROM tenders');
+    fs.writeFileSync(path.join(backupDir, `tenders_${ts}.json`), JSON.stringify(tendersDump.recordset, null, 2));
+    const watchlistsDump = await conn.request().query('SELECT * FROM watchlists');
+    fs.writeFileSync(path.join(backupDir, `watchlists_${ts}.json`), JSON.stringify(watchlistsDump.recordset, null, 2));
+
+    const tables = ['tenders', 'watchlists', 'scrape_runs', 'scrape_url_state', 'api_usage'];
+    const cleared = {};
+    for (const t of tables) {
+      const before = await conn.request().query(`SELECT COUNT(*) AS n FROM ${t}`);
+      await conn.request().query(`DELETE FROM ${t}`);
+      try { await conn.request().query(`DBCC CHECKIDENT ('${t}', RESEED, 0)`); } catch { /* no IDENTITY column — fine */ }
+      cleared[t] = before.recordset[0].n;
+    }
+    res.json({ ok: true, cleared, backupFile: `tenders_${ts}.json` });
+  } catch (err) {
+    console.error('Error resetting database', err);
+    res.status(500).json({ error: 'Failed to reset database' });
   }
 });
 
@@ -646,7 +990,7 @@ app.get('/api/tenders', async (req, res) => {
 
 // Bulk create — one transaction, per-row dedupe, returns [{id, duplicate}] in
 // the same order as the input. Replaces N sequential POST /api/tenders calls.
-app.post('/api/tenders/bulk', async (req, res) => {
+app.post('/api/tenders/bulk', requireRole('editor'), async (req, res) => {
   const list = Array.isArray(req.body?.tenders) ? req.body.tenders : null;
   if (!list) return res.status(400).json({ error: 'expected { tenders: [...] }' });
   if (list.length > 500) return res.status(400).json({ error: 'at most 500 tenders per call' });
@@ -660,8 +1004,6 @@ app.post('/api/tenders/bulk', async (req, res) => {
       if (!t.entityId && t.entityName && t.entityName.trim()) {
         t.entityId = await resolveEntityId(tx, t.entityName, t.country);
       }
-      const dupId = await findDuplicateTender(tx, t);
-      if (dupId) { results.push({ id: dupId, duplicate: true }); continue; }
       results.push({ id: await insertTender(tx, t), duplicate: false });
     }
     await tx.commit();
@@ -676,7 +1018,7 @@ app.post('/api/tenders/bulk', async (req, res) => {
 // Supplementary attachments (PDF/PNG/JPG) added in the review modal — separate
 // from the auto-extracted `attachment` image/doc, stored as a list on the tender.
 const ATTACHMENT_TYPES = [...IMAGE_TYPES, 'application/pdf'];
-app.post('/api/upload-attachment', upload.single('file'), (req, res) => {
+app.post('/api/upload-attachment', requireRole('editor'), upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   if (!ATTACHMENT_TYPES.includes(req.file.mimetype))
     return res.status(400).json({ error: 'Use an image (JPG/PNG/WEBP) or PDF' });
@@ -691,7 +1033,7 @@ app.post('/api/upload-attachment', upload.single('file'), (req, res) => {
   res.json({ url: `/data/${countryCode}/attachments/${fileName}`, name: req.file.originalname });
 });
 
-app.post('/api/tenders', async (req, res) => {
+app.post('/api/tenders', requireRole('editor'), async (req, res) => {
   try {
     const t = req.body;
     const conn = await getConnection();
@@ -711,13 +1053,6 @@ app.post('/api/tenders', async (req, res) => {
       }
     }
 
-    // Cross-run dedupe (creates only). A genuinely re-issued tender should be
-    // edited on its own row with tender_status set to "Retendering".
-    const dupId = await findDuplicateTender(conn, t);
-    if (dupId) {
-      return res.json({ id: dupId, duplicate: true, message: 'Tender already on file' });
-    }
-
     const id = await insertTender(conn, t);
     res.status(201).json({ id, message: 'Tender created successfully' });
   } catch (err) {
@@ -726,7 +1061,7 @@ app.post('/api/tenders', async (req, res) => {
   }
 });
 
-app.delete('/api/tenders/:id', async (req, res) => {
+app.delete('/api/tenders/:id', requireRole('admin'), async (req, res) => {
   try {
     const conn = await getConnection();
     await conn.request().input('id', sql.Int, parseInt(req.params.id, 10))
@@ -740,7 +1075,7 @@ app.delete('/api/tenders/:id', async (req, res) => {
 
 // Optional external hand-off used by the UI's Publish action. No-op unless a
 // webhook is configured; never blocks the local approve.
-app.post('/api/approve-tender', async (req, res) => {
+app.post('/api/approve-tender', requireRole('editor'), async (req, res) => {
   const url = process.env.APPROVAL_WEBHOOK_URL;
   if (url) {
     try {
@@ -775,5 +1110,8 @@ if (serveBuiltUI) {
 app.listen(port, () => {
   const where = serveBuiltUI ? `app + API on http://localhost:${port}` : `API on http://localhost:${port}`;
   console.log(`TenderJo ${where} (model: ${CLAUDE_MODEL})`);
-  console.log(`Login: ${ADMIN_USER} / ${ADMIN_PASS}  (override with ADMIN_USER / ADMIN_PASS in .env)`);
+  console.log(
+    `First-run login: ${process.env.ADMIN_USER || 'admin'} / ${process.env.ADMIN_PASS || 'tenderjo2026'} ` +
+    `(only used to seed the first admin account — see ADMIN_USER / ADMIN_PASS in .env; every account after that lives in the users table)`,
+  );
 });
