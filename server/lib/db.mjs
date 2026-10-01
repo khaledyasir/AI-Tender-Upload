@@ -15,7 +15,7 @@ import { applySeed } from './reference-data.mjs';
 import { seedAdminUser } from './user-auth.mjs';
 
 const DB_SERVER = process.env.DB_SERVER || 'localhost';
-const DB_NAME = process.env.DB_NAME || 'TenderJoDB';
+const DB_NAME = process.env.DB_NAME || process.env.DB_DATABASE || 'TenderJoDB';
 const DB_DRIVER = process.env.DB_DRIVER || 'ODBC Driver 17 for SQL Server';
 // Windows auth by default; set DB_USER (+ DB_PASSWORD) for SQL Server auth.
 const auth = process.env.DB_USER
@@ -68,5 +68,5 @@ export async function getPool() {
   return pool;
 }
 
-// db-setup.mjs needs a raw connection (no schema/seed side-effects on connect).
+// scripts/db/setup.mjs needs a raw connection (no schema/seed side-effects on connect).
 export const rawPool = () => connectOrCreateDb();

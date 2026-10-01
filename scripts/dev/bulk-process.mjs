@@ -4,17 +4,19 @@ import fssync from 'fs';
 import path from 'path';
 import Anthropic from '@anthropic-ai/sdk';
 import sql from 'mssql/msnodesqlv8.js';
-import { getPool } from '../lib/db.mjs';
-import { logUsage } from '../lib/usage.mjs';
+import { getPool } from '../../server/lib/db.mjs';
+import { logUsage } from '../../server/lib/usage.mjs';
+import { loadRefs, applyRefs } from '../../server/lib/matching.mjs';
 import {
   extractionPrompt,
+  systemPrompt,
   parseTendersJson,
   salvageTenderObjects,
   normaliseTender,
   resolveEntityId,
   insertTender,
   todayISO,
-} from '../lib/extraction.mjs';
+} from '../../server/lib/extraction.mjs';
 
 /*
  * Dev helper: run every image in ./tables through Claude and insert the
@@ -37,14 +39,16 @@ async function processImage(imagePath, pool, sourceId) {
   await fs.writeFile(path.join(countryDir, fileName), buffer);
   const attachment = `/data/${COUNTRY}/tenders/${fileName}`;
 
+  const refs = await loadRefs(pool);
   const claude = await anthropic.messages.create({
     model: CLAUDE_MODEL,
     max_tokens: 8192,
+    system: [{ type: 'text', text: systemPrompt(refs), cache_control: { type: 'ephemeral' } }],
     messages: [{
       role: 'user',
       content: [
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: buffer.toString('base64') } },
-        { type: 'text', text: extractionPrompt(currentDate) },
+        { type: 'text', text: extractionPrompt(currentDate, refs) },
       ],
     }],
   });
@@ -58,7 +62,9 @@ async function processImage(imagePath, pool, sourceId) {
     t.country = COUNTRY;
     t.sourceId = sourceId || 0;
     t.attachment = attachment;
-    t.entityId = await resolveEntityId(pool, t.entity, COUNTRY);
+    t.attachmentUrls = [attachment];
+    applyRefs(refs, t);
+    if (!t.entityId) t.entityId = await resolveEntityId(pool, t.entityName, COUNTRY);
     await insertTender(pool, t);
     console.log(`  + ${t.tndrNameEn || t.tndrNameAr || '(untitled)'}`);
   }

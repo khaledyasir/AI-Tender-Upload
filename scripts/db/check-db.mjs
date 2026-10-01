@@ -4,10 +4,10 @@
 //   [Console]::OutputEncoding = [Text.Encoding]::UTF8 ; npm run db:check
 
 import 'dotenv/config';
-import { getPool } from '../lib/db.mjs';
+import { getPool } from '../../server/lib/db.mjs';
 
 const pool = await getPool();
-for (const table of ['categories', 'sources', 'entities', 'tenders', 'watchlists', 'scrape_runs', 'scrape_url_state']) {
+for (const table of ['categories', 'sources', 'entities', 'ad_types', 'tender_types', 'tenders', 'tender_categories', 'watchlists', 'scrape_runs', 'scrape_url_state']) {
   try {
     const cols = await pool.request().query(
       `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = '${table}' ORDER BY ORDINAL_POSITION`,

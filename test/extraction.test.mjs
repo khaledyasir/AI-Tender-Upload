@@ -7,7 +7,7 @@ import {
   rowKey,
   IMG_PATH_RE,
   diffTender,
-} from '../lib/extraction.mjs';
+} from '../server/lib/extraction.mjs';
 
 test('parseTendersJson: plain object', () => {
   assert.deepEqual(parseTendersJson('{"tenders":[{"tenderNumber":"1"}]}'), {

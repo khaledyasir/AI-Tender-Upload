@@ -12,10 +12,16 @@ import { getPool as getConnection } from './lib/db.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
 import { enrichFromPdf } from './lib/pdf-enrich.mjs';
+import { loadRefs, applyRefs, searchRows, invalidateRefs } from './lib/matching.mjs';
+import { approvalProblems, toExportPayload } from './lib/export.mjs';
+import { addPendingSource, importSources } from './lib/sources.mjs';
+import { parseCsv } from './lib/csv.mjs';
 import { ROLES, hashPassword, verifyPassword, requireRole } from './lib/user-auth.mjs';
 import {
   todayISO,
   extractionPrompt,
+  systemPrompt,
+  withCategories,
   parseTendersJson,
   salvageTenderObjects,
   rowKey,
@@ -42,7 +48,7 @@ const port = process.env.API_PORT || 3010; // vite proxies /api and /data here
 // CORS middleware is required. Keep a permissive header for direct calls/tools.
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, X-Api-Key');
   res.header('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
@@ -78,8 +84,21 @@ const clearLoginFailures = (username) => loginAttempts.delete(username.toLowerCa
 
 // Reject unauthenticated /api/* BEFORE the body parser runs, so anonymous
 // callers can't force a 50 MB parse.
+// Server-to-server: the TenderJo site pulls approved tenders with a shared key
+// (EXPORT_API_KEY) instead of a user session. Unset key = API-key access is off.
+function exportKeyOk(req) {
+  const want = process.env.EXPORT_API_KEY || '';
+  const got = String(req.headers['x-api-key'] || '');
+  if (!want || want.length < 16 || got.length !== want.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+}
+
 app.use('/api', (req, res, next) => {
   if (req.method === 'OPTIONS' || req.path === '/login' || req.path === '/logout') return next();
+  if (req.path.startsWith('/export/') && exportKeyOk(req)) {
+    req.user = { id: 0, username: 'export-api', role: 'editor', createdAt: Date.now() };
+    return next();
+  }
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const session = sessions.get(token);
   if (!session || Date.now() - session.createdAt > SESSION_TTL_MS) {
@@ -295,7 +314,7 @@ async function callClaudeWithRetry(params, tries = 3, kind = 'image_extract') {
 // Extract every tender from ONE file (image / PDF / document). Handles big tables
 // by continuing the request whenever the model runs out of output budget
 // (stop_reason=max_tokens), and salvages complete rows from a truncated tail.
-async function extractImageTenders(mediaType, buffer, currentDate, label) {
+async function extractImageTenders(mediaType, buffer, currentDate, label, refs) {
   const imageBlock = await sourceBlockFor(mediaType, buffer);
   const collected = [];
   const seenKeys = new Set();
@@ -306,10 +325,10 @@ async function extractImageTenders(mediaType, buffer, currentDate, label) {
     const resp = await callClaudeWithRetry({
       model: CLAUDE_MODEL,
       max_tokens: 8192,
-      system:
-        'You are a precise data-extraction engine. You reply with exactly one valid JSON object and no other text.',
+      // The ID lists are large and identical for every file in a batch — cache them.
+      system: [{ type: 'text', text: systemPrompt(refs), cache_control: { type: 'ephemeral' } }],
       messages: [
-        { role: 'user', content: [imageBlock, { type: 'text', text: extractionPrompt(currentDate) + extra }] },
+        { role: 'user', content: [imageBlock, { type: 'text', text: extractionPrompt(currentDate, refs) + extra }] },
       ],
     });
 
@@ -387,6 +406,7 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
 
   const allExtractedTenders = [];
   const errors = [];
+  const refs = await loadRefs(await getConnection());
 
   // Process images with a small concurrency pool (bulk uploads).
   let cursor = 0;
@@ -395,12 +415,16 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
       const job = jobs[cursor++];
       const label = many ? `image ${job.i + 1}/${jobs.length}` : 'image';
       try {
-        const rows = await extractImageTenders(job.file.mimetype, job.file.buffer, currentDate, label);
+        const rows = await extractImageTenders(job.file.mimetype, job.file.buffer, currentDate, label, refs);
         for (const raw of rows) {
           const t = normaliseTender(raw, currentDate);
           t.attachment = job.attachmentUrl;
+          // The uploaded file is also an attachment of every tender found in it, so it
+          // shows in the Attachments list and travels with the approved tender.
+          t.attachmentUrls = [job.attachmentUrl];
           t.country = countryCode;
           t.sourceId = sourceId;
+          applyRefs(refs, t); // publisher / ad type / categories -> live ids
           t.fileIndex = job.i;
           allExtractedTenders.push(t);
         }
@@ -499,8 +523,10 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   try {
     const conn = await getConnection();
     const priorHash = await getPriorHash(conn, url);
+    const refs = await loadRefs(conn);
     let rootHash = '';
     const out = await extractTenderFromUrl(url, anthropic, CLAUDE_MODEL, {
+      refs,
       fallbackCountry: country ? String(country).toUpperCase() : undefined,
       sinceDate: sinceDate || undefined,
       priorHash,
@@ -509,6 +535,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     for (const t of out.tenders) {
       if (country) t.country = String(country).toUpperCase();
       if (sourceId) t.sourceId = parseInt(sourceId, 10);
+      applyRefs(refs, t);
     }
     // Same gate as the scheduled scraper (SCRAPE_FETCH_PDFS) — off by default
     // until the server's confirmed able to reach the portals' file hosts.
@@ -547,41 +574,64 @@ app.post('/api/translate', requireRole('editor'), async (req, res) => {
 });
 
 // ── Reference data ─────────────────────────────────────────────────────────
-app.get('/api/entities', async (req, res) => {
+// Type-ahead lists for the review-modal / upload dropdowns. `q` matches Arabic or
+// English (normalised — hamza/alef/taa-marbuta insensitive); no `q` = alphabetical
+// page. Scoped to a country when `countryCode` is given (+ country-less rows).
+const refRowOut = (r) => ({ id: r.id, name_en: r.en, name_ar: r.ar, region: r.region, live_id: r.liveId });
+const searchEndpoint = (key) => async (req, res) => {
   try {
-    const { countryCode } = req.query;
-    const conn = await getConnection();
-    const request = conn.request();
-    let query = 'SELECT id, name_en, name_ar, region FROM entities WHERE id > 0';
-    if (countryCode) {
-      query += ' AND region = @region';
-      request.input('region', sql.NVarChar(10), countryCode);
-    }
-    query += ' ORDER BY name_en';
-    const result = await request.query(query);
-    res.json(result.recordset);
+    const { countryCode, q } = req.query;
+    const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 30));
+    const refs = await loadRefs(await getConnection());
+    // ?pending=1 -> only rows not in the live list yet (admin review of pending sources)
+    const rows = req.query.pending === '1' ? refs[key].filter((r) => !r.liveId) : refs[key];
+    res.json(searchRows(rows, String(q || ''), String(countryCode || ''), limit).map(refRowOut));
   } catch (err) {
-    console.error('Error fetching entities', err);
-    res.status(500).json({ error: 'Failed to fetch entities' });
+    console.error(`Error searching ${key}`, err);
+    res.status(500).json({ error: `Failed to search ${key}` });
+  }
+};
+app.get('/api/entities', searchEndpoint('publishers'));
+app.get('/api/sources', searchEndpoint('resources'));
+
+// Reviewer: "Pending" — the right source isn't in the list yet. Creates (or reuses) a
+// pending source for the country so the tender can still be saved and approved.
+app.post('/api/sources', requireRole('editor'), async (req, res) => {
+  try {
+    const { name_en, name_ar, region } = req.body || {};
+    res.status(201).json(await addPendingSource(await getConnection(), { nameEn: name_en, nameAr: name_ar, region }));
+  } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    console.error('Error adding pending source', err);
+    res.status(500).json({ error: 'Failed to add the source' });
   }
 });
 
-app.get('/api/sources', async (req, res) => {
+// Admin: bulk add / update sources from a CSV (Profile -> Sources). Body: { csv } or { rows }.
+app.post('/api/sources/import', requireRole('admin'), async (req, res) => {
   try {
-    const { countryCode } = req.query;
-    const conn = await getConnection();
-    const request = conn.request();
-    let query = 'SELECT id, name_en, name_ar, region FROM sources WHERE id > 0';
-    if (countryCode) {
-      query += ' AND region = @region';
-      request.input('region', sql.NVarChar(10), countryCode);
+    let rows = req.body?.rows;
+    if (typeof req.body?.csv === 'string') {
+      const parsed = parseCsv(req.body.csv);
+      if (parsed.error) return res.status(400).json({ error: parsed.error });
+      rows = parsed.rows;
     }
-    query += ' ORDER BY name_en';
-    const result = await request.query(query);
-    res.json(result.recordset);
+    if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows to import' });
+    if (rows.length > 2000) return res.status(400).json({ error: 'At most 2000 rows per upload' });
+    res.json(await importSources(await getConnection(), rows));
   } catch (err) {
-    console.error('Error fetching sources', err);
-    res.status(500).json({ error: 'Failed to fetch sources' });
+    console.error('Error importing sources', err);
+    res.status(500).json({ error: 'Failed to import sources' });
+  }
+});
+
+app.get('/api/ad-types', async (req, res) => {
+  try {
+    const refs = await loadRefs(await getConnection());
+    res.json(refs.adTypes.map((a) => ({ id: a.id, name_en: a.en, name_ar: a.ar })));
+  } catch (err) {
+    console.error('Error fetching ad types', err);
+    res.status(500).json({ error: 'Failed to fetch ad types' });
   }
 });
 
@@ -790,7 +840,7 @@ app.delete('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
 });
 
 // Manual trigger for the scheduled scraper ("Run Now" in the Scheduled tab).
-// Spawns the same scrape-job.mjs the Windows Task Scheduler runs, detached, so
+// Spawns the same server/scrape-job.mjs the Windows Task Scheduler runs, detached, so
 // the HTTP request returns immediately — progress shows up via the existing
 // scrape_runs polling. scrape-job.mjs's own "already running" guard still
 // applies, so double-clicking Run Now is harmless.
@@ -798,7 +848,7 @@ app.post('/api/scrape-runs/run-now', requireRole('editor'), async (req, res) => 
   const country = String(req.body?.country || '').toUpperCase();
   if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
   try {
-    const child = spawn(process.execPath, ['scrape-job.mjs', '--country', country], {
+    const child = spawn(process.execPath, ['server/scrape-job.mjs', '--country', country], {
       cwd: process.cwd(),
       detached: true,
       stdio: 'ignore',
@@ -866,47 +916,6 @@ app.get('/api/usage', requireRole('admin'), async (req, res) => {
   }
 });
 
-// ── Danger zone: full tender-data reset, for testing before a real launch ──
-// Off unless ALLOW_DB_RESET=1 is set in .env (never on by default — a fresh
-// clone / production deploy won't have this, on purpose). Even then, the
-// frontend requires typing "CLEAR" before it will call the POST route, and a
-// timestamped backup of tenders + watchlists is written to backups/ first.
-const ALLOW_DB_RESET = process.env.ALLOW_DB_RESET === '1';
-
-app.get('/api/admin/reset-database', requireRole('admin'), (req, res) => {
-  res.json({ enabled: ALLOW_DB_RESET });
-});
-
-app.post('/api/admin/reset-database', requireRole('admin'), async (req, res) => {
-  if (!ALLOW_DB_RESET)
-    return res.status(403).json({ error: 'Database reset is disabled. Set ALLOW_DB_RESET=1 in .env to enable it for testing.' });
-  if (req.body?.confirm !== 'CLEAR')
-    return res.status(400).json({ error: 'Confirmation text did not match.' });
-  try {
-    const conn = await getConnection();
-    const backupDir = path.join(process.cwd(), 'backups');
-    fs.mkdirSync(backupDir, { recursive: true });
-    const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const tendersDump = await conn.request().query('SELECT * FROM tenders');
-    fs.writeFileSync(path.join(backupDir, `tenders_${ts}.json`), JSON.stringify(tendersDump.recordset, null, 2));
-    const watchlistsDump = await conn.request().query('SELECT * FROM watchlists');
-    fs.writeFileSync(path.join(backupDir, `watchlists_${ts}.json`), JSON.stringify(watchlistsDump.recordset, null, 2));
-
-    const tables = ['tenders', 'watchlists', 'scrape_runs', 'scrape_url_state', 'api_usage'];
-    const cleared = {};
-    for (const t of tables) {
-      const before = await conn.request().query(`SELECT COUNT(*) AS n FROM ${t}`);
-      await conn.request().query(`DELETE FROM ${t}`);
-      try { await conn.request().query(`DBCC CHECKIDENT ('${t}', RESEED, 0)`); } catch { /* no IDENTITY column — fine */ }
-      cleared[t] = before.recordset[0].n;
-    }
-    res.json({ ok: true, cleared, backupFile: `tenders_${ts}.json` });
-  } catch (err) {
-    console.error('Error resetting database', err);
-    res.status(500).json({ error: 'Failed to reset database' });
-  }
-});
-
 app.get('/api/scrape-runs', async (req, res) => {
   try {
     const limit = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 20));
@@ -969,7 +978,10 @@ app.get('/api/tenders', async (req, res) => {
         e.name_en AS entity_name_en,
         e.name_ar AS entity_name_ar,
         s.name_en AS source_name_en,
-        s.name_ar AS source_name_ar
+        s.name_ar AS source_name_ar,
+        e.live_id AS entity_live_id,
+        e.type_id AS entity_type_id,
+        s.live_id AS source_live_id
       FROM tenders t
       LEFT JOIN entities e ON t.entity_id = e.id
       LEFT JOIN sources  s ON t.source_id = s.id
@@ -981,7 +993,7 @@ app.get('/api/tenders', async (req, res) => {
       q += ` OFFSET ${off} ROWS FETCH NEXT ${lim} ROWS ONLY`;
     }
     const result = await request.query(q);
-    res.json(result.recordset.map(mapTenderRow));
+    res.json(await withCategories(conn, result.recordset.map(mapTenderRow)));
   } catch (err) {
     console.error('Error fetching tenders', err);
     res.status(500).json({ error: 'Failed to fetch tenders' });
@@ -996,19 +1008,25 @@ app.post('/api/tenders/bulk', requireRole('editor'), async (req, res) => {
   if (list.length > 500) return res.status(400).json({ error: 'at most 500 tenders per call' });
 
   const conn = await getConnection();
+  const refs = await loadRefs(conn);
   const tx = new sql.Transaction(conn);
   await tx.begin();
   try {
     const results = [];
     for (const t of list) {
+      applyRefs(refs, t); // publisher / ad type / categories -> live ids
       if (!t.entityId && t.entityName && t.entityName.trim()) {
         t.entityId = await resolveEntityId(tx, t.entityName, t.country);
       }
+      // A fresh extraction never arrives approved; never let a bad row skip the gate.
+      if (t.reviewState === 'Approved' && approvalProblems(t).length) t.reviewState = 'Review';
+      t.approvedBy = req.user.username;
       results.push({ id: await insertTender(tx, t), duplicate: false });
     }
     await tx.commit();
     res.status(201).json({ results });
   } catch (err) {
+    invalidateRefs(); // the cache may have loaded rows this rolled-back transaction created
     await tx.rollback().catch(() => {});
     console.error('Error bulk-saving tenders', err);
     res.status(500).json({ error: 'Failed to save tenders', detail: err.message });
@@ -1038,9 +1056,20 @@ app.post('/api/tenders', requireRole('editor'), async (req, res) => {
     const t = req.body;
     const conn = await getConnection();
 
-    // Link the issuing entity to an entities row (create it if new).
+    // Validate/complete the live-id fields (ad type, 1-10 categories, publisher link).
+    applyRefs(await loadRefs(conn), t);
+    // Link the issuing entity to an entities row (matched by normalised name; a
+    // pending row is created only when nothing in the live list is close).
     if (!t.entityId && t.entityName && t.entityName.trim()) {
       t.entityId = await resolveEntityId(conn, t.entityName, t.country);
+    }
+    // Approval is the gate to the TenderJo handoff — refuse it while a field the
+    // Field Standard marks Required is missing, instead of exporting a broken row.
+    t.approvedBy = req.user.username;
+    if (t.reviewState === 'Approved') {
+      const missing = approvalProblems(t);
+      if (missing.length)
+        return res.status(400).json({ error: `Cannot approve — missing or invalid: ${missing.join(', ')}`, missing });
     }
 
     // Update in place when the row still exists.
@@ -1073,22 +1102,132 @@ app.delete('/api/tenders/:id', requireRole('admin'), async (req, res) => {
   }
 });
 
+// Admin picks specific rows (checkboxes + "select all") and deletes just
+// those — replaces the old all-or-nothing database wipe with a precise tool.
+app.post('/api/tenders/bulk-delete', requireRole('admin'), async (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((n) => parseInt(n, 10)).filter(Number.isInteger) : null;
+  if (!ids || !ids.length) return res.status(400).json({ error: 'expected { ids: [...] }' });
+  if (ids.length > 500) return res.status(400).json({ error: 'at most 500 tenders per call' });
+  try {
+    const conn = await getConnection();
+    const request = conn.request();
+    const placeholders = ids.map((id, i) => { request.input(`id${i}`, sql.Int, id); return `@id${i}`; }).join(',');
+    const result = await request.query(`DELETE FROM tenders WHERE id IN (${placeholders})`);
+    res.json({ deleted: result.rowsAffected[0] });
+  } catch (err) {
+    console.error('Error bulk-deleting tenders', err);
+    res.status(500).json({ error: 'Failed to delete tenders' });
+  }
+});
+
 // Optional external hand-off used by the UI's Publish action. No-op unless a
 // webhook is configured; never blocks the local approve.
 app.post('/api/approve-tender', requireRole('editor'), async (req, res) => {
   const url = process.env.APPROVAL_WEBHOOK_URL;
   if (url) {
     try {
+      // Same ID-keyed payload the pull API serves (see /api/export/tenders).
+      const [row] = req.body?.id
+        ? await loadExportRows(await getConnection(), 't.id = @id', (r) => r.input('id', sql.Int, Number(req.body.id)))
+        : [];
       await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(req.body),
+        body: JSON.stringify({ ...req.body, export: row ? toExportPayload(row, baseUrlOf(req), COUNTRY_IDS) : undefined }),
       });
     } catch (err) {
       console.warn('Approval webhook failed:', err.message);
     }
   }
   res.json({ ok: true });
+});
+
+// ── Approved-tender export (the TenderJo site pulls; crossed by ID) ─────────
+// GET  /api/export/tenders[?all=1&country=JO&since=ISO&limit=200]
+//        approved tenders not yet acknowledged (or edited since), in the PDF's
+//        payload shape. Rows failing the Required-field check come back under
+//        `skipped` with the reason instead of being exported broken.
+// POST /api/export/ack  { items: [{ tender_id, live_tender_id? }] }
+//        the live site confirms it took them (and tells us its TND_ID).
+// Auth: `X-Api-Key: $EXPORT_API_KEY` (server-to-server) or an editor session.
+// Optional live numeric tnd_country ids, e.g. COUNTRY_IDS={"JO":77,"SA":...}; unset = send the code only.
+const COUNTRY_IDS = (() => { try { return JSON.parse(process.env.COUNTRY_IDS || '{}'); } catch { return {}; } })();
+const baseUrlOf = (req) => (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+async function loadExportRows(conn, where, bind, tail = '') {
+  const r = conn.request();
+  bind?.(r);
+  const q = await r.query(`
+    SELECT t.*,
+      e.name_en AS entity_name_en, e.name_ar AS entity_name_ar, e.live_id AS entity_live_id, e.type_id AS entity_type_id,
+      s.name_en AS source_name_en, s.name_ar AS source_name_ar, s.live_id AS source_live_id
+    FROM tenders t
+    LEFT JOIN entities e ON t.entity_id = e.id
+    LEFT JOIN sources  s ON t.source_id = s.id
+    WHERE ${where} ${tail}`);
+  return withCategories(conn, q.recordset.map(mapTenderRow));
+}
+
+app.get('/api/export/tenders', requireRole('editor'), async (req, res) => {
+  try {
+    const conn = await getConnection();
+    const where = ["t.review_state = 'Approved'"];
+    if (req.query.all !== '1') where.push("(t.exported_at < '1901-01-01' OR t.exported_at < t.updated_at)");
+    const country = String(req.query.country || '').toUpperCase();
+    if (/^[A-Z]{2}$/.test(country)) where.push('t.country_code = @country');
+    const since = req.query.since ? new Date(String(req.query.since)) : null;
+    const sinceOk = since && !Number.isNaN(since.getTime());
+    if (sinceOk) where.push('t.approved_at >= @since');
+    const limit = Math.max(1, Math.min(1000, parseInt(req.query.limit, 10) || 200));
+    const rows = await loadExportRows(
+      conn,
+      where.join(' AND '),
+      (r) => {
+        if (/^[A-Z]{2}$/.test(country)) r.input('country', sql.NVarChar(10), country);
+        if (sinceOk) r.input('since', sql.DateTime, since);
+      },
+      `ORDER BY t.id OFFSET 0 ROWS FETCH NEXT ${limit} ROWS ONLY`,
+    );
+    const tenders = [];
+    const skipped = [];
+    for (const t of rows) {
+      const problems = approvalProblems(t);
+      // A pending source has no live resource id yet — hold the tender back (it is
+      // released automatically once an admin gives that source its live id).
+      if (!t.sourceLiveId) problems.push('sourcePending');
+      if (problems.length) skipped.push({ tender_id: t.id, problems });
+      else tenders.push(toExportPayload(t, baseUrlOf(req), COUNTRY_IDS));
+    }
+    res.json({ count: tenders.length, tenders, skipped });
+  } catch (err) {
+    console.error('Error exporting tenders', err);
+    res.status(500).json({ error: 'Failed to export tenders' });
+  }
+});
+
+app.post('/api/export/ack', requireRole('editor'), async (req, res) => {
+  const items = Array.isArray(req.body?.items) ? req.body.items : null;
+  if (!items) return res.status(400).json({ error: 'expected { items: [{ tender_id, live_tender_id? }] }' });
+  if (items.length > 500) return res.status(400).json({ error: 'at most 500 items per call' });
+  try {
+    const conn = await getConnection();
+    let acknowledged = 0;
+    for (const it of items) {
+      const id = parseInt(it?.tender_id, 10);
+      if (!Number.isInteger(id)) continue;
+      const r = await conn.request()
+        .input('id', sql.Int, id)
+        .input('live', sql.Int, parseInt(it.live_tender_id, 10) || 0)
+        .query(`UPDATE tenders SET exported_at = GETDATE(),
+                  live_tender_id = CASE WHEN @live > 0 THEN @live ELSE live_tender_id END
+                WHERE id = @id AND review_state = 'Approved'`);
+      acknowledged += r.rowsAffected[0];
+    }
+    res.json({ acknowledged });
+  } catch (err) {
+    console.error('Error acknowledging export', err);
+    res.status(500).json({ error: 'Failed to acknowledge' });
+  }
 });
 
 // Turn multer's upload errors (e.g. file too large) into a clean JSON 400.
@@ -1110,8 +1249,9 @@ if (serveBuiltUI) {
 app.listen(port, () => {
   const where = serveBuiltUI ? `app + API on http://localhost:${port}` : `API on http://localhost:${port}`;
   console.log(`TenderJo ${where} (model: ${CLAUDE_MODEL})`);
-  console.log(
-    `First-run login: ${process.env.ADMIN_USER || 'admin'} / ${process.env.ADMIN_PASS || 'tenderjo2026'} ` +
-    `(only used to seed the first admin account — see ADMIN_USER / ADMIN_PASS in .env; every account after that lives in the users table)`,
-  );
+  // Never print the password (process managers keep these logs). It is only used to seed
+  // the FIRST admin account; every account after that lives in the users table.
+  console.log(`First-run admin username: ${process.env.ADMIN_USER || 'admin'} (password: ADMIN_PASS in .env)`);
+  if (!process.env.ADMIN_PASS)
+    console.warn('WARNING: ADMIN_PASS is not set — a first admin created now would use the built-in default password. Set ADMIN_PASS in .env BEFORE the first boot.');
 });

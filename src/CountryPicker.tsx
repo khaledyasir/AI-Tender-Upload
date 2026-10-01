@@ -86,12 +86,12 @@ export function CountryPicker({
           </div>
           <div className="country-picker-languages">
             <strong>{text(language, "Select Language", "اختيار اللغة")}</strong>
-            <button className={language === "en" ? "selected" : ""} onClick={() => onLanguageChange("en")}>
+            <button className={language === "en" ? "selected" : ""} onClick={() => { onLanguageChange("en"); setOpen(false); }}>
               English
             </button>
             <button
               className={language === "ar" ? "selected" : ""}
-              onClick={() => onLanguageChange("ar")}
+              onClick={() => { onLanguageChange("ar"); setOpen(false); }}
               dir="rtl"
             >
               العربية

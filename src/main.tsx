@@ -36,9 +36,13 @@ import {
   PlayCircle,
   Clock,
   Timer,
+  CheckSquare,
+  Square,
+  Trash2,
 } from "lucide-react";
 import "./styles.css";
-import { CategoryTreeSelect, getCategoryLabel } from "./CategoryTreeSelect";
+import { CategoryMultiSelect, getCategoryLabel, getParentId } from "./CategoryTreeSelect";
+import { SearchSelect, SearchItem } from "./SearchSelect";
 import { clearToken, getToken, getUser, getAvatar, setAvatar, getRole, hasRole } from "./auth";
 import { loadDraft, saveDraft, clearDraft } from "./drafts";
 import { CountryPicker } from "./CountryPicker";
@@ -57,8 +61,11 @@ import {
   QueueItem,
   SourceRow,
   EntityRow,
+  AdType,
   TENDER_STATUSES,
-  NOTICE_TYPES,
+  setAdTypes,
+  fieldIsEmpty,
+  HARD_FIELDS,
   columnLabel,
   text,
   reviewStateText,
@@ -93,7 +100,20 @@ function App() {
   const [tenders, setTenders] = useState<Tender[]>([]);
   const [loadingTenders, setLoadingTenders] = useState(true);
   const [sources, setSources] = useState<SourceRow[]>([]);
-  const [entities, setEntities] = useState<EntityRow[]>([]);
+  const [adTypes, setAdTypeList] = useState<AdType[]>([]);
+  const [sourcesVersion, setSourcesVersion] = useState(0); // bumped when an admin changes sources
+
+  // The live ad-type list (IFB, RFQ, RFP, …) — once; the tender stores the id.
+  useEffect(() => {
+    fetch("/api/ad-types")
+      .then((res) => res.json())
+      .then((data) => {
+        if (!Array.isArray(data)) return;
+        setAdTypes(data);
+        setAdTypeList(data);
+      })
+      .catch(() => undefined);
+  }, []);
 
   // Only the selected country's tenders are held in memory / refetched.
   const tendersUrl = `/api/tenders?country=${countryCode}`;
@@ -126,15 +146,126 @@ function App() {
 
   // Fetch reference data scoped to the selected region (country code).
   useEffect(() => {
-    fetch(`/api/sources?countryCode=${countryCode}`)
+    fetch(`/api/sources?countryCode=${countryCode}&limit=100`)
       .then((res) => res.json())
       .then((data) => Array.isArray(data) && setSources(data))
       .catch(() => setSources([]));
-    fetch(`/api/entities?countryCode=${countryCode}`)
-      .then((res) => res.json())
-      .then((data) => Array.isArray(data) && setEntities(data))
-      .catch(() => setEntities([]));
-  }, [countryCode]);
+  }, [countryCode, sourcesVersion]);
+
+  // Publisher type-ahead: ~8k live publishers, so search server-side instead of
+  // loading them all. Scoped to the tender's own country.
+  const searchEntities = (country: string) => async (q: string): Promise<SearchItem[]> => {
+    const res = await fetch(
+      `/api/entities?countryCode=${encodeURIComponent(country)}&q=${encodeURIComponent(q)}&limit=30`,
+    );
+    const rows = (await res.json()) as EntityRow[];
+    if (!Array.isArray(rows)) return [];
+    return rows.map((r) => ({
+      id: r.id,
+      primary: (language === "ar" ? r.name_ar || r.name_en : r.name_en || r.name_ar) || "—",
+      secondary: language === "ar" ? r.name_en : r.name_ar,
+      badge: r.live_id ? undefined : text(language, "pending", "معلّق"),
+      data: r,
+    }));
+  };
+  // Portals/newspapers are a short per-country list (already loaded) — filter locally.
+  const searchSources = async (q: string): Promise<SearchItem[]> => {
+    const n = q.trim().toLowerCase();
+    return sources
+      .filter((s) => !n || `${s.name_en} ${s.name_ar}`.toLowerCase().includes(n))
+      .map((s) => ({
+        id: s.id,
+        primary: (language === "ar" ? s.name_ar || s.name_en : s.name_en || s.name_ar) || "—",
+        secondary: language === "ar" ? s.name_en : s.name_ar,
+        badge: s.live_id ? undefined : text(language, "pending", "معلّق"),
+      }));
+  };
+  // A source is mandatory but the live list can be missing one: "Pending" creates (or
+  // reuses) a pending source for the country so work isn't blocked. An admin later gives
+  // it its live id (Profile → Sources) and the tenders already using it follow.
+  const addPendingSource = async (nameEn: string, nameAr: string, region: string): Promise<SourceRow | null> => {
+    try {
+      const res = await fetch("/api/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name_en: nameEn, name_ar: nameAr, region }),
+      });
+      const row = (await res.json().catch(() => ({}))) as SourceRow & { error?: string };
+      if (!res.ok || !row.id) throw new Error(row.error || `HTTP ${res.status}`);
+      setSources((cur) => (cur.some((s) => s.id === row.id) ? cur : [...cur, row]));
+      return row;
+    } catch (err) {
+      alert(`${text(language, "Could not add the source", "تعذرت إضافة المصدر")}: ${err instanceof Error ? err.message : "error"}`);
+      return null;
+    }
+  };
+  // Source picker + a "Pending" switch beside it. ON = this tender uses the country's pending
+  // source (created/reused on demand); OFF clears it so a real source can be picked. The
+  // switch is derived from the chosen source, so picking a listed source turns it off.
+  const sourceField = (o: {
+    value: number;
+    label: string;
+    region: string;
+    chosen: (id: number) => void; // 0 = cleared
+    dataField?: string;
+    invalid?: boolean;
+  }) => {
+    const pendingOn = o.value > 0 && sources.some((s) => s.id === o.value && !s.live_id);
+    const flip = () => {
+      if (pendingOn) o.chosen(0);
+      else addPendingSource("Pending", "معلّق", o.region).then((r) => r && o.chosen(r.id));
+    };
+    return (
+      <div className="src-field">
+        <SearchSelect
+          dataField={o.dataField}
+          value={o.value}
+          label={o.label}
+          placeholder={text(language, "— Pick a source —", "— اختر مصدراً —")}
+          language={language}
+          search={searchSources}
+          onPick={(item) => o.chosen(item.id)}
+          invalid={o.invalid}
+          // typing a name that isn't listed offers to add it as a pending source
+          onNew={(q) => { addPendingSource(q, q, o.region).then((r) => r && o.chosen(r.id)); }}
+          newText={(q) => ({
+            primary: text(language, `Add “${q}” as a pending source`, `إضافة «${q}» كمصدر معلّق`),
+            secondary: text(language, "Not in the TenderJo list yet", "غير موجود في قائمة تندرجو بعد"),
+          })}
+        />
+        <div className="pend-toggle">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={pendingOn}
+            aria-label={text(language, "Pending source", "مصدر معلّق")}
+            className={`pend-switch${pendingOn ? " on" : ""}`}
+            onClick={flip}
+          >
+            <i />
+          </button>
+          <strong>{text(language, "Pending", "معلّق")}</strong>
+          <small>
+            {text(
+              language,
+              "Turn on if the source isn't in the list. An admin will complete it later.",
+              "فعّله إن لم يكن المصدر في القائمة. سيُكمله المسؤول لاحقاً.",
+            )}
+          </small>
+        </div>
+      </div>
+    );
+  };
+  // The upload / URL tabs keep the picked source as a string id ("" = none).
+  const sourcePicker = (dataField?: string) =>
+    sourceField({
+      dataField,
+      value: Number(sourceId) || 0,
+      label: sourceLabel(Number(sourceId) || 0),
+      region: countryCode,
+      chosen: (id) => setSourceId(id ? String(id) : ""),
+      invalid: !sourceId,
+    });
 
   const [selected, setSelected] = useState<Tender>(emptyTender);
   const [query, setQuery] = useState("");
@@ -294,8 +425,10 @@ function App() {
             // Approved is a unified view across both ingest methods; Images/URL
             // each only show what THEY brought in, still under review.
             (ingestMode === "approved" || tenderKind(tender) === ingestMode) &&
+            // The filter lists the 28 top-level categories; a tender matches when any
+            // of its (sub)categories sits under the chosen one.
             (categoryFilter === "All" ||
-              String(tender.categoryId) === categoryFilter) &&
+              tender.categoryIds.some((c) => String(getParentId(c)) === categoryFilter)) &&
             `${tender.tndrNameEn} ${tender.tndrNameAr} ${tender.entityName} ${tender.tenderNumber} ${tender.id}`
               .toLowerCase()
               .includes(query.toLowerCase()),
@@ -312,6 +445,43 @@ function App() {
     [filtered],
   );
   const tabTenders = ingestMode === "approved" ? approvedTenders : reviewTenders;
+
+  // Admin-only: pick specific tenders (checkboxes + "select all") and delete
+  // just those — replaces the old all-or-nothing database wipe.
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [deletingSelected, setDeletingSelected] = useState(false);
+  useEffect(() => { setSelectedIds(new Set()); }, [ingestMode, countryCode]); // stale picks would point at rows no longer on screen
+  const toggleSelectOne = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+  const allSelected = tabTenders.length > 0 && tabTenders.every((t) => selectedIds.has(t.id));
+  const toggleSelectAll = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(tabTenders.map((t) => t.id)));
+  };
+  const deleteSelected = async () => {
+    if (!selectedIds.size) return;
+    if (!confirm(text(language, `Delete ${selectedIds.size} selected tender(s)? This can't be undone.`, `حذف ${selectedIds.size} عطاء محدد؟ لا يمكن التراجع.`))) return;
+    setDeletingSelected(true);
+    try {
+      const res = await fetch("/api/tenders/bulk-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: Array.from(selectedIds) }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSelectedIds(new Set());
+      await refreshTenders();
+    } catch (err) {
+      console.error("Failed to delete selected tenders:", err);
+      alert(text(language, "Failed to delete the selected tenders.", "فشل حذف العطاءات المحددة."));
+    } finally {
+      setDeletingSelected(false);
+    }
+  };
   // Nav badge — a stable country-wide count, unaffected by the category/search
   // filters (those only apply to whichever list is currently on screen).
   const approvedCount = useMemo(
@@ -803,7 +973,7 @@ function App() {
       tender.publishDate,
       tender.deadline,
       tender.tenderPrice,
-      tender.categoryId,
+      tender.categoryIds.join("|"),
       tender.sourceName || sourceLabel(tender.sourceId),
       tender.reviewState,
       tender.bidBond ?? "",
@@ -831,23 +1001,29 @@ function App() {
     URL.revokeObjectURL(link.href);
   };
 
+  // Set several fields at once (a picker that changes id + name + match state together).
+  const patchTender = (id: number, patch: Partial<Tender>) => {
+    setTenderEdits((prev) => ({ ...prev, [id]: { ...(prev[id] || {}), ...patch } }));
+    setSelected((cur) => ({ ...cur, ...patch }));
+  };
+
   const updateTender = (id: number, field: string, value: string | string[]) => {
-    const numericFields = ["categoryId", "entityId", "sourceId", "confidence"];
+    const numericFields = ["categoryId", "entityId", "sourceId", "adTypeId", "confidence"];
     const nextValue = Array.isArray(value)
       ? value
       : numericFields.includes(field)
         ? Number(value) || 0
         : value;
-    setTenderEdits((prev) => ({
-      ...prev,
-      [id]: { ...(prev[id] || {}), [field]: nextValue },
-    }));
-    const updated: any = { ...selected };
-    updated[field] = nextValue;
-    if (field === "sourceId")
-      updated.sourceName = sourceLabel(nextValue as number);
-    setSelected(updated);
+    const patch: Record<string, unknown> = { [field]: nextValue };
+    if (field === "sourceId") patch.sourceName = sourceLabel(nextValue as number);
+    if (field === "adTypeId")
+      patch.noticeType = adTypes.find((a) => a.id === nextValue)?.name_ar ?? "";
+    patchTender(id, patch as Partial<Tender>);
   };
+
+  // The category picker owns the whole list; categoryId mirrors its first entry.
+  const setCategoryIds = (id: number, ids: number[]) =>
+    patchTender(id, { categoryIds: ids, categoryId: ids[0] || 0 });
 
   const saveTenderEdits = async (id: number) => {
     // Guard against a stale call: only save when the modal is still on this row.
@@ -929,8 +1105,7 @@ function App() {
 
   // Fields the downstream ML feed needs. "N/A" (set via a waive button) counts
   // as filled on purpose. Returns the still-empty ones.
-  const missingFieldsFor = (t: Tender) =>
-    REQUIRED_FIELDS.filter((f) => !String(t[f.key] ?? "").trim());
+  const missingFieldsFor = (t: Tender) => REQUIRED_FIELDS.filter((f) => fieldIsEmpty(t, f.key));
 
   // Fill empty Arabic fields by translating their English counterparts.
   const translateToArabic = async () => {
@@ -1102,6 +1277,7 @@ function App() {
                 setAvatarUrl(url);
               }}
               onSignOut={signOut}
+              onSourcesChanged={() => setSourcesVersion((v) => v + 1)}
             />
           ) : (
           <div className="content-wrap">
@@ -1138,19 +1314,7 @@ function App() {
                 </div>
                 <div className="center-source">
                   <span>tender_source</span>
-                  <select
-                    value={sourceId}
-                    onChange={(event) => setSourceId(event.target.value)}
-                  >
-                    <option value="" disabled>
-                      {text(language, "— Pick a source —", "— اختر مصدراً —")}
-                    </option>
-                    {sources.map((s) => (
-                      <option key={s.id} value={String(s.id)}>
-                        {language === "ar" ? s.name_ar : s.name_en}
-                      </option>
-                    ))}
-                  </select>
+                  {sourcePicker()}
                 </div>
                 <div className="url-since">
                   <CalendarDays size={15} />
@@ -1433,19 +1597,7 @@ function App() {
 
               <div className="center-source">
                 <span>image_source</span>
-                <select
-                  value={sourceId}
-                  onChange={(event) => setSourceId(event.target.value)}
-                >
-                  <option value="" disabled>
-                    {text(language, "— Pick a source —", "— اختر مصدراً —")}
-                  </option>
-                  {sources.map((s) => (
-                    <option key={s.id} value={String(s.id)}>
-                      {language === "ar" ? s.name_ar : s.name_en}
-                    </option>
-                  ))}
-                </select>
+                {sourcePicker()}
               </div>
             </section>
             )}
@@ -1478,6 +1630,22 @@ function App() {
                   <button className="export-button" onClick={exportCsv}>
                     <Download size={14} /> {text(language, "Export CSV", "تصدير CSV")}
                   </button>
+                  {hasRole(role, "admin") && tabTenders.length > 0 && (
+                    <>
+                      <button className="export-button" onClick={toggleSelectAll}>
+                        {allSelected ? <CheckSquare size={14} /> : <Square size={14} />}
+                        {allSelected ? text(language, "Deselect all", "إلغاء تحديد الكل") : text(language, "Select all", "تحديد الكل")}
+                      </button>
+                      {selectedIds.size > 0 && (
+                        <button className="export-button export-button--danger" onClick={deleteSelected} disabled={deletingSelected}>
+                          <Trash2 size={14} />
+                          {deletingSelected
+                            ? text(language, "Deleting…", "جارٍ الحذف…")
+                            : text(language, `Delete selected (${selectedIds.size})`, `حذف المحدد (${selectedIds.size})`)}
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1533,6 +1701,16 @@ function App() {
                         <td colSpan={8}>
                           <div className="tender-card">
                             <div className="card-topline">
+                              {hasRole(role, "admin") && (
+                                <input
+                                  type="checkbox"
+                                  className="tender-select-checkbox"
+                                  checked={selectedIds.has(tender.id)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={() => toggleSelectOne(tender.id)}
+                                  aria-label={text(language, "Select this tender", "تحديد هذا العطاء")}
+                                />
+                              )}
                               <strong className="id-cell">#{tender.id || "—"}</strong>
                               <span
                                 className={`status ${tender.reviewState.toLowerCase()}`}
@@ -1551,7 +1729,10 @@ function App() {
                               <div className="row-actions">
                                 {(() => {
                                   const primaryDoc = tender.imageUrl || tender.attachment || tender.attachmentUrls?.[0] || "";
-                                  const docCount = (tender.imageUrl || tender.attachment ? 1 : 0) + (tender.attachmentUrls?.length || 0);
+                                  // distinct documents: the source file may also be listed in attachmentUrls
+                                  const docCount = new Set(
+                                    [tender.attachment, ...(tender.attachmentUrls ?? [])].filter(Boolean),
+                                  ).size;
                                   return (
                                     <>
                                       {primaryDoc && (
@@ -1621,7 +1802,7 @@ function App() {
                               />
                               <Field
                                 label="notice_type"
-                                value={noticeTypeText(language, tender.noticeType)}
+                                value={noticeTypeText(language, tender.noticeType, tender.adTypeId)}
                               />
                               <Field
                                 label="publish_date"
@@ -1637,11 +1818,11 @@ function App() {
                               />
                               <Field
                                 label="category_id"
-                                value={`${tender.categoryId} · ${categories.find(
-                                  (category) =>
-                                    category.id === tender.categoryId
-                                )?.name ?? "Miscellaneous"
-                                  }`}
+                                value={
+                                  tender.categoryIds.length
+                                    ? tender.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
+                                    : "—"
+                                }
                               />
                             </div>
                           </div>
@@ -1865,11 +2046,11 @@ function App() {
                           </>
                         )}
                       </label>
-                      <input data-field="tndrNameEn" type="text" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
+                      <textarea className="edit-title" rows={2} data-field="tndrNameEn" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
                     </div>
                     <div className="edit-field edit-field-wide" dir="rtl">
                       <label>اسم العطاء (عربي)</label>
-                      <input data-field="tndrNameAr" type="text" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
+                      <textarea className="edit-title" rows={2} data-field="tndrNameAr" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
                     </div>
                     <div className={`edit-field${!selected.entityName?.trim() ? " edit-field-warn" : ""}`}>
                       <label>
@@ -1883,19 +2064,44 @@ function App() {
                           </>
                         )}
                       </label>
-                      <input data-field="entityName" type="text" list="entities-list" value={selected.entityName} onChange={(e) => updateTender(selected.id, "entityName", e.target.value)} />
-                      <datalist id="entities-list">
-                        {entities.map((en) => (
-                          <option key={en.id} value={language === "ar" ? en.name_ar : en.name_en} />
-                        ))}
-                      </datalist>
+                      <SearchSelect
+                        dataField="entityName"
+                        value={selected.entityId}
+                        label={selected.entityName}
+                        initialQuery={selected.entityId ? "" : selected.entityName === "N/A" ? "" : selected.entityName}
+                        placeholder={text(language, "Search the publisher list…", "ابحث في قائمة الجهات…")}
+                        language={language}
+                        search={searchEntities(selected.country)}
+                        onPick={(it) => {
+                          const r = it.data as EntityRow;
+                          patchTender(selected.id, {
+                            entityId: r.id,
+                            entityName: r.name_ar || r.name_en,
+                            entityLiveId: r.live_id || 0,
+                          });
+                        }}
+                        onNew={(q) => patchTender(selected.id, { entityId: 0, entityName: q, entityLiveId: 0 })}
+                      />
+                      {selected.entityName?.trim() && selected.entityName !== "N/A" && (
+                        <div className={`ss-status ${selected.entityId && selected.entityLiveId ? "ss-status--ok" : "ss-status--new"}`}>
+                          {selected.entityId && selected.entityLiveId ? (
+                            <><CheckCircle2 size={12} /> {text(language, `Matched to TenderJo publisher #${selected.entityLiveId}`, `مطابقة لجهة تندرجو رقم ${selected.entityLiveId}`)}</>
+                          ) : (
+                            <><AlertCircle size={12} /> {text(language, "Not matched to the TenderJo list — pick one above, or it is saved as pending", "غير مطابقة لقائمة تندرجو — اختر جهة من الأعلى وإلا ستُحفظ كمعلّقة")}</>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="edit-field">
-                      <label>{text(language, "Notice type", "نوع العطاء")}</label>
-                      <select value={selected.noticeType} onChange={(e) => updateTender(selected.id, "noticeType", e.target.value)}>
-                        {NOTICE_TYPES.map((n) => (
-                          <option key={n.ar} value={n.ar}>
-                            {language === "ar" ? `${n.ar} — ${n.en}` : `${n.en} — ${n.ar}`}
+                    <div className={`edit-field${!selected.adTypeId ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Notice type", "نوع العطاء")}
+                        {!selected.adTypeId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                      </label>
+                      <select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
+                        <option value="0">{text(language, "— Pick a notice type —", "— اختر نوع العطاء —")}</option>
+                        {adTypes.map((n) => (
+                          <option key={n.id} value={String(n.id)}>
+                            {language === "ar" ? `${n.name_ar} — ${n.name_en}` : `${n.name_en} — ${n.name_ar}`}
                           </option>
                         ))}
                       </select>
@@ -1903,25 +2109,32 @@ function App() {
                     <div className="edit-field"><label>{text(language, "Publish date", "تاريخ النشر")}</label><input type="text" value={selected.publishDate} onChange={(e) => updateTender(selected.id, "publishDate", e.target.value)} /></div>
                     <div className="edit-field"><label>{text(language, "Deadline", "الموعد النهائي")}</label><input data-field="deadline" type="text" value={selected.deadline} onChange={(e) => updateTender(selected.id, "deadline", e.target.value)} /></div>
                     <div className="edit-field"><label>{text(language, "Tender price", "سعر العطاء")}</label><input data-field="tenderPrice" type="text" value={selected.tenderPrice} onChange={(e) => updateTender(selected.id, "tenderPrice", e.target.value)} /></div>
-                    <div className="edit-field">
-                      <label>{text(language, "Source", "المصدر")}</label>
-                      <select value={selected.sourceId ? String(selected.sourceId) : "0"} onChange={(e) => updateTender(selected.id, "sourceId", e.target.value)}>
-                        <option value="0">{text(language, "— None —", "— لا يوجد —")}</option>
-                        {sources.map((s) => (
-                          <option key={s.id} value={String(s.id)}>
-                            {language === "ar" ? s.name_ar : s.name_en}
-                          </option>
-                        ))}
-                      </select>
+                    <div className={`edit-field edit-field-wide${!selected.sourceId ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Source", "المصدر")}
+                        {!selected.sourceId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                      </label>
+                      {sourceField({
+                        dataField: "sourceId",
+                        value: selected.sourceId,
+                        label: selected.sourceName || sourceLabel(selected.sourceId),
+                        region: selected.country || countryCode,
+                        chosen: (id) => updateTender(selected.id, "sourceId", String(id)),
+                      })}
                     </div>
                     <div className="edit-field"><label>{text(language, "Country", "الدولة")}</label><input type="text" value={selected.country} onChange={(e) => updateTender(selected.id, "country", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide">
-                      <label>{text(language, "Category", "الفئة")}</label>
-                      <CategoryTreeSelect
-                        value={selected.categoryId}
-                        onChange={(id) => updateTender(selected.id, "categoryId", String(id))}
-                        language={language}
-                      />
+                    <div className={`edit-field edit-field-wide${!selected.categoryIds.length ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Categories (1–10, first = primary)", "الفئات (١–١٠، الأولى = الأساسية)")}
+                        {!selected.categoryIds.length && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                      </label>
+                      <div data-field="categoryIds" tabIndex={-1}>
+                        <CategoryMultiSelect
+                          ids={selected.categoryIds}
+                          onChange={(ids) => setCategoryIds(selected.id, ids)}
+                          language={language}
+                        />
+                      </div>
                     </div>
                     <div className="edit-field"><label>{text(language, "Bid bond", "كفالة العطاء")}</label><input type="text" value={selected.bidBond ?? ""} onChange={(e) => updateTender(selected.id, "bidBond", e.target.value)} /></div>
                     <div className="edit-field"><label>{text(language, "Submission location", "مكان التقديم")}</label><input type="text" value={selected.submissionLocation ?? ""} onChange={(e) => updateTender(selected.id, "submissionLocation", e.target.value)} /></div>
@@ -1941,12 +2154,12 @@ function App() {
                   <>
                     <Field label="tender_id" value={selected.id ? `#${selected.id}` : "—"} />
                     <Field label="tender_number" value={selected.tenderNumber || "—"} />
-                    <Field label="tndr_name_en" value={selected.tndrNameEn || "—"} />
-                    <Field label="tndr_name_ar" value={selected.tndrNameAr || "—"} />
+                    <Field wide label="tndr_name_en" value={selected.tndrNameEn || "—"} />
+                    <Field wide label="tndr_name_ar" value={selected.tndrNameAr || "—"} />
                     {(() => {
                       const entityMissing = !selected.entityName?.trim();
                       return (
-                        <div className={entityMissing ? "detail-field-missing" : ""}>
+                        <div className={`detail-wide${entityMissing ? " detail-field-missing" : ""}`}>
                           <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
                             {columnLabel("issuing_entity")}
                             {entityMissing && (
@@ -1963,14 +2176,22 @@ function App() {
                       );
                     })()}
                     <Field label="tender_status" value={tenderStatusText(language, selected.tenderStatus)} />
-                    <Field label="notice_type" value={noticeTypeText(language, selected.noticeType)} />
+                    <Field label="notice_type" value={noticeTypeText(language, selected.noticeType, selected.adTypeId)} />
                     <Field label="publish_date" value={selected.publishDate || "—"} />
                     <Field label="deadline" value={selected.deadline || "—"} />
                     <Field label="tender_price" value={selected.tenderPrice || "—"} />
-                    <Field label="category_id" value={`${selected.categoryId} · ${getCategoryLabel(selected.categoryId, language)}`} />
+                    <Field
+                      wide
+                      label="category_id"
+                      value={
+                        selected.categoryIds.length
+                          ? selected.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
+                          : "—"
+                      }
+                    />
                     <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "—"} />
                     {selected.sourceUrl && (
-                      <div>
+                      <div className="detail-wide">
                         <span>{columnLabel("source_url")}</span>
                         <strong>
                           <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="field-link">
@@ -1982,11 +2203,11 @@ function App() {
                     <Field label="country" value={selected.country || "—"} />
                     <Field label="review_state" value={reviewStateText(language, selected.reviewState)} />
                     <Field label="bid_bond" value={selected.bidBond || "—"} />
-                    <Field label="qualifications" value={selected.qualifications || "—"} />
-                    <Field label="submission_location" value={selected.submissionLocation || "—"} />
-                    <Field label="description_en" value={selected.descriptionEn || "—"} />
-                    <Field label="description_ar" value={selected.descriptionAr || "—"} />
-                    <Field label="notes" value={selected.notes || "—"} />
+                    <Field wide label="qualifications" value={selected.qualifications || "—"} />
+                    <Field wide label="submission_location" value={selected.submissionLocation || "—"} />
+                    <Field wide label="description_en" value={selected.descriptionEn || "—"} />
+                    <Field wide label="description_ar" value={selected.descriptionAr || "—"} />
+                    <Field wide label="notes" value={selected.notes || "—"} />
                     <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
                   </>
                 )}
@@ -2119,8 +2340,8 @@ function App() {
                 {missing.length
                   ? text(
                       language,
-                      "Fill each one, or mark it N/A if it doesn't apply to this tender:",
-                      "املأ كل حقل، أو اضغط \"غير مطلوب\" إن كان لا ينطبق على هذا العطاء:",
+                      "Fill each one, or mark it N/A if it doesn't apply. Notice type, categories, source and valid dates are required.",
+                      "املأ كل حقل، أو اضغط \"غير مطلوب\" إن كان لا ينطبق. نوع العطاء والفئات والمصدر والتواريخ الصحيحة مطلوبة.",
                     )
                   : text(language, "This tender is ready to publish.", "هذا العطاء جاهز للنشر.")}
               </p>
@@ -2139,13 +2360,15 @@ function App() {
                       >
                         {text(language, f.en, f.ar)}
                       </button>
-                      <button
-                        type="button"
-                        className="field-waive"
-                        onClick={() => updateTender(selected.id, f.key as string, "N/A")}
-                      >
-                        {text(language, "Mark N/A", "غير مطلوب")}
-                      </button>
+                      {!HARD_FIELDS.has(String(f.key)) && (
+                        <button
+                          type="button"
+                          className="field-waive"
+                          onClick={() => updateTender(selected.id, f.key as string, "N/A")}
+                        >
+                          {text(language, "Mark N/A", "غير مطلوب")}
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -2161,17 +2384,20 @@ function App() {
                 >
                   {text(language, "Go back & edit", "العودة والتعديل")}
                 </button>
-                <button
-                  className="summary-dismiss"
-                  onClick={() => {
-                    setPublishWarn(false);
-                    approveTender();
-                  }}
-                >
-                  {missing.length
-                    ? text(language, "Publish anyway", "نشر على أي حال")
-                    : text(language, "Publish", "نشر")}
-                </button>
+                {/* IDs and real dates are required by the TenderJo handoff — no "publish anyway" while one is missing. */}
+                {!missing.some((f) => HARD_FIELDS.has(String(f.key))) && (
+                  <button
+                    className="summary-dismiss"
+                    onClick={() => {
+                      setPublishWarn(false);
+                      approveTender();
+                    }}
+                  >
+                    {missing.length
+                      ? text(language, "Publish anyway", "نشر على أي حال")
+                      : text(language, "Publish", "نشر")}
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -2241,20 +2467,7 @@ function App() {
                   </p>
                 </div>
               </div>
-              <select
-                className={`source-card-select${!sourceId ? " source-card-select-empty" : ""}`}
-                value={sourceId}
-                onChange={(event) => setSourceId(event.target.value)}
-              >
-                <option value="" disabled>
-                  {text(language, "— Pick a source —", "— اختر مصدراً —")}
-                </option>
-                {sources.map((s) => (
-                  <option key={s.id} value={String(s.id)}>
-                    {language === "ar" ? s.name_ar : s.name_en}
-                  </option>
-                ))}
-              </select>
+              <div className="source-card-picker">{sourcePicker()}</div>
             </div>
 
             {files.length > 0 && (
@@ -2484,11 +2697,12 @@ function App() {
   );
 }
 
-function Field({ label, value }: { label: string; value: string }) {
+// `wide` = spans both columns (long text: titles, descriptions, category lists).
+function Field({ label, value, wide }: { label: string; value: string; wide?: boolean }) {
   return (
-    <div>
+    <div className={wide ? "detail-wide" : undefined}>
       <span>{columnLabel(label)}</span>
-      <strong>{value}</strong>
+      <strong dir="auto">{value}</strong>
     </div>
   );
 }

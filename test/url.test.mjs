@@ -10,7 +10,7 @@ import {
   NOISE_RE,
   sameHost,
   assertFetchableUrl,
-} from '../extract-url.mjs';
+} from '../server/extract-url.mjs';
 
 const rejects = (p) => p.then(() => false, () => true);
 

@@ -252,8 +252,8 @@ export function Scheduled({ language, country }: { language: Lang; country: stri
               {links.length
                 ? text(
                     language,
-                    `Add the Windows schedule with setup-schedule.ps1, or run once now: node scrape-job.mjs --country ${country}`,
-                    `أضف جدولة ويندوز عبر setup-schedule.ps1، أو شغّلها الآن: node scrape-job.mjs --country ${country}`,
+                    `Add the Windows schedule with setup-schedule.ps1, or run once now: npm run scrape -- --country ${country}`,
+                    `أضف جدولة ويندوز عبر setup-schedule.ps1، أو شغّلها الآن: npm run scrape -- --country ${country}`,
                   )
                 : text(language, "Add some links below first.", "أضف بعض الروابط أدناه أولاً.")}
             </p>

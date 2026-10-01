@@ -1,4 +1,4 @@
-/* Auth — multi-user, DB-backed (server.mjs + lib/user-auth.mjs). Importing
+/* Auth — multi-user, DB-backed (server/index.mjs + server/lib/user-auth.mjs). Importing
    this module also installs the fetch interceptor, so it must be imported
    before any /api call. */
 

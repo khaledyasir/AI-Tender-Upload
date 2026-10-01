@@ -10,12 +10,12 @@
 //   }
 //
 // Rows are matched on (name_en, region). Categories are NOT imported here — the
-// taxonomy lives in lib/category-tree.json (edit that file, then restart).
+// taxonomy lives in shared/category-tree.json (edit that file, then restart).
 
 import 'dotenv/config';
 import { readFileSync } from 'node:fs';
 import sql from 'mssql/msnodesqlv8.js';
-import { getPool } from '../lib/db.mjs';
+import { getPool } from '../../server/lib/db.mjs';
 
 const file = process.argv[2];
 const replace = process.argv.includes('--replace');
@@ -36,7 +36,13 @@ const pool = await getPool();
 
 async function importInto(table, rows) {
   if (!Array.isArray(rows) || !rows.length) return { added: 0, updated: 0, skipped: 0 };
-  if (replace) await pool.request().query(`DELETE FROM ${table} WHERE id <> 0`);
+  // Never touch rows that carry a live TenderJo id (live_id > 0) — those are the
+  // official lists (npm run db:import-live). --replace only clears the extras.
+  if (replace)
+    await pool.request().query(
+      `DELETE FROM ${table} WHERE id <> 0 AND live_id = 0
+         AND NOT EXISTS (SELECT 1 FROM tenders t WHERE t.${table === 'entities' ? 'entity_id' : 'source_id'} = ${table}.id)`,
+    );
 
   let added = 0, updated = 0, skipped = 0;
   for (const r of rows) {
@@ -74,7 +80,7 @@ try {
   console.log(`sources:  +${s.added} added, ${s.updated} updated${s.skipped ? `, ${s.skipped} skipped` : ''}`);
   console.log(`entities: +${e.added} added, ${e.updated} updated${e.skipped ? `, ${e.skipped} skipped` : ''}`);
   if (Array.isArray(data.categories) && data.categories.length) {
-    console.log('\nNote: a "categories" key was present and ignored — edit lib/category-tree.json instead.');
+    console.log('\nNote: a "categories" key was present and ignored — edit shared/category-tree.json instead.');
   }
 } catch (err) {
   console.error(err);

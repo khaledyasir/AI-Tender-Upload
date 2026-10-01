@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderTree, Check, X, Search } from "lucide-react";
-import categoryRows from "../lib/category-tree.json";
+import categoryRows from "../shared/category-tree.json";
+import { FloatingPanel } from "./FloatingPanel";
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 export type SubCategory  = { id: number; nameEn: string; nameAr: string };
 export type ParentCategory = { id: number; nameEn: string; nameAr: string; subs: SubCategory[] };
 
-/* ─── Full category tree (28 parents, 261 subs) ──────────────────────────────────
-   Built from the shared flat list in lib/category-tree.json so this UI and the
-   DB `categories` seed can never drift. Edit that file to change the taxonomy. */
+/* ─── Full category tree (28 parents + subs, LIVE TENDERGlobal ids) ─────────────
+   Built from the shared flat list in shared/category-tree.json (converted from the
+   live CMS_Category table) so this UI and the DB `categories` seed can never
+   drift. Re-run npm run db:convert-live to refresh the taxonomy. */
 type CatRow = { id: number; nameEn: string; nameAr: string; parentId: number };
 export const categoryTree: ParentCategory[] = (categoryRows as CatRow[])
   .filter((r) => r.parentId === 0)
@@ -50,18 +52,24 @@ type Props = {
   value: number;
   onChange: (id: number) => void;
   language: "en" | "ar";
+  /** Multi mode: ids already chosen. Clicking a row calls onChange(id) to toggle it and the panel stays open. */
+  selected?: number[];
+  full?: boolean; // multi mode: the cap is reached — the trigger says so, rows can still be un-toggled
 };
 
-export function CategoryTreeSelect({ value, onChange, language }: Props) {
+export function CategoryTreeSelect({ value, onChange, language, selected, full }: Props) {
+  const multi = !!selected;
   const [open, setOpen]     = useState(false);
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set([getParentId(value)]));
   const ref = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null); // the panel is portaled to <body>
 
   // Close on outside click
   useEffect(() => {
     const h = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node;
+      if (ref.current && !ref.current.contains(t) && !panelRef.current?.contains(t)) setOpen(false);
     };
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
@@ -76,6 +84,7 @@ export function CategoryTreeSelect({ value, onChange, language }: Props) {
 
   const select = (id: number) => {
     onChange(id);
+    if (multi) return; // keep the panel open to pick several
     setOpen(false);
     setSearch("");
   };
@@ -88,9 +97,13 @@ export function CategoryTreeSelect({ value, onChange, language }: Props) {
     });
 
   /* Determine which sub is selected and the parent label breadcrumb */
-  const selectedLabel = getCategoryLabel(value, language);
+  const selectedLabel = multi
+    ? full
+      ? language === "ar" ? "بلغت الحد الأقصى (10)" : "Maximum of 10 reached"
+      : language === "ar" ? "إضافة فئة…" : "Add a category…"
+    : value ? getCategoryLabel(value, language) : language === "ar" ? "اختر فئة" : "Pick a category";
   const parentOfSelected = getParentId(value);
-  const parentLabel = value !== parentOfSelected
+  const parentLabel = !multi && value && value !== parentOfSelected
     ? getCategoryLabel(parentOfSelected, language)
     : null;
 
@@ -112,7 +125,7 @@ export function CategoryTreeSelect({ value, onChange, language }: Props) {
 
       {/* Dropdown */}
       {open && (
-        <div className="cat-tree-panel">
+        <FloatingPanel anchor={ref} panelRef={panelRef}>
           {/* Search */}
           <div className="cat-tree-search">
             <Search size={12} className="cat-tree-search-ico" />
@@ -122,6 +135,10 @@ export function CategoryTreeSelect({ value, onChange, language }: Props) {
               placeholder={language === "ar" ? "ابحث عن فئة أو فئة فرعية..." : "Search category or subcategory..."}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                // Esc closes only this dropdown — not the review popup behind it.
+                if (e.key === "Escape") { e.stopPropagation(); setOpen(false); }
+              }}
             />
             {search && (
               <button type="button" className="cat-tree-search-clear" onClick={() => setSearch("")}>
@@ -168,7 +185,7 @@ export function CategoryTreeSelect({ value, onChange, language }: Props) {
                   {isExpanded && (
                     <div className="cat-tree-subs">
                       {subsToShow.map((sub) => {
-                        const sel = value === sub.id;
+                        const sel = multi ? selected!.includes(sub.id) : value === sub.id;
                         return (
                           <button
                             key={sub.id}
@@ -191,8 +208,38 @@ export function CategoryTreeSelect({ value, onChange, language }: Props) {
               );
             })}
           </div>
+        </FloatingPanel>
+      )}
+    </div>
+  );
+}
+
+/* ─── Multi-select: 1..10 categories as removable chips (PDF: max 10 per tender) ── */
+export const MAX_CATEGORIES = 10;
+
+export function CategoryMultiSelect({
+  ids, onChange, language,
+}: { ids: number[]; onChange: (ids: number[]) => void; language: "en" | "ar" }) {
+  const toggle = (id: number) =>
+    onChange(ids.includes(id) ? ids.filter((c) => c !== id) : ids.length >= MAX_CATEGORIES ? ids : [...ids, id]);
+  return (
+    <div>
+      {ids.length > 0 && (
+        <div className="cat-chips">
+          {ids.map((id, i) => (
+            <span
+              key={id}
+              className={`cat-chip${i === 0 ? " cat-chip-primary" : ""}`}
+              title={i === 0 ? (language === "ar" ? "الفئة الأساسية" : "Primary category") : undefined}
+            >
+              <span dir="auto">{getCategoryLabel(id, language)}</span>
+              <button type="button" onClick={() => toggle(id)} aria-label="remove"><X size={11} /></button>
+            </span>
+          ))}
+          <span className="cat-chip-count">{ids.length}/{MAX_CATEGORIES}</span>
         </div>
       )}
+      <CategoryTreeSelect value={0} onChange={toggle} language={language} selected={ids} full={ids.length >= MAX_CATEGORIES} />
     </div>
   );
 }

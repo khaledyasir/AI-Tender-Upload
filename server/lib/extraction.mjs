@@ -1,4 +1,4 @@
-// Shared tender-extraction primitives — imported by server.mjs and
+// Shared tender-extraction primitives — imported by server/index.mjs and
 // bulk-process.mjs so the prompt, JSON recovery, normalisation and the DB
 // write/read path live in exactly one place.
 //
@@ -7,8 +7,9 @@
 
 import sql from 'mssql/msnodesqlv8.js';
 import mammoth from 'mammoth';
+import { promptLists, resolveEntity } from './matching.mjs';
 
-// ── Reference lists (the schema comment in db-setup.mjs mirrors these) ──────
+// ── Reference lists (the schema comment in scripts/db/setup.mjs mirrors these) ──────
 export const TENDER_STATUSES = ['New', 'Retendering', 'Modified', 'Extended', 'Cancelled'];
 export const NOTICE_TYPES = [
   'عطاء', 'مناقصة', 'استدراج عروض اسعار', 'تأهيل مسبق', 'التعبير عن الاهتمام',
@@ -21,7 +22,13 @@ export const NOTICE_TYPES = [
 export const todayISO = () => new Date().toISOString().split('T')[0];
 
 // ── Prompt ────────────────────────────────────────────────────────────────
-export const extractionPrompt = (currentDate) => `You are extracting government/newspaper tender notices from a tender document (a scanned image, a PDF, or extracted document text).
+// The closed ID lists (ad types + categories) travel in the SYSTEM message —
+// see `systemPrompt` — so they are prompt-cached across the many calls of a batch.
+export const SYSTEM_BASE =
+  'You are a precise data-extraction engine. You reply with exactly one valid JSON object and no other text.';
+export const systemPrompt = (refs) => SYSTEM_BASE + (refs ? promptLists(refs) : '');
+
+export const extractionPrompt = (currentDate, refs) => `You are extracting government/newspaper tender notices from a tender document (a scanned image, a PDF, or extracted document text).
 Output ONLY valid JSON, no prose, matching exactly:
 {
   "tenders": [
@@ -33,8 +40,10 @@ Output ONLY valid JSON, no prose, matching exactly:
       "deadline": "",
       "tenderPrice": "",
       "tenderStatus": "New",
-      "noticeType": "",
+      "adTypeId": 0,
+      "categoryIds": [],
       "entity": "",
+      "entityEn": "",
       "descriptionEn": "",
       "descriptionAr": "",
       "bidBond": "",
@@ -47,7 +56,11 @@ Output ONLY valid JSON, no prose, matching exactly:
 Rules:
 - Keep the original Arabic text for every *Ar field. Provide a clean professional English translation for every *En field.
 - "tenderStatus" MUST be one of: ${TENDER_STATUSES.join(', ')}. Default to "New" when unclear.
-- "noticeType" MUST be one of these Arabic values (pick the closest): ${NOTICE_TYPES.join(' | ')}. If none fits, use "عطاء".
+${refs
+    ? `- "adTypeId": ONE id from the AD TYPES list in the system message (the notice's kind). If none fits, use the id for a plain tender / invitation for bid.
+- "categoryIds": 1-5 ids from the CATEGORIES list in the system message — the most specific sub-categories that describe what is being procured. Never invent an id.`
+    : `- "adTypeId": use 0. "categoryIds": use [].`}
+- "entity": the issuing organisation EXACTLY as written in the document (its official name, not a summary). "entityEn": its English name (translate/transliterate if the document is Arabic-only). Do not shorten or abbreviate either.
 - "publishDate": if the document shows no publish/announcement date, use "${currentDate}". Use ISO YYYY-MM-DD when possible.
 - "confidence": integer 0-100, your confidence in the extraction of this row.
 - If the document contains a table of tenders, every row is one tender object. A single-tender PDF is one object.
@@ -127,8 +140,11 @@ export function normaliseTender(t, currentDate) {
     tenderPrice: t.tenderPrice || t.documentPrice || '',
     tenderStatus: status,
     noticeType: t.noticeType || t.procurementType || 'عطاء',
+    adTypeId: Number(t.adTypeId) || 0,
+    categoryIds: Array.isArray(t.categoryIds) ? t.categoryIds : [],
     entity: t.entity || '',
-    entityName: t.entityName || t.entity || '',
+    entityEn: t.entityEn || '',
+    entityName: t.entityName || t.entity || t.entityEn || '',
     descriptionEn: t.descriptionEn || '',
     descriptionAr: t.descriptionAr || '',
     bidBond: t.bidBond || '',
@@ -176,22 +192,10 @@ export async function sourceBlockFor(mediaType, buffer) {
 }
 
 // ── DB write / read path ─────────────────────────────────────────────────
-// Match a free-text entity name to an entities row (create it if new) so
-// tenders.entity_id is always populated.
-export async function resolveEntityId(conn, name, region) {
-  const clean = (name || '').trim();
-  if (!clean) return 0;
-  const found = await conn.request()
-    .input('n', sql.NVarChar(300), clean)
-    .query('SELECT TOP 1 id FROM entities WHERE name_en = @n OR name_ar = @n ORDER BY id');
-  if (found.recordset.length) return Number(found.recordset[0].id);
-  const ins = await conn.request()
-    .input('en', sql.NVarChar(300), clean)
-    .input('ar', sql.NVarChar(300), clean)
-    .input('region', sql.NVarChar(10), region || 'JO')
-    .query('INSERT INTO entities (name_en, name_ar, region) OUTPUT INSERTED.id VALUES (@en, @ar, @region)');
-  return Number(ins.recordset[0].id);
-}
+// Match a free-text entity name to an entities row so tenders.entity_id is
+// populated. Normalised name matching (lib/matching.mjs) — a new "pending" row
+// is created only when nothing close exists in the live publisher list.
+export const resolveEntityId = resolveEntity;
 
 // Columns written by both insert and update, in one place.
 const TENDER_COLS = [
@@ -199,8 +203,14 @@ const TENDER_COLS = [
   'entity_id', 'entity_name', 'source_id', 'publish_date', 'deadline', 'tender_price',
   'tender_status', 'notice_type', 'review_state', 'attachment', 'attachment_urls', 'notes', 'source_url',
   'confidence', 'bid_bond', 'qualifications', 'submission_location',
-  'description_en', 'description_ar',
+  'description_en', 'description_ar', 'ad_type_id',
 ];
+
+// 1..10 unique positive ids; the first is the primary (tenders.category_id).
+export function categoryIdsOf(t) {
+  const raw = Array.isArray(t.categoryIds) ? t.categoryIds : t.categoryId ? [t.categoryId] : [];
+  return [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 10);
+}
 
 export function bindTender(request, t) {
   return request
@@ -208,7 +218,7 @@ export function bindTender(request, t) {
     .input('tndr_name_en', sql.NVarChar(500), t.tndrNameEn || '')
     .input('tndr_name_ar', sql.NVarChar(500), t.tndrNameAr || '')
     .input('country_code', sql.NVarChar(10), t.country || 'JO')
-    .input('category_id', sql.Int, Number(t.categoryId) || 0)
+    .input('category_id', sql.Int, categoryIdsOf(t)[0] || 0)
     .input('entity_id', sql.Int, Number(t.entityId) || 0)
     .input('entity_name', sql.NVarChar(300), t.entityName || '')
     .input('source_id', sql.Int, Number(t.sourceId) || 0)
@@ -227,7 +237,41 @@ export function bindTender(request, t) {
     .input('qualifications', sql.NVarChar(sql.MAX), t.qualifications || '')
     .input('submission_location', sql.NVarChar(500), t.submissionLocation || '')
     .input('description_en', sql.NVarChar(sql.MAX), t.descriptionEn || '')
-    .input('description_ar', sql.NVarChar(sql.MAX), t.descriptionAr || '');
+    .input('description_ar', sql.NVarChar(sql.MAX), t.descriptionAr || '')
+    .input('ad_type_id', sql.Int, Number(t.adTypeId) || 0)
+    .input('approved_by', sql.NVarChar(50), String(t.approvedBy || '').slice(0, 50));
+}
+
+// Replace a tender's category links (PDF: CMS_Tender_Category).
+export async function setTenderCategories(conn, id, ids) {
+  await conn.request()
+    .input('id', sql.Int, Number(id))
+    .input('j', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+    .query(`DELETE FROM tender_categories WHERE tender_id = @id;
+            INSERT INTO tender_categories (tender_id, category_id)
+            SELECT DISTINCT @id, c.id FROM categories c
+            JOIN OPENJSON(@j) o ON c.id = CAST(o.value AS INT) WHERE c.id > 0;`);
+}
+
+// Attach `categoryIds` to already-mapped tender rows (one query for the lot).
+export async function withCategories(conn, rows) {
+  if (!rows.length) return rows;
+  const r = await conn.request()
+    .input('j', sql.NVarChar(sql.MAX), JSON.stringify(rows.map((t) => t.id)))
+    .query(`SELECT tender_id, category_id FROM tender_categories
+            WHERE tender_id IN (SELECT CAST(value AS INT) FROM OPENJSON(@j)) ORDER BY category_id`);
+  const by = new Map();
+  for (const x of r.recordset) {
+    const k = Number(x.tender_id);
+    if (!by.has(k)) by.set(k, []);
+    by.get(k).push(Number(x.category_id));
+  }
+  for (const t of rows) {
+    const ids = by.get(t.id) || [];
+    // keep the primary first
+    t.categoryIds = t.categoryId && ids.includes(t.categoryId) ? [t.categoryId, ...ids.filter((c) => c !== t.categoryId)] : ids;
+  }
+  return rows;
 }
 
 // Find an existing tender that `t` (an id-less create) would duplicate: same
@@ -259,16 +303,29 @@ export async function insertTender(conn, t) {
   const cols = TENDER_COLS.join(', ');
   const vals = TENDER_COLS.map((c) => '@' + c).join(', ');
   const res = await bindTender(conn.request(), t)
-    .query(`INSERT INTO tenders (${cols}) OUTPUT INSERTED.id VALUES (${vals})`);
-  return Number(res.recordset[0].id);
+    .query(`INSERT INTO tenders (${cols}, approved_at, approved_by)
+            OUTPUT INSERTED.id
+            VALUES (${vals}, CASE WHEN @review_state = 'Approved' THEN GETDATE() ELSE '1900-01-01' END,
+                    CASE WHEN @review_state = 'Approved' THEN @approved_by ELSE '' END)`);
+  const id = Number(res.recordset[0].id);
+  await setTenderCategories(conn, id, categoryIdsOf(t));
+  return id;
 }
 
-// UPDATE an existing tender row in place.
+// UPDATE an existing tender row in place. approved_at/by are stamped only on
+// the Review -> Approved transition (the SET expressions read the OLD row).
 export async function updateTender(conn, id, t) {
   const setClause = TENDER_COLS.map((c) => `${c} = @${c}`).join(', ');
   await bindTender(conn.request(), t)
     .input('id', sql.Int, Number(id))
-    .query(`UPDATE tenders SET ${setClause} WHERE id = @id`);
+    .query(`UPDATE tenders SET ${setClause},
+              approved_at = CASE WHEN @review_state <> 'Approved' THEN '1900-01-01'
+                                 WHEN review_state = 'Approved' THEN approved_at ELSE GETDATE() END,
+              approved_by = CASE WHEN @review_state <> 'Approved' THEN ''
+                                 WHEN review_state = 'Approved' THEN approved_by ELSE @approved_by END,
+              updated_at = GETDATE()
+            WHERE id = @id`);
+  await setTenderCategories(conn, id, categoryIdsOf(t));
 }
 
 // Shape a joined tenders row for the API.
@@ -280,9 +337,18 @@ export function mapTenderRow(r) {
     tndrNameAr: r.tndr_name_ar || '',
     country: r.country_code || '',
     categoryId: Number(r.category_id) || 0,
+    categoryIds: [],
+    adTypeId: Number(r.ad_type_id) || 0,
     entityId: Number(r.entity_id) || 0,
+    entityLiveId: Number(r.entity_live_id) || 0,
+    sourceLiveId: Number(r.source_live_id) || 0,
+    approvedAt: r.approved_at && new Date(r.approved_at).getFullYear() > 1901 ? r.approved_at : '',
+    exportedAt: r.exported_at && new Date(r.exported_at).getFullYear() > 1901 ? r.exported_at : '',
+    liveTenderId: Number(r.live_tender_id) || 0,
     entityName: r.entity_name || r.entity_name_en || '',
     entityNameAr: r.entity_name_ar || '',
+    entityNameEn: r.entity_name_en || '',
+    entityTypeId: Number(r.entity_type_id) || 0,
     sourceId: Number(r.source_id) || 0,
     sourceName: r.source_name_en || '',
     sourceNameAr: r.source_name_ar || '',
@@ -312,7 +378,9 @@ export function mapTenderRow(r) {
 export async function getTenderById(conn, id) {
   const r = await conn.request().input('id', sql.Int, Number(id))
     .query('SELECT * FROM tenders WHERE id = @id');
-  return r.recordset.length ? mapTenderRow(r.recordset[0]) : null;
+  if (!r.recordset.length) return null;
+  const [row] = await withCategories(conn, [mapTenderRow(r.recordset[0])]);
+  return row;
 }
 
 // Decide whether a freshly-scraped tender is a meaningful change to one already

@@ -12,11 +12,18 @@ export type Tender = {
   tndrNameEn: string;
   tndrNameAr: string;
   country: string;
-  categoryId: number;
+  categoryId: number; // primary category = categoryIds[0] (0 = none)
+  categoryIds: number[]; // 1..10 live CMS_Category ids (PDF: CMS_Tender_Category)
+  adTypeId: number; // live CMS_Tender_Ad_Type id (0 = not chosen yet)
   entityId: number; // 0 = unassigned (never null)
+  entityLiveId?: number; // >0 = matched to a publisher in the live TenderJo list
   entityName: string;
   sourceId: number; // 0 = unassigned (never null)
+  sourceLiveId?: number;
   sourceName: string;
+  approvedAt?: string;
+  exportedAt?: string;
+  liveTenderId?: number;
   publishDate: string;
   deadline: string;
   tenderPrice: string;
@@ -48,8 +55,9 @@ export type QueueItem = {
   durationMs?: number; // how long this link took to check, this run
 };
 
-export type SourceRow = { id: number; name_en: string; name_ar: string; region: string };
-export type EntityRow = { id: number; name_en: string; name_ar: string; region: string };
+export type SourceRow = { id: number; name_en: string; name_ar: string; region: string; live_id?: number };
+export type EntityRow = { id: number; name_en: string; name_ar: string; region: string; live_id?: number };
+export type AdType = { id: number; name_en: string; name_ar: string };
 
 /* ── Tender status (data attribute) — separate from the review workflow ──── */
 export const TENDER_STATUSES: { value: TenderStatus; en: string; ar: string }[] = [
@@ -60,28 +68,13 @@ export const TENDER_STATUSES: { value: TenderStatus; en: string; ar: string }[] 
   { value: "Cancelled", en: "Cancelled", ar: "ملغي" },
 ];
 
-/* ── Notice type (نوع العطاء) ──────────────────────────────────────────────── */
-export const NOTICE_TYPES: { ar: string; en: string }[] = [
-  { ar: "عطاء", en: "Tender" },
-  { ar: "مناقصة", en: "Competitive Bid" },
-  { ar: "استدراج عروض اسعار", en: "Request for Quotations" },
-  { ar: "تأهيل مسبق", en: "Prequalification" },
-  { ar: "التعبير عن الاهتمام", en: "Expression of Interest" },
-  { ar: "اشعار معلومات مسبق", en: "Prior Information Notice" },
-  { ar: "فرصة استثمارية", en: "Investment Opportunity" },
-  { ar: "مزاد علني", en: "Public Auction" },
-  { ar: "طلب تقديم مقترح", en: "Request for Proposal" },
-  { ar: "اشعار نية الارساء", en: "Notice of Intention to Award" },
-  { ar: "اشعار بالارساء", en: "Award Notice" },
-  { ar: "اشعار الالغاء", en: "Cancellation Notice" },
-  { ar: "اشعار اختبار السوق", en: "Market Testing Notice" },
-  { ar: "شراء خدمات", en: "Procurement of Services" },
-  { ar: "توقعات المشتريات", en: "Procurement Forecast" },
-  { ar: "اشعار التوريد", en: "Supply Notice" },
-  { ar: "طلب عرض سعر", en: "Request for Price Offer" },
-  { ar: "طلب ابداء اهتمام", en: "Request to Express Interest" },
-  { ar: "طلب تقديم تطبيقات", en: "Request for Applications" },
-];
+/* ── Ad / notice type (نوع العطاء) ─────────────────────────────────────────────
+   The live CMS_Tender_Ad_Type list, fetched from /api/ad-types at startup. The
+   tender stores the id; `noticeType` keeps the Arabic name for display/CSV. */
+export let AD_TYPES: AdType[] = [];
+export const setAdTypes = (list: AdType[]) => {
+  AD_TYPES = list;
+};
 
 export const fieldTranslations: Record<string, string> = {
   tender_id: "المعرف التسلسلي",
@@ -125,10 +118,10 @@ export const tenderStatusText = (language: "en" | "ar", value: string) => {
   return found ? text(language, found.en, found.ar) : value || "—";
 };
 
-export const noticeTypeText = (language: "en" | "ar", ar: string) => {
-  const found = NOTICE_TYPES.find((n) => n.ar === ar);
+export const noticeTypeText = (language: "en" | "ar", ar: string, adTypeId = 0) => {
+  const found = AD_TYPES.find((n) => (adTypeId ? n.id === adTypeId : n.name_ar === ar));
   if (!found) return ar || "—";
-  return language === "ar" ? found.ar : found.en;
+  return language === "ar" ? found.name_ar : found.name_en;
 };
 
 export const countries: Country[] = [
@@ -187,7 +180,9 @@ export const emptyTender: Tender = {
   tndrNameEn: "",
   tndrNameAr: "",
   country: "JO",
-  categoryId: 22,
+  categoryId: 0,
+  categoryIds: [],
+  adTypeId: 0,
   entityId: 0,
   entityName: "",
   sourceId: 0,
@@ -196,7 +191,7 @@ export const emptyTender: Tender = {
   deadline: "",
   tenderPrice: "",
   tenderStatus: "New",
-  noticeType: "عطاء",
+  noticeType: "",
   reviewState: "Review",
   confidence: 0,
   bidBond: "",
@@ -206,6 +201,13 @@ export const emptyTender: Tender = {
   descriptionAr: "",
 };
 
+// categoryIds is the source of truth (1..10, unique); categoryId mirrors its first entry.
+const completeCategories = (t: Partial<Tender>) => {
+  const raw = Array.isArray(t.categoryIds) ? t.categoryIds : t.categoryId ? [t.categoryId] : [];
+  const categoryIds = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 10);
+  return { categoryIds, categoryId: categoryIds[0] || 0 };
+};
+
 export const completeTender = (tender: Partial<Tender>): Tender => ({
   ...emptyTender,
   ...tender,
@@ -213,10 +215,11 @@ export const completeTender = (tender: Partial<Tender>): Tender => ({
   reviewState: tender.reviewState === "Approved" ? "Approved" : "Review",
   tenderStatus:
     TENDER_STATUSES.find((s) => s.value === tender.tenderStatus)?.value ?? "New",
-  noticeType: tender.noticeType || "عطاء",
+  noticeType: tender.noticeType || "",
+  adTypeId: Number(tender.adTypeId) || 0,
   confidence: typeof tender.confidence === "number" ? tender.confidence : 0,
   country: tender.country || "JO",
-  categoryId: tender.categoryId || 22,
+  ...completeCategories(tender),
   entityId: Number(tender.entityId) || 0,
   entityName: tender.entityName || "",
   sourceId: Number(tender.sourceId) || 0,
@@ -237,11 +240,36 @@ export const REQUIRED_FIELDS: { key: keyof Tender; en: string; ar: string }[] = 
   { key: "tndrNameEn", en: "Tender name (English)", ar: "اسم العطاء (إنجليزي)" },
   { key: "tndrNameAr", en: "Tender name (Arabic)", ar: "اسم العطاء (عربي)" },
   { key: "entityName", en: "Issuing entity", ar: "الجهة المصدرة" },
+  { key: "publishDate", en: "Publish date", ar: "تاريخ النشر" },
   { key: "deadline", en: "Deadline", ar: "الموعد النهائي" },
   { key: "tenderPrice", en: "Tender price", ar: "سعر العطاء" },
   { key: "descriptionEn", en: "Description (English)", ar: "الوصف (إنجليزي)" },
   { key: "descriptionAr", en: "Description (Arabic)", ar: "الوصف (عربي)" },
+  // ID-backed fields the TenderJo handoff needs (server enforces the same on approve).
+  { key: "adTypeId", en: "Notice type", ar: "نوع العطاء" },
+  { key: "categoryIds", en: "Category (at least 1)", ar: "الفئة (واحدة على الأقل)" },
+  { key: "sourceId", en: "Source", ar: "المصدر" },
 ];
+
+// Fields the server refuses to approve without (ids + real dates) — "Mark N/A" and
+// "Publish anyway" don't apply to these.
+export const HARD_FIELDS = new Set<string>(["adTypeId", "categoryIds", "sourceId", "publishDate", "deadline"]);
+
+// A date the server can turn into YYYY-MM-DD (ISO, y/m/d or day-first d/m/y, Arabic digits ok).
+const looksLikeDate = (s: string) => {
+  const n = s.trim().replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  return /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(n) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{4}/.test(n);
+};
+
+// Empty = blank text, a 0/negative id, an empty list, or (hard date fields) unparseable.
+export const fieldIsEmpty = (t: Tender, key: keyof Tender) => {
+  const v = t[key];
+  if (Array.isArray(v)) return v.length === 0;
+  if (typeof v === "number") return !(v > 0);
+  const s = String(v ?? "").trim();
+  if (key === "publishDate" || key === "deadline") return !looksLikeDate(s);
+  return !s;
+};
 
 export const formatUploadDate = (value?: string) => {
   if (!value) return "—";

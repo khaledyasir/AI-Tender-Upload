@@ -1,7 +1,8 @@
-import { ChangeEvent, useEffect, useRef, useState } from "react";
-import { Camera, LogOut, ShieldCheck, Trash2, AlertTriangle } from "lucide-react";
+import { ChangeEvent, useRef, useState } from "react";
+import { Camera, LogOut, ShieldCheck, Trash2 } from "lucide-react";
 import { Country, text } from "./lib";
-import { readAvatarFile } from "./auth";
+import { readAvatarFile, getRole, hasRole } from "./auth";
+import { SourcesAdmin } from "./SourcesAdmin";
 import { clearDrafts } from "./drafts";
 
 export function Profile({
@@ -11,6 +12,7 @@ export function Profile({
   country,
   onAvatarChange,
   onSignOut,
+  onSourcesChanged,
 }: {
   language: "en" | "ar";
   username: string;
@@ -18,55 +20,11 @@ export function Profile({
   country: Country;
   onAvatarChange: (dataUrl: string) => void;
   onSignOut: () => void;
+  onSourcesChanged: () => void;
 }) {
   const initial = (username || "?").trim().charAt(0).toUpperCase();
   const fileRef = useRef<HTMLInputElement>(null);
   const [cacheMsg, setCacheMsg] = useState("");
-  const [resetEnabled, setResetEnabled] = useState(false);
-  const [resetConfirmText, setResetConfirmText] = useState("");
-  const [resetBusy, setResetBusy] = useState(false);
-  const [resetResult, setResetResult] = useState("");
-  const [resetError, setResetError] = useState("");
-
-  useEffect(() => {
-    fetch("/api/admin/reset-database")
-      .then((r) => r.json())
-      .then((d: { enabled?: boolean }) => setResetEnabled(!!d.enabled))
-      .catch(() => setResetEnabled(false));
-  }, []);
-
-  const resetDatabase = async () => {
-    setResetBusy(true);
-    setResetError("");
-    setResetResult("");
-    try {
-      const res = await fetch("/api/admin/reset-database", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirm: resetConfirmText }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        cleared?: Record<string, number>;
-        backupFile?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      const totalCleared = Object.values(data.cleared || {}).reduce((a, b) => a + b, 0);
-      setResetResult(
-        text(
-          language,
-          `Cleared ${totalCleared} row(s) (tenders: ${data.cleared?.tenders ?? 0}, watchlists: ${data.cleared?.watchlists ?? 0}). Backup saved as backups/${data.backupFile}.`,
-          `تم مسح ${totalCleared} صف (عطاءات: ${data.cleared?.tenders ?? 0}، قوائم مراقبة: ${data.cleared?.watchlists ?? 0}). حُفظت نسخة احتياطية باسم backups/${data.backupFile}.`,
-        ),
-      );
-      setResetConfirmText("");
-    } catch (err) {
-      setResetError(err instanceof Error ? err.message : "Failed to reset database");
-    } finally {
-      setResetBusy(false);
-    }
-  };
 
   const clearCache = () => {
     const n = clearDrafts();
@@ -163,6 +121,9 @@ export function Profile({
         </ul>
       </section>
 
+      {/* Admin only here for UX; the server enforces it on /api/sources/import. */}
+      {hasRole(getRole(), "admin") && <SourcesAdmin language={language} onChanged={onSourcesChanged} />}
+
       <section className="table-panel">
         <div className="wl-head">
           <h2>{text(language, "Local cache", "التخزين المؤقت المحلي")}</h2>
@@ -181,47 +142,6 @@ export function Profile({
         </div>
         {cacheMsg && <p className="wl-parsed">{cacheMsg}</p>}
       </section>
-
-      {resetEnabled && (
-        <section className="table-panel danger-zone">
-          <div className="wl-head">
-            <h2>
-              <AlertTriangle size={15} /> {text(language, "Danger zone — testing only", "منطقة خطر — للاختبار فقط")}
-            </h2>
-          </div>
-          <p className="profile-note" style={{ margin: "0 0 12px" }}>
-            {text(
-              language,
-              "Wipes tenders, watchlists, scrape history and the usage log. Sources, categories and entities are kept. A backup of tenders + watchlists is saved to the server's backups/ folder first. This is only reachable because ALLOW_DB_RESET=1 is set in .env — remove it before a real launch.",
-              "يمسح العطاءات وقوائم المراقبة وسجل الفحص وسجل الاستخدام، مع الإبقاء على المصادر والفئات والجهات. تُحفظ نسخة احتياطية من العطاءات وقوائم المراقبة في مجلد backups/ على الخادم أولاً. هذا الخيار متاح فقط لأن ALLOW_DB_RESET=1 مفعّل في .env — أزله قبل الإطلاق الفعلي.",
-            )}
-          </p>
-          <div className="danger-zone-confirm">
-            <input
-              type="text"
-              dir="ltr"
-              value={resetConfirmText}
-              onChange={(e) => setResetConfirmText(e.target.value)}
-              placeholder={text(language, 'Type CLEAR to confirm', 'اكتب CLEAR للتأكيد')}
-            />
-            <button
-              type="button"
-              className="danger-button"
-              disabled={resetConfirmText !== "CLEAR" || resetBusy}
-              onClick={resetDatabase}
-            >
-              <Trash2 size={14} /> {resetBusy ? text(language, "Clearing…", "جارٍ المسح…") : text(language, "Clear database", "مسح قاعدة البيانات")}
-            </button>
-          </div>
-          {resetResult && <p className="wl-parsed">{resetResult}</p>}
-          {resetError && (
-            <div className="api-error">
-              <AlertTriangle size={16} />
-              <span>{resetError}</span>
-            </div>
-          )}
-        </section>
-      )}
 
       <button className="danger-button" onClick={onSignOut}>
         <LogOut size={15} /> {text(language, "Sign out", "تسجيل الخروج")}

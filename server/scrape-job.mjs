@@ -2,11 +2,11 @@
 // URL, and drops genuinely new tenders into Review. Meant to run twice a day
 // from Windows Task Scheduler (see README); also runnable by hand for testing:
 //
-//   node scrape-job.mjs --country LY            # only Libya watchlists
-//   node scrape-job.mjs --watchlist 3           # one list by id (or name)
-//   node scrape-job.mjs --country LY --dry-run  # render + hash, write nothing
-//   node scrape-job.mjs --limit 20              # first 20 links per list
-//   node scrape-job.mjs --force                 # ignore the "run in progress" guard
+//   node server/scrape-job.mjs --country LY            # only Libya watchlists
+//   node server/scrape-job.mjs --watchlist 3           # one list by id (or name)
+//   node server/scrape-job.mjs --country LY --dry-run  # render + hash, write nothing
+//   node server/scrape-job.mjs --limit 20              # first 20 links per list
+//   node server/scrape-job.mjs --force                 # ignore the "run in progress" guard
 //
 // Cost control: each URL's rendered listing text is hashed. If the hash matches
 // last visit, the page is skipped WITHOUT a Claude call (see extract-url.mjs).
@@ -23,6 +23,7 @@ import { extractTenderFromUrl, assertFetchableUrl } from './extract-url.mjs';
 import { getPool } from './lib/db.mjs';
 import { getPriorHash, saveUrlState, bumpFail } from './lib/url-state.mjs';
 import { enrichFromPdf } from './lib/pdf-enrich.mjs';
+import { loadRefs, applyRefs } from './lib/matching.mjs';
 import {
   resolveEntityId,
   findDuplicateTender,
@@ -183,11 +184,13 @@ async function runWatchlist(pool, anthropic, model, w) {
 
 async function scrapeOne(pool, anthropic, model, url, w, since) {
   const priorHash = await getPriorHash(pool, url);
+  const refs = await loadRefs(pool);
 
   let rootHash = '';
   const out = await extractTenderFromUrl(url, anthropic, model, {
     fallbackCountry: (w.country_code || '').toUpperCase() || undefined,
     sinceDate: since || undefined,
+    refs,
     priorHash,
     onRootHash: (hh) => { rootHash = hh; },
   });
@@ -208,6 +211,7 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
   for (const t of out.tenders) {
     t.country = t.country || (w.country_code || '').toUpperCase() || 'JO';
     if (FETCH_PDFS) await enrichFromPdf(t, anthropic, model);
+    applyRefs(refs, t); // publisher / ad type / categories -> live ids
     if (DRY) { newC++; continue; }
     if (!t.entityId && t.entityName?.trim()) {
       t.entityId = await resolveEntityId(pool, t.entityName, t.country);

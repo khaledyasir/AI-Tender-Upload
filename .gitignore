@@ -12,8 +12,11 @@ dist/
 data/
 # local DB backups (ad-hoc dumps, not source)
 backups/
-# dev-only input folder for scripts/bulk-process.mjs
+# dev-only input folder for scripts/dev/bulk-process.mjs
 tables/
+# raw live-DB dump (13 MB, contains publisher contact details) — only needed to re-run
+# `npm run db:convert-live`; the converted JSON in shared/ is what the app uses
+reference-source/
 
 # logs & OS cruft
 *.log

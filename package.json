@@ -6,16 +6,19 @@
   "scripts": {
     "postinstall": "node scripts/postinstall.mjs",
     "dev": "vite",
-    "api": "node server.mjs",
+    "api": "node server/index.mjs",
     "dev:all": "concurrently \"npm:dev\" \"npm:api\"",
     "build": "tsc -b && vite build",
-    "start": "node server.mjs",
+    "start": "node server/index.mjs",
     "preview": "vite preview",
     "test": "node --test",
-    "scrape": "node scrape-job.mjs",
-    "db:setup": "node db-setup.mjs",
-    "db:check": "node scripts/check-db.mjs",
-    "db:import": "node scripts/import-reference.mjs"
+    "scrape": "node server/scrape-job.mjs",
+    "db:setup": "node scripts/db/setup.mjs",
+    "db:check": "node scripts/db/check-db.mjs",
+    "db:import": "node scripts/db/import-reference.mjs",
+    "db:import-live": "node scripts/db/import-live.mjs",
+    "db:convert-live": "node scripts/db/convert-live-sql.mjs",
+    "e2e": "node scripts/dev/e2e-check.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.122.0",

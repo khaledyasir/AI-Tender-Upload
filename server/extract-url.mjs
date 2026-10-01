@@ -1,4 +1,4 @@
-// URL tender extraction — the sibling of the image pipeline in server.mjs.
+// URL tender extraction — the sibling of the image pipeline in server/index.mjs.
 //
 // Flow: Playwright renders the page (handles ASP.NET postbacks / SharePoint /
 //   React portals) → prune boilerplate, read body text → if the page is an
@@ -13,6 +13,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import { promises as dns } from 'node:dns';
 import { logUsage } from './lib/usage.mjs';
+import { promptLists } from './lib/matching.mjs';
 
 // ── SSRF guard ────────────────────────────────────────────────────────────
 // The server renders whatever URL it is handed, so refuse anything that points
@@ -274,7 +275,15 @@ const TENDER_ITEM = {
     tndrNameAr: { type: 'string', description: 'Tender title in the original Arabic' },
     tndrNameEn: { type: 'string', description: 'Clean English translation of the title' },
     countryOfOrigin: { type: 'string', description: 'ISO code of the issuing country: JO, SA, AE, QA, IQ, PS…' },
-    entity: { type: 'string', description: 'Issuing government body / company' },
+    entity: { type: 'string', description: 'Issuing government body / company EXACTLY as written on the page (official name, not shortened)' },
+    entityEn: { type: 'string', description: 'English name of the issuing body (translate/transliterate if the page is Arabic-only)' },
+    adTypeId: { type: 'integer', description: 'ID of the notice kind from the AD TYPES list in the system prompt (0 if no list was given)' },
+    categoryIds: {
+      type: 'array',
+      items: { type: 'integer' },
+      maxItems: 5,
+      description: 'IDs from the CATEGORIES list in the system prompt — the most specific sub-categories describing what is procured. Never invent an id. [] if no list was given.',
+    },
     documentFeeAmount: {
       type: ['number', 'null'],
       description: 'Cost to buy the tender documents, as a number. Convert spelled-out Arabic ("خمسة وعشرون"→25, "مائة"→100). null if free/unstated.',
@@ -318,16 +327,18 @@ Regional variation you MUST handle:
 - Numbers may be spelled out in Arabic — convert to digits (خمسة وعشرون = 25، مائة = 100، ألفان = 2000). Arabic-Indic digits (٠١٢…) → Western.
 - Dates may be Hijri (هـ) or Gregorian (م), often dd/mm/yyyy. Prefer Gregorian; output ISO 8601. Convert if only Hijri is given.
 - publishDate is important: look hard for the announcement/publication date — a "تاريخ الإعلان / تاريخ النشر / نشر بتاريخ / تاريخ الطرح" label, a date column in a listing table, or the newspaper/page issue date (which then applies to every tender on that page). Only use null if there is truly no date anywhere on the page. Do NOT put today's date as a guess.
+- entity: copy the issuing organisation's official name exactly as the page writes it (never abbreviate or summarise) — it is matched against a registry of ~8,000 publishers by name, so exact wording matters.
 - If a field is genuinely absent, use null / "" — never guess.
 - A page listing many tenders with only titles + numbers: still return one entry each, leaving unknown fields null.
 - Always fill BOTH languages: tndrNameAr + descriptionAr must never be empty. If the portal is English-only, translate the English into professional Modern Standard Arabic. Likewise fill tndrNameEn / descriptionEn from Arabic. This dashboard is bilingual.`;
 
-async function llmExtract(anthropic, model, { text, finalUrl, docLinks }) {
+async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs) {
   if (!text || text.length < 40) return [];
   const resp = await anthropic.messages.create({
     model,
     max_tokens: 4096,
-    system: SYSTEM_PROMPT,
+    // The ID lists are big and identical for every page of a crawl — cache them.
+    system: [{ type: 'text', text: SYSTEM_PROMPT + (refs ? promptLists(refs) : ''), cache_control: { type: 'ephemeral' } }],
     tools: [TENDERS_TOOL],
     tool_choice: { type: 'tool', name: 'record_tenders' },
     messages: [
@@ -367,8 +378,11 @@ export function toTender(d, { sourceUrl, docLinks, fallbackCountry }) {
     bidBondPercentage: d.bidBondPercentage ?? null,
     tenderStatus: 'New',
     noticeType: d.noticeType || 'عطاء',
+    adTypeId: Number(d.adTypeId) || 0,
+    categoryIds: Array.isArray(d.categoryIds) ? d.categoryIds : [],
     entity: d.entity || '',
-    entityName: d.entity || '',
+    entityEn: d.entityEn || '',
+    entityName: d.entity || d.entityEn || '',
     country: (d.countryOfOrigin || fallbackCountry || 'JO').toUpperCase(),
     descriptionEn: d.descriptionEn || '',
     descriptionAr: d.descriptionAr || '',
@@ -391,14 +405,14 @@ export const dedupeKey = (d) =>
 
 /**
  * Extract every tender reachable from `url`.
- * `anthropic` is the shared SDK client from server.mjs.
+ * `anthropic` is the shared SDK client from server/index.mjs.
  * Returns { tenders: [...], errors: [...] } — same contract as /api/extract-tenders.
  */
 export async function extractTenderFromUrl(
   url,
   anthropic,
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
-  { maxDetailPages = 25, fallbackCountry, sinceDate, priorHash, onRootHash, isFallback = false } = {},
+  { maxDetailPages = 25, fallbackCountry, sinceDate, priorHash, onRootHash, isFallback = false, refs } = {},
 ) {
   // A "dead" link is often NOT a network failure — most portals serve a normal
   // 200 for a moved/retired page (soft-404, generic homepage), which loads
@@ -410,7 +424,7 @@ export async function extractTenderFromUrl(
     const fb = await tryDomainFallback(url);
     if (!fb) return null;
     const result = await extractTenderFromUrl(fb.via, anthropic, model, {
-      maxDetailPages, fallbackCountry, sinceDate, isFallback: true,
+      maxDetailPages, fallbackCountry, sinceDate, isFallback: true, refs,
     });
     const fbNote = `${why} — followed the site's own tenders link instead: ${fb.via}`;
     return { ...result, note: result.note ? `${fbNote} · ${result.note}` : fbNote, fallbackVia: fb.via };
@@ -442,7 +456,7 @@ export async function extractTenderFromUrl(
   // Always parse the page we were handed. docLinks starts empty — final
   // attribution happens once every page in this crawl has been rendered (see
   // the recurrence pass below `isIndex`), not here.
-  const rootRows = (await llmExtract(anthropic, model, root)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
+  const rootRows = (await llmExtract(anthropic, model, root, refs)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
   const pages = [
     { finalUrl: root.finalUrl, docLinks: root.docLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
   ];
@@ -487,7 +501,7 @@ export async function extractTenderFromUrl(
     const results = await pool(detailLinks, 3, async (link) => {
       await assertFetchableUrl(link);
       const page = await renderPage(link);
-      const found = await llmExtract(anthropic, model, page);
+      const found = await llmExtract(anthropic, model, page, refs);
       return {
         finalUrl: page.finalUrl,
         docLinks: page.docLinks,
@@ -573,10 +587,10 @@ export async function extractTenderFromUrl(
   return { tenders, errors, note };
 }
 
-// Runnable self-check: node extract-url.mjs <url>
+// Runnable self-check: node server/extract-url.mjs <url>
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop())) {
   const target = process.argv[2];
-  if (!target) { console.error('usage: node extract-url.mjs <tender-url>'); process.exit(1); }
+  if (!target) { console.error('usage: node server/extract-url.mjs <tender-url>'); process.exit(1); }
   const Anthropic = (await import('@anthropic-ai/sdk')).default;
   await import('dotenv/config');
   const client = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });

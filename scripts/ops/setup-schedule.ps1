@@ -2,8 +2,8 @@
   Registers a Windows Scheduled Task that runs the tender scraper twice a day:
   17:00 and 22:00, because data entry collects most tenders through the evening.
 
-    .\scripts\setup-schedule.ps1           # create or update the task
-    .\scripts\setup-schedule.ps1 -Remove  # delete it
+    .\scripts\ops\setup-schedule.ps1      # create or update the task
+    .\scripts\ops\setup-schedule.ps1 -Remove  # delete it
 
   The task runs as the current user, only while that user is logged on. To run it
   headless (machine on, nobody logged in), open Task Scheduler, find
@@ -17,7 +17,7 @@ param([switch]$Remove)
 $ErrorActionPreference = 'Stop'
 $TaskName = 'TenderJo Tender Scrape'
 $Cmd  = Join-Path $PSScriptRoot 'run-scrape.cmd'
-$Root = Split-Path -Parent $PSScriptRoot
+$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # scripts/ops -> project root
 
 if ($Remove) {
   Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue

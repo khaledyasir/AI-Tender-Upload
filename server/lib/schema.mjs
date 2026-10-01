@@ -9,6 +9,7 @@
 // sentinels use '1900-01-01' to mean "never" / "still running".
 
 export const DROP_SQL = `
+  IF OBJECT_ID('tender_categories','U') IS NOT NULL DROP TABLE tender_categories;
   IF OBJECT_ID('scrape_runs','U')      IS NOT NULL DROP TABLE scrape_runs;
   IF OBJECT_ID('scrape_url_state','U') IS NOT NULL DROP TABLE scrape_url_state;
   IF OBJECT_ID('watchlists','U')       IS NOT NULL DROP TABLE watchlists;
@@ -17,6 +18,8 @@ export const DROP_SQL = `
   IF OBJECT_ID('sources','U')          IS NOT NULL DROP TABLE sources;
   IF OBJECT_ID('categories','U')       IS NOT NULL DROP TABLE categories;
   IF OBJECT_ID('regions','U')          IS NOT NULL DROP TABLE regions;
+  IF OBJECT_ID('ad_types','U')         IS NOT NULL DROP TABLE ad_types;
+  IF OBJECT_ID('tender_types','U')     IS NOT NULL DROP TABLE tender_types;
 `;
 
 export const SCHEMA_SQL = `
@@ -157,6 +160,54 @@ export const SCHEMA_SQL = `
     ALTER TABLE tenders ADD attachment_urls NVARCHAR(MAX) NOT NULL DEFAULT '[]';
   IF COL_LENGTH('tenders','notes') IS NULL
     ALTER TABLE tenders ADD notes NVARCHAR(MAX) NOT NULL DEFAULT '';
+
+  -- ── TENDERGlobal alignment (Field Standard v1.1) ─────────────────────────
+  -- categories/entities/sources keep the LIVE ids: categories.id IS the live
+  -- CMS_Category id; entities.live_id / sources.live_id are the live
+  -- CMS_tender_publisher / CMS_TenderResourceName ids (0 = not in the live list
+  -- yet, i.e. a pending row a reviewer added). See server/lib/reference-data.mjs.
+  IF COL_LENGTH('categories','parent_id') IS NULL
+    ALTER TABLE categories ADD parent_id INT NOT NULL DEFAULT 0, sort_order INT NOT NULL DEFAULT 0;
+  IF COL_LENGTH('entities','live_id') IS NULL
+    ALTER TABLE entities ADD live_id INT NOT NULL DEFAULT 0, type_id INT NOT NULL DEFAULT 0, website NVARCHAR(300) NOT NULL DEFAULT '';
+  IF COL_LENGTH('sources','live_id') IS NULL
+    ALTER TABLE sources ADD live_id INT NOT NULL DEFAULT 0;
+  -- EXEC: the column may have been added earlier in this same batch.
+  IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'ix_entities_live')
+    EXEC('CREATE INDEX ix_entities_live ON entities(live_id)');
+  IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'ix_sources_live')
+    EXEC('CREATE INDEX ix_sources_live ON sources(live_id)');
+
+  IF OBJECT_ID('ad_types','U') IS NULL
+    CREATE TABLE ad_types (
+      id      INT PRIMARY KEY,
+      name_en NVARCHAR(255) NOT NULL DEFAULT '',
+      name_ar NVARCHAR(255) NOT NULL DEFAULT ''
+    );
+  IF OBJECT_ID('tender_types','U') IS NULL
+    CREATE TABLE tender_types (
+      id      INT PRIMARY KEY,
+      name_en NVARCHAR(255) NOT NULL DEFAULT '',
+      name_ar NVARCHAR(255) NOT NULL DEFAULT ''
+    );
+
+  IF COL_LENGTH('tenders','ad_type_id') IS NULL
+    ALTER TABLE tenders ADD ad_type_id INT NOT NULL DEFAULT 0;
+  IF COL_LENGTH('tenders','approved_at') IS NULL
+    ALTER TABLE tenders ADD approved_at DATETIME NOT NULL DEFAULT '1900-01-01',
+                            approved_by NVARCHAR(50) NOT NULL DEFAULT '',
+                            updated_at DATETIME NOT NULL DEFAULT GETDATE(),
+                            exported_at DATETIME NOT NULL DEFAULT '1900-01-01',
+                            live_tender_id INT NOT NULL DEFAULT 0;
+
+  -- A tender has 1..10 categories (PDF: CMS_Tender_Category TNC_TND_ID + TNC_CAT_ID).
+  -- tenders.category_id stays as the primary (first) one.
+  IF OBJECT_ID('tender_categories','U') IS NULL
+    CREATE TABLE tender_categories (
+      tender_id   INT NOT NULL FOREIGN KEY REFERENCES tenders(id) ON DELETE CASCADE,
+      category_id INT NOT NULL FOREIGN KEY REFERENCES categories(id),
+      PRIMARY KEY (tender_id, category_id)
+    );
 `;
 
 export const applySchema = (pool) => pool.request().batch(SCHEMA_SQL);
