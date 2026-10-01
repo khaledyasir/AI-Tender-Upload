@@ -1,5 +1,5 @@
-import { FormEvent, useEffect, useState } from "react";
-import { AlertCircle, Loader, Plus, ShieldCheck, ShieldAlert, Eye, UserX, UserCheck, Trash2 } from "lucide-react";
+import { FormEvent, Fragment, useEffect, useState } from "react";
+import { AlertCircle, CheckCircle2, KeyRound, Loader, Plus, ShieldCheck, ShieldAlert, Eye, UserX, UserCheck, Trash2 } from "lucide-react";
 import { text } from "./lib";
 import { getUser } from "./auth";
 
@@ -47,6 +47,10 @@ export function Users({ language }: { language: Lang }) {
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
   const me = getUser();
+  // Admin resets another user's password: one inline row at a time.
+  const [resetId, setResetId] = useState<number | null>(null);
+  const [resetPw, setResetPw] = useState("");
+  const [resetMsg, setResetMsg] = useState("");
 
   const load = () => {
     fetch("/api/users")
@@ -83,7 +87,7 @@ export function Users({ language }: { language: Lang }) {
     }
   };
 
-  const patchUser = async (id: number, body: { role?: Role; active?: boolean }) => {
+  const patchUser = async (id: number, body: { role?: Role; active?: boolean; password?: string }) => {
     setError("");
     try {
       const res = await fetch(`/api/users/${id}`, {
@@ -94,8 +98,19 @@ export function Users({ language }: { language: Lang }) {
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       load();
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update user");
+      return false;
+    }
+  };
+
+  const submitReset = async (u: UserRow) => {
+    if (resetPw.length < 8) return;
+    if (await patchUser(u.id, { password: resetPw })) {
+      setResetId(null);
+      setResetPw("");
+      setResetMsg(text(language, `New password set for "${u.username}". They were signed out everywhere.`, `تم تعيين كلمة مرور جديدة لـ "${u.username}" وتم تسجيل خروجه من كل مكان.`));
     }
   };
 
@@ -193,6 +208,7 @@ export function Users({ language }: { language: Lang }) {
           <span>{error}</span>
         </div>
       )}
+      {resetMsg && <p className="wl-parsed pw-ok"><CheckCircle2 size={14} /> {resetMsg}</p>}
 
       <section className="table-panel">
         {!users ? (
@@ -213,7 +229,8 @@ export function Users({ language }: { language: Lang }) {
                 const RoleIcon = ROLE_LABEL[u.role].icon;
                 const isSelf = u.username === me;
                 return (
-                  <tr key={u.id} className={!u.active ? "user-row-inactive" : ""}>
+                  <Fragment key={u.id}>
+                  <tr className={!u.active ? "user-row-inactive" : ""}>
                     <td dir="ltr"><strong>{u.username}</strong>{isSelf && <span className="user-you"> ({text(language, "you", "أنت")})</span>}</td>
                     <td>
                       <select
@@ -234,6 +251,13 @@ export function Users({ language }: { language: Lang }) {
                         <>
                           <button
                             className="row-action row-action--icon"
+                            title={text(language, "Reset password", "إعادة تعيين كلمة المرور")}
+                            onClick={() => { setResetMsg(""); setResetPw(""); setResetId(resetId === u.id ? null : u.id); }}
+                          >
+                            <KeyRound size={14} />
+                          </button>
+                          <button
+                            className="row-action row-action--icon"
                             title={u.active ? text(language, "Deactivate", "تعطيل") : text(language, "Reactivate", "إعادة تفعيل")}
                             onClick={() => patchUser(u.id, { active: !u.active })}
                           >
@@ -250,6 +274,24 @@ export function Users({ language }: { language: Lang }) {
                       )}
                     </td>
                   </tr>
+                  {resetId === u.id && (
+                    <tr className="user-reset-row">
+                      <td colSpan={5}>
+                        <form className="user-reset" onSubmit={(e) => { e.preventDefault(); submitReset(u); }}>
+                          <KeyRound size={14} />
+                          <span>{text(language, `New password for ${u.username}`, `كلمة مرور جديدة لـ ${u.username}`)}</span>
+                          <input
+                            dir="ltr" type="password" autoComplete="new-password" autoFocus minLength={8}
+                            placeholder={text(language, "at least 8 characters", "٨ أحرف على الأقل")}
+                            value={resetPw} onChange={(e) => setResetPw(e.target.value)}
+                          />
+                          <button className="primary-button" disabled={resetPw.length < 8}>{text(language, "Set password", "تعيين")}</button>
+                          <button type="button" className="ghost-button" onClick={() => { setResetId(null); setResetPw(""); }}>{text(language, "Cancel", "إلغاء")}</button>
+                        </form>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>

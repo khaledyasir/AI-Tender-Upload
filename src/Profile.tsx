@@ -1,5 +1,5 @@
-import { ChangeEvent, useRef, useState } from "react";
-import { Camera, LogOut, ShieldCheck, Trash2 } from "lucide-react";
+import { ChangeEvent, FormEvent, useRef, useState } from "react";
+import { AlertCircle, Camera, CheckCircle2, KeyRound, LogOut, ShieldCheck, Trash2 } from "lucide-react";
 import { Country, text } from "./lib";
 import { readAvatarFile, getRole, hasRole } from "./auth";
 import { SourcesAdmin } from "./SourcesAdmin";
@@ -25,6 +25,40 @@ export function Profile({
   const initial = (username || "?").trim().charAt(0).toUpperCase();
   const fileRef = useRef<HTMLInputElement>(null);
   const [cacheMsg, setCacheMsg] = useState("");
+
+  // Change my own password (needs the current one; other devices get signed out).
+  const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwError, setPwError] = useState("");
+  const [pwDone, setPwDone] = useState(false);
+  const pwProblem =
+    pw.next && pw.next.length < 8
+      ? text(language, "At least 8 characters.", "٨ أحرف على الأقل.")
+      : pw.confirm && pw.next !== pw.confirm
+        ? text(language, "The two new passwords don't match.", "كلمتا المرور الجديدتان غير متطابقتين.")
+        : "";
+  const changePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (pwProblem || !pw.current || !pw.next || pw.next !== pw.confirm) return;
+    setPwBusy(true);
+    setPwError("");
+    setPwDone(false);
+    try {
+      const res = await fetch("/api/me/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword: pw.current, newPassword: pw.next }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setPw({ current: "", next: "", confirm: "" });
+      setPwDone(true);
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : "Failed to change the password");
+    } finally {
+      setPwBusy(false);
+    }
+  };
 
   const clearCache = () => {
     const n = clearDrafts();
@@ -119,6 +153,39 @@ export function Profile({
             <strong>{language === "en" ? "English" : "العربية"}</strong>
           </li>
         </ul>
+      </section>
+
+      <section className="table-panel">
+        <div className="wl-head">
+          <h2>{text(language, "Change password", "تغيير كلمة المرور")}</h2>
+        </div>
+        <form className="pw-form" onSubmit={changePassword}>
+          <label>
+            <span>{text(language, "Current password", "كلمة المرور الحالية")}</span>
+            <input dir="ltr" type="password" autoComplete="current-password" value={pw.current}
+              onChange={(e) => setPw({ ...pw, current: e.target.value })} required />
+          </label>
+          <label>
+            <span>{text(language, "New password", "كلمة المرور الجديدة")}</span>
+            <input dir="ltr" type="password" autoComplete="new-password" minLength={8} value={pw.next}
+              onChange={(e) => setPw({ ...pw, next: e.target.value })} required />
+          </label>
+          <label>
+            <span>{text(language, "Repeat new password", "أعد كتابة كلمة المرور الجديدة")}</span>
+            <input dir="ltr" type="password" autoComplete="new-password" value={pw.confirm}
+              onChange={(e) => setPw({ ...pw, confirm: e.target.value })} required />
+          </label>
+          <button className="primary-button" disabled={pwBusy || !pw.current || !pw.next || !!pwProblem || pw.next !== pw.confirm}>
+            <KeyRound size={14} /> {pwBusy ? text(language, "Saving…", "جارٍ الحفظ…") : text(language, "Change password", "تغيير كلمة المرور")}
+          </button>
+        </form>
+        {pwProblem && <p className="profile-note pw-hint">{pwProblem}</p>}
+        {pwError && <div className="api-error"><AlertCircle size={16} /><span>{pwError}</span></div>}
+        {pwDone && (
+          <p className="wl-parsed pw-ok">
+            <CheckCircle2 size={14} /> {text(language, "Password changed. Your other signed-in devices were signed out.", "تم تغيير كلمة المرور. تم تسجيل خروج أجهزتك الأخرى.")}
+          </p>
+        )}
       </section>
 
       {/* Admin only here for UX; the server enforces it on /api/sources/import. */}

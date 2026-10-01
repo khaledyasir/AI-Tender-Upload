@@ -123,6 +123,35 @@ try {
   const EH = { 'content-type': 'application/json', authorization: 'Bearer ' + el.token };
   assert.equal((await post('/api/sources/import', { csv: 'name_en,region\nZ,JO' }, EH)).status, 403);
   assert.equal((await post('/api/sources', { name_en: 'Editor Pending', region: 'QA' }, EH)).status, 201);
+  // ── passwords: self-service change + admin reset ─────────────────────────
+  const loginAs = async (u, p) => { const r = await fetch(base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) }); return { status: r.status, body: await r.json() }; };
+  const meStatus = async (token) => (await fetch(base + '/api/me', { headers: { authorization: 'Bearer ' + token } })).status;
+  const other = await loginAs('editor1', 'Editor-pass-123'); // a second "device"
+  assert.equal((await post('/api/me/password', { currentPassword: 'wrong-wrong-1', newPassword: 'Editor-new-pass-9' }, EH)).status, 400, 'wrong current password');
+  assert.equal((await post('/api/me/password', { currentPassword: 'Editor-pass-123', newPassword: 'short' }, EH)).status, 400, 'too short');
+  assert.equal((await post('/api/me/password', { currentPassword: 'Editor-pass-123', newPassword: 'Editor-pass-123' }, EH)).status, 400, 'same as current');
+  assert.equal((await post('/api/me/password', { currentPassword: 'Editor-pass-123', newPassword: 'Editor-new-pass-9' }, EH)).status, 200);
+  assert.equal((await loginAs('editor1', 'Editor-pass-123')).status, 401, 'old password no longer works');
+  assert.equal((await loginAs('editor1', 'Editor-new-pass-9')).status, 200, 'new password works');
+  assert.equal(await meStatus(other.body.token), 401, 'other devices are signed out');
+  assert.equal(await meStatus(el.token), 200, 'the session that changed it stays signed in');
+
+  const edUser = (await get('/api/users')).find((u) => u.username === 'editor1');
+  const patchUser = (id, body, h) => fetch(base + '/api/users/' + id, { method: 'PATCH', headers: h, body: JSON.stringify(body) });
+  assert.equal((await patchUser(edUser.id, { password: 'Reset-by-admin-1' }, EH)).status, 403, 'an editor cannot reset passwords');
+  assert.equal((await patchUser(edUser.id, { password: 'short' }, H)).status, 400, 'admin reset: too short');
+  assert.equal((await patchUser(edUser.id, { password: 'Reset-by-admin-1' }, H)).status, 200);
+  assert.equal(await meStatus(el.token), 401, 'a reset signs the user out everywhere');
+  assert.equal((await loginAs('editor1', 'Editor-new-pass-9')).status, 401);
+  assert.equal((await loginAs('editor1', 'Reset-by-admin-1')).status, 200);
+  // an admin cannot delete their own account, and deactivating a user cuts their sessions
+  const meRow = (await get('/api/users')).find((u) => u.username === 'tester');
+  const del = await fetch(base + '/api/users/' + meRow.id, { method: 'DELETE', headers: H });
+  assert.equal(del.status, 400, 'cannot delete your own account');
+  const live = await loginAs('editor1', 'Reset-by-admin-1');
+  assert.equal((await patchUser(edUser.id, { active: false }, H)).status, 200);
+  assert.equal(await meStatus(live.body.token), 401, 'deactivating signs the user out');
+  assert.equal((await loginAs('editor1', 'Reset-by-admin-1')).status, 401, 'a deactivated user cannot log in');
   console.log('ALL E2E CHECKS PASSED');
 } catch (e) {
   console.error('E2E FAILED:', e.message);

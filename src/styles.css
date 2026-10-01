@@ -1668,3 +1668,15 @@ html, body { overflow-x: hidden; }
 .src-admin-pending-name span { font-size: 12px; color: #587173; overflow-wrap: anywhere; }
 .src-admin-pending-name em { font-style: normal; font-size: 11px; color: #809394; }
 @media (max-width: 560px) { .src-admin-pending li { grid-template-columns: 1fr; } }
+
+/* ─── Change / reset password ─── */
+.pw-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: end; padding: 4px 20px 16px; }
+.pw-form label { display: grid; gap: 5px; min-width: 0; }
+.pw-form label span { font-size: 10px; font-weight: 700; color: #6a8383; text-transform: uppercase; letter-spacing: .3px; }
+.pw-form input, .user-reset input { width: 100%; box-sizing: border-box; min-height: 38px; padding: 8px 10px; border: 1px solid #cbdedd; border-radius: 8px; font-size: 12px; background: #fff; }
+.pw-hint { margin: 0 20px 14px; color: #a06020; }
+.pw-ok { display: flex; align-items: center; gap: 6px; margin: 0 20px 16px; color: #1c8a5a; }
+.user-reset-row td { background: #f6faf9; padding: 10px 14px; }
+.user-reset { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.user-reset span { font-size: 12px; font-weight: 700; color: #31575c; }
+.user-reset input { flex: 1 1 200px; min-width: 0; }

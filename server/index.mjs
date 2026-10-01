@@ -153,6 +153,42 @@ app.get('/api/me', (req, res) => {
   res.json({ username: req.user.username, role: req.user.role });
 });
 
+// Any signed-in user changes their OWN password. Needs the current one (so a stolen
+// session can't lock the owner out), shares the login brute-force lockout, and signs
+// every OTHER device/session of this account out.
+const MIN_PASSWORD = 8;
+const MAX_PASSWORD = 200;
+app.post('/api/me/password', async (req, res) => {
+  const current = String(req.body?.currentPassword ?? '');
+  const next = String(req.body?.newPassword ?? '');
+  if (!req.user?.id) return res.status(403).json({ error: 'This account cannot change a password here' });
+  if (next.length < MIN_PASSWORD) return res.status(400).json({ error: `New password must be at least ${MIN_PASSWORD} characters` });
+  if (next.length > MAX_PASSWORD) return res.status(400).json({ error: `New password must be at most ${MAX_PASSWORD} characters` });
+  const lockedFor = loginLockedSecondsLeft(req.user.username);
+  if (lockedFor > 0) return res.status(429).json({ error: `Too many failed attempts. Try again in ${lockedFor}s.` });
+  try {
+    const conn = await getConnection();
+    const r = await conn.request().input('id', sql.Int, req.user.id)
+      .query('SELECT password_hash, password_salt FROM users WHERE id = @id AND active = 1');
+    const row = r.recordset[0];
+    if (!row || !verifyPassword(current, row.password_salt, row.password_hash)) {
+      recordLoginFailure(req.user.username);
+      return res.status(400).json({ error: 'Current password is incorrect' });
+    }
+    if (current === next) return res.status(400).json({ error: 'New password must be different from the current one' });
+    clearLoginFailures(req.user.username);
+    const { salt, hash } = hashPassword(next);
+    await conn.request().input('id', sql.Int, req.user.id).input('h', sql.NVarChar(200), hash).input('s', sql.NVarChar(64), salt)
+      .query('UPDATE users SET password_hash = @h, password_salt = @s WHERE id = @id');
+    const keep = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    for (const [tok, s] of sessions) if (Number(s.id) === Number(req.user.id) && tok !== keep) sessions.delete(tok);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error changing password', err);
+    res.status(500).json({ error: 'Failed to change the password' });
+  }
+});
+
 // ── User management (admin-only) ────────────────────────────────────────
 // Three fixed roles — viewer (read-only), editor (read+write), admin
 // (+ delete, + manage users, + the danger-zone DB reset). Never returns a
@@ -203,14 +239,17 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
   }
 });
 
-// Change a user's role and/or active flag. Can't demote/deactivate the last
-// active admin — that would lock everyone out of user management for good.
+// Change a user's role, active flag and/or reset their password. Can't demote/deactivate
+// the last active admin — that would lock everyone out of user management for good.
 app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
   const { role, active } = req.body || {};
+  const password = req.body?.password == null ? null : String(req.body.password);
   if (role != null && !ROLES.includes(role))
     return res.status(400).json({ error: `role must be one of: ${ROLES.join(', ')}` });
+  if (password != null && (password.length < MIN_PASSWORD || password.length > MAX_PASSWORD))
+    return res.status(400).json({ error: `Password must be ${MIN_PASSWORD}-${MAX_PASSWORD} characters` });
   try {
     const conn = await getConnection();
     const target = await conn.request().input('id', sql.Int, id).query('SELECT * FROM users WHERE id = @id');
@@ -228,11 +267,16 @@ app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
     const rq = conn.request().input('id', sql.Int, id);
     if (role != null) { sets.push('role = @r'); rq.input('r', sql.NVarChar(20), role); }
     if (active != null) { sets.push('active = @a'); rq.input('a', sql.Bit, active ? 1 : 0); }
+    if (password != null) {
+      const { salt, hash } = hashPassword(password);
+      sets.push('password_hash = @h', 'password_salt = @s');
+      rq.input('h', sql.NVarChar(200), hash).input('s', sql.NVarChar(64), salt);
+    }
     if (!sets.length) return res.status(400).json({ error: 'nothing to update' });
     await rq.query(`UPDATE users SET ${sets.join(', ')} WHERE id = @id`);
     // A deactivated/demoted user's existing sessions should stop working now,
     // not whenever they happen to expire.
-    for (const [tok, s] of sessions) if (s.id === id) sessions.delete(tok);
+    for (const [tok, s] of sessions) if (Number(s.id) === id) sessions.delete(tok); // Number(): the DB hands back ids as text
     res.json({ ok: true });
   } catch (err) {
     console.error('Error updating user', err);
@@ -243,7 +287,7 @@ app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
 app.delete('/api/users/:id', requireRole('admin'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
-  if (id === req.user.id) return res.status(400).json({ error: "You can't delete your own account" });
+  if (id === Number(req.user.id)) return res.status(400).json({ error: "You can't delete your own account" });
   try {
     const conn = await getConnection();
     const target = await conn.request().input('id', sql.Int, id).query('SELECT role, active FROM users WHERE id = @id');
@@ -256,7 +300,7 @@ app.delete('/api/users/:id', requireRole('admin'), async (req, res) => {
         return res.status(400).json({ error: 'Cannot remove the last active admin' });
     }
     await conn.request().input('id', sql.Int, id).query('DELETE FROM users WHERE id = @id');
-    for (const [tok, s] of sessions) if (s.id === id) sessions.delete(tok);
+    for (const [tok, s] of sessions) if (Number(s.id) === id) sessions.delete(tok); // Number(): the DB hands back ids as text
     res.json({ ok: true });
   } catch (err) {
     console.error('Error deleting user', err);

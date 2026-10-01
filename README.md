@@ -117,6 +117,16 @@ first run — you only need a reachable SQL Server:
 Backups are SQL Server's job (SSMS "Back Up Database" / `sqlcmd`). Also back up
 the `data/` folder — it holds uploaded images/PDFs and isn't in git.
 
+### Accounts and passwords
+
+`ADMIN_USER` / `ADMIN_PASS` in `.env` are read **once**, to create the first admin when the
+users table is empty — changing `.env` later does **not** change that password. Instead:
+
+- **Everyone** can change their own password: Profile → **Change password** (needs the current
+  one, min 8 characters; other signed-in devices of that account are signed out).
+- **Admins** can reset anyone's: Manage users → key icon → new password (that user is signed
+  out everywhere). Deactivating or deleting a user also ends their sessions immediately.
+
 ### Reference data = the LIVE TenderJo lists (loaded automatically)
 
 `categories`, publishers (`entities`), portals/newspapers (`sources`), ad types and
