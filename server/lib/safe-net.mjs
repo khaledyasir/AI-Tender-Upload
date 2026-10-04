@@ -101,34 +101,39 @@ export function safeLookup(hostname, options, cb) {
   });
 }
 
-const CERT_ERR_RE = /CERT|SELF[_ ]SIGNED|UNABLE_TO_VERIFY|ERR_TLS/i;
+// TLS is ALWAYS verified. Some small government portals have broken certificates; the
+// operator can opt specific hosts out with TLS_INSECURE_HOSTS=host1.jo,host2.jo.gov.jo
+// (exact hostnames, case-insensitive). Nothing is downgraded automatically.
+const insecureHosts = () => new Set((process.env.TLS_INSECURE_HOSTS || '').toLowerCase().split(',').map((h) => h.trim()).filter(Boolean));
+export const isInsecureHost = (url) => { try { return insecureHosts().has(new URL(url).hostname.toLowerCase()); } catch { return false; } };
 
-/**
- * GET with pinned DNS (no redirects — the caller loops, re-checking each hop).
- * TLS is verified; only if the site's certificate is broken (common on small
- * government portals) it retries once WITHOUT verification — acceptable because
- * we send no credentials and only read public tender documents.
- */
-export async function safeGet(url, opts = {}) {
-  try { return await safeGetOnce(url, { ...opts, insecure: false }); }
-  catch (err) {
-    if (!CERT_ERR_RE.test(String(err?.code || '') + String(err?.message || ''))) throw err;
-    return safeGetOnce(url, { ...opts, insecure: true });
-  }
+/** GET with pinned DNS (no redirects — the caller loops, re-checking each hop). */
+export function safeGet(url, opts = {}) {
+  return safeGetOnce(url, { ...opts, insecure: isInsecureHost(url) });
 }
 
-function safeGetOnce(url, { headers = {}, timeoutMs = 30000, insecure = false } = {}) {
+// maxBytes aborts the download as soon as it is exceeded (never buffer an unbounded body);
+// the overall deadline stops a server that drips bytes forever.
+function safeGetOnce(url, { headers = {}, timeoutMs = 30000, insecure = false, maxBytes = 25 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('only http(s) URLs are allowed'));
     if (literalBlocked(u.hostname)) return reject(new Error(`blocked address (${u.hostname})`));
     const lib = u.protocol === 'https:' ? https : http;
     const req = lib.request(u, { method: 'GET', headers, lookup: safeLookup, timeout: timeoutMs, rejectUnauthorized: !insecure }, (res) => {
+      if (Number(res.headers['content-length'] || 0) > maxBytes) return req.destroy(new Error('file too large'));
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      let size = 0;
+      res.on('data', (c) => {
+        size += c.length;
+        if (size > maxBytes) return req.destroy(new Error('file too large'));
+        chunks.push(c);
+      });
+      res.on('end', () => { clearTimeout(deadline); resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }); });
       res.on('error', reject);
     });
+    const deadline = setTimeout(() => req.destroy(new Error('timeout')), timeoutMs * 2);
+    req.on('close', () => clearTimeout(deadline));
     req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', reject);
     req.end();
@@ -144,7 +149,11 @@ const BLOCKED_PORTS = new Set([22, 23, 25, 110, 135, 139, 143, 445, 1433, 3306, 
 
 export function startEgressProxy() {
   return new Promise((resolve, reject) => {
+    let open = 0; // concurrent tunnels/requests — a runaway page must not exhaust sockets
+    const MAX_OPEN = 256;
     const server = http.createServer((req, res) => {
+      if (open >= MAX_OPEN) { res.writeHead(503).end(); return; }
+      open++; res.on('close', () => { open--; });
       // plain-HTTP request: absolute-form URL
       let u;
       try { u = new URL(req.url); } catch { res.writeHead(400).end(); return; }
@@ -162,6 +171,7 @@ export function startEgressProxy() {
     server.on('upgrade', (req, socket) => socket.destroy()); // plain ws:// — not needed for tender pages
     server.on('connect', (req, client, head) => {
       const m = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(req.url || '');
+      if (open >= MAX_OPEN) { client.end('HTTP/1.1 503 Service Unavailable\r\n\r\n'); return; }
       if (!m || BLOCKED_PORTS.has(Number(m[2])) || literalBlocked(m[1])) { client.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
       const up = net.connect({ host: unbracket(m[1]), port: Number(m[2]), lookup: safeLookup }, () => {
         client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
@@ -169,6 +179,10 @@ export function startEgressProxy() {
         up.pipe(client);
         client.pipe(up);
       });
+      open++;
+      let done = false;
+      const release = () => { if (!done) { done = true; open--; } };
+      up.on('close', release);
       up.setTimeout(60000, () => up.destroy());
       up.on('error', () => client.end('HTTP/1.1 403 Forbidden\r\n\r\n'));
       client.on('error', () => up.destroy());

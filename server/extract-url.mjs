@@ -10,7 +10,7 @@
 
 import { chromium } from 'playwright';
 import crypto from 'node:crypto';
-import { assertFetchableUrl, safeGet, startEgressProxy } from './lib/safe-net.mjs';
+import { assertFetchableUrl, safeGet, startEgressProxy, isInsecureHost } from './lib/safe-net.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { promptLists } from './lib/matching.mjs';
 
@@ -41,7 +41,7 @@ export async function downloadFile(url, { maxBytes = 20 * 1024 * 1024, timeoutMs
   for (let hop = 0; hop < 5; hop++) {
     await assertFetchableUrl(cur);
     // safeGet pins DNS to the validated address (no rebinding window).
-    const r = await safeGet(cur, { timeoutMs, headers: { 'user-agent': UA, 'accept-language': 'ar,en-US;q=0.8,en;q=0.6' } });
+    const r = await safeGet(cur, { timeoutMs, maxBytes, headers: { 'user-agent': UA, 'accept-language': 'ar,en-US;q=0.8,en;q=0.6' } });
     const loc = r.headers.location;
     if (r.status >= 300 && r.status < 400 && loc) { cur = new URL(loc, cur).href; continue; }
     if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`);
@@ -142,7 +142,7 @@ export function categorizeError(err) {
   if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(msg)) return 'Domain not found — dead link';
   if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(msg)) return 'Server refused the connection';
   if (/ERR_CONNECTION_(TIMED_OUT|CLOSED|RESET)|Timeout.*exceeded|ETIMEDOUT/i.test(msg)) return 'Page took too long to load (timeout)';
-  if (/ERR_CERT|CERT_/i.test(msg)) return 'Invalid SSL certificate on that site';
+  if (/ERR_CERT|CERT_/i.test(msg)) return 'Invalid SSL certificate on that site (to read it anyway, add its host to TLS_INSECURE_HOSTS)';
   if (/blocked address|not allowed|internal host/i.test(msg)) return 'Blocked for safety (points at an internal/private address)';
   if (/download is starting|direct file/i.test(msg)) return 'Link is a file download, not a page';
   if (/could not resolve host/i.test(msg)) return 'Domain not found — dead link';
@@ -305,7 +305,7 @@ async function openPage(context, page, url, timeoutMs, log) {
     let resp;
     for (let hop = 0; hop < 8; hop++) {
       await assertFetchableUrl(finalUrl);
-      resp = await safeGet(finalUrl, { timeoutMs: 30000, headers: { 'user-agent': UA, 'accept-language': 'ar,en-US;q=0.8,en;q=0.6' } });
+      resp = await safeGet(finalUrl, { timeoutMs: 30000, maxBytes: 8 * 1024 * 1024, headers: { 'user-agent': UA, 'accept-language': 'ar,en-US;q=0.8,en;q=0.6' } });
       const loc = resp.headers.location;
       if (resp.status >= 300 && resp.status < 400 && loc) { finalUrl = new URL(loc, finalUrl).href; continue; }
       break;
@@ -493,7 +493,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     timezoneId: 'Asia/Amman',
     userAgent: UA,
     viewport: { width: 1366, height: 768 },
-    ignoreHTTPSErrors: true,
+    ignoreHTTPSErrors: isInsecureHost(url), // verified unless the operator listed this host in TLS_INSECURE_HOSTS
     extraHTTPHeaders: { 'Accept-Language': 'ar,en-US;q=0.8,en;q=0.6' },
   });
   await context.addInitScript(() => {
