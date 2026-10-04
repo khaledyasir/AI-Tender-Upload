@@ -22,8 +22,9 @@ import Anthropic from '@anthropic-ai/sdk';
 import { extractTenderFromUrl, assertFetchableUrl } from './extract-url.mjs';
 import { getPool } from './lib/db.mjs';
 import { getPriorHash, saveUrlState, bumpFail } from './lib/url-state.mjs';
-import { enrichFromPdf } from './lib/pdf-enrich.mjs';
+import { processTenderFiles } from './lib/attachments.mjs';
 import { loadRefs, applyRefs } from './lib/matching.mjs';
+import { openRunLog, purgeOldLogs } from './lib/run-log.mjs';
 import {
   resolveEntityId,
   findDuplicateTender,
@@ -47,16 +48,21 @@ const ONLY_WATCHLIST = opt('watchlist');
 const PER_LIST_LIMIT = parseInt(opt('limit'), 10) || 0; // 0 = all
 const CONCURRENCY = Math.max(1, Math.min(8, parseInt(process.env.SCRAPE_CONCURRENCY || '4', 10)));
 
-// PDF enrichment (lib/pdf-enrich.mjs): when the listing omits a required
-// field, open the linked spec document and let Claude fill it in. OFF by
-// default — turn on with SCRAPE_FETCH_PDFS=1 once TenderJo's servers can
-// reach the portals' file hosts.
-const FETCH_PDFS = process.env.SCRAPE_FETCH_PDFS === '1';
+// PDF enrichment (lib/pdf-enrich.mjs): whenever a tender is missing a field (number,
+// dates, fee, bid bond, location, qualifications) its linked PDF/Word file is read by
+// Claude to fill it in. ON by default; SCRAPE_FETCH_PDFS=0 turns it off to save cost.
+const FETCH_PDFS = process.env.SCRAPE_FETCH_PDFS !== '0';
+
+// One log file per job run (logs/scrape-<timestamp>.log), purged after a week.
+const jobLog = openRunLog('scrape');
+const say = (msg) => { console.log(msg); jobLog('INFO', msg.trim()); };
 
 const isRealDate = (d) => d && new Date(d).getFullYear() > 1901;
 const sinceOf = (d) => (isRealDate(d) ? new Date(d).toISOString().slice(0, 10) : '');
 
 async function main() {
+  purgeOldLogs();
+  jobLog('START', `args: ${args.join(' ') || '(none)'} · concurrency ${CONCURRENCY} · log ${jobLog.fileName}`);
   if (!process.env.CLAUDE_API_KEY) {
     console.error('CLAUDE_API_KEY is not set — copy .env.example to .env first.');
     process.exit(1);
@@ -104,7 +110,8 @@ async function main() {
 
   for (const w of lists) await runWatchlist(pool, anthropic, model, w);
   await pool.close();
-  console.log('\nDone.');
+  say('\nDone.');
+  jobLog('END', 'run finished');
 }
 
 async function runWatchlist(pool, anthropic, model, w) {
@@ -112,7 +119,7 @@ async function runWatchlist(pool, anthropic, model, w) {
   try { urls = JSON.parse(w.urls || '[]'); } catch { urls = []; }
   if (PER_LIST_LIMIT) urls = urls.slice(0, PER_LIST_LIMIT);
   const since = sinceOf(w.last_run_at);
-  console.log(
+  say(
     `\n▶ ${w.name} (${w.country_code}) — ${urls.length} link(s)` +
     `${since ? `, since ${since}` : ''}${DRY ? ' [dry-run]' : ''}`,
   );
@@ -149,6 +156,7 @@ async function runWatchlist(pool, anthropic, model, w) {
         const msg = err?.message || String(err);
         errs.push({ url, error: msg });
         console.warn(`   ✗ ${url} — ${msg}`);
+        jobLog('FAIL', `${url} — ${msg}`);
         if (!DRY) await bumpFail(pool, url).catch(() => {});
       }
       if (!DRY && runId)
@@ -159,7 +167,7 @@ async function runWatchlist(pool, anthropic, model, w) {
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, urls.length) }, worker));
 
-  console.log(
+  say(
     `   ${counts.newC} new · ${counts.updC} updated · ${counts.skipC} unchanged · ${counts.failC} failed`,
   );
 
@@ -193,6 +201,9 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
     refs,
     priorHash,
     onRootHash: (hh) => { rootHash = hh; },
+    log: jobLog,
+    // undated tenders get their PDF read BEFORE the date filter (see extract-url.mjs)
+    enrichTender: (t) => processTenderFiles(t, { country: t.country || (w.country_code || '').toUpperCase(), anthropic, model, enrich: FETCH_PDFS, log: jobLog }),
   });
 
   // Unchanged page — no Claude call happened. Refresh the fingerprint's
@@ -210,7 +221,6 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
   let updC = 0;
   for (const t of out.tenders) {
     t.country = t.country || (w.country_code || '').toUpperCase() || 'JO';
-    if (FETCH_PDFS) await enrichFromPdf(t, anthropic, model);
     applyRefs(refs, t); // publisher / ad type / categories -> live ids
     if (DRY) { newC++; continue; }
     if (!t.entityId && t.entityName?.trim()) {
@@ -236,13 +246,18 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
       continue;
     }
 
+    // Only tenders we are really inserting get their files copied to the server.
+    await processTenderFiles(t, { country: t.country, anthropic, model, enrich: FETCH_PDFS, log: jobLog });
     await insertTender(pool, t);
     newC++;
   }
 
   // Save the fingerprint only AFTER the inserts succeed, so a failed save is
   // retried (not silently skipped) next run.
-  if (!DRY && rootHash) await saveUrlState(pool, url, rootHash, 'ok');
+  // Hash only a page that produced tenders or was proven to hold nothing new —
+  // an empty/failed read must be retried next run, not remembered as "unchanged".
+  if (!DRY && rootHash && (out.tenders.length || out.skipped)) await saveUrlState(pool, url, rootHash, 'ok');
+  jobLog('DONE', `${url} → ${newC} new, ${updC} updated of ${out.tenders.length} found${out.skipped ? ` (${out.message})` : ''}`);
   return { unchanged: false, newC, updC };
 }
 

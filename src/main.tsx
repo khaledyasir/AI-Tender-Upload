@@ -632,12 +632,13 @@ function App() {
   // error string, so a batch can keep going.
   const extractOneUrl = async (
     url: string,
+    runId?: string, // groups every link of one batch into a single server-side log file
   ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string }> => {
     try {
       const res = await fetch("/api/extract-tender-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, country: countryCode, sourceId, sinceDate: sinceDate || undefined }),
+        body: JSON.stringify({ url, country: countryCode, sourceId, sinceDate: sinceDate || undefined, runId }),
       });
       const data = (await res.json().catch(() => null)) as {
         tenders?: Partial<Tender>[];
@@ -823,6 +824,7 @@ function App() {
     setUrlError("");
     setUrlNotice("");
     const runStartedAt = Date.now();
+    const runId = `${countryCode}-${new Date(runStartedAt).toISOString().replace(/[:.]/g, "-")}`;
     let savedCount = 0;
     let failed = 0;
     let noNew = 0;
@@ -835,7 +837,7 @@ function App() {
       const item = queue[idx];
       const itemStart = Date.now();
       setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running" } : it)));
-      const out = await extractOneUrl(item.url);
+      const out = await extractOneUrl(item.url, runId);
       const durationMs = Date.now() - itemStart;
       let next: QueueItem;
       let tendersSaved = 0;

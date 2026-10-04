@@ -8,10 +8,15 @@ import path from 'path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { extractTenderFromUrl } from './extract-url.mjs';
+import { openRunLog, purgeOldLogs, listLogs, logPath, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
-import { enrichFromPdf } from './lib/pdf-enrich.mjs';
+import { processAllTenderFiles, processTenderFiles } from './lib/attachments.mjs';
+
+// Read each tender's PDF/Word file with Claude whenever a field is missing (default ON;
+// SCRAPE_FETCH_PDFS=0 switches it off to save cost). Saving the files is always on.
+const PDF_ENRICH = process.env.SCRAPE_FETCH_PDFS !== '0';
 import { loadRefs, applyRefs, searchRows, invalidateRefs } from './lib/matching.mjs';
 import { approvalProblems, toExportPayload } from './lib/export.mjs';
 import { addPendingSource, importSources } from './lib/sources.mjs';
@@ -560,10 +565,23 @@ app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
   }
 });
 
+// Run logs (server/lib/run-log.mjs): every scheduled scrape and every UI batch
+// writes a text file under LOG_DIR; files older than LOG_RETENTION_DAYS are purged.
+app.get('/api/run-logs', requireRole('admin'), (req, res) => res.json({ retentionDays: LOG_RETENTION_DAYS, logs: listLogs() }));
+app.get('/api/run-logs/:name', requireRole('admin'), (req, res) => {
+  const p = logPath(req.params.name);
+  if (!p) return res.status(404).json({ error: 'No such log' });
+  res.type('text/plain; charset=utf-8').sendFile(p);
+});
+
 app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
-  const { url, country, sourceId, sinceDate } = req.body || {};
+  const { url, country, sourceId, sinceDate, runId } = req.body || {};
   if (!url || !/^https?:\/\//i.test(url))
     return res.status(400).json({ error: 'A valid http(s) tender URL is required' });
+  // One file per UI batch (the browser sends the same runId for every link of a run);
+  // a lone import without a runId gets its own file.
+  const log = openRunLog('batch', typeof runId === 'string' ? runId : '');
+  const t0 = Date.now();
   try {
     const conn = await getConnection();
     const priorHash = await getPriorHash(conn, url);
@@ -575,22 +593,28 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
       sinceDate: sinceDate || undefined,
       priorHash,
       onRootHash: (h) => { rootHash = h; },
+      log,
+      // undated tenders get their PDF read BEFORE the date filter (see extract-url.mjs)
+      enrichTender: (t) => processTenderFiles(t, { country: country || t.country, anthropic, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log }),
     });
     for (const t of out.tenders) {
       if (country) t.country = String(country).toUpperCase();
       if (sourceId) t.sourceId = parseInt(sourceId, 10);
       applyRefs(refs, t);
     }
-    // Same gate as the scheduled scraper (SCRAPE_FETCH_PDFS) — off by default
-    // until the server's confirmed able to reach the portals' file hosts.
-    if (process.env.SCRAPE_FETCH_PDFS === '1') {
-      for (const t of out.tenders) await enrichFromPdf(t, anthropic, CLAUDE_MODEL);
-    }
-    if (rootHash) await saveUrlState(conn, url, rootHash, out.unchanged ? 'unchanged' : 'ok');
+    // Copy each tender's documents/images onto this server (always); reading the
+    // PDF with Claude to fill blanks stays behind SCRAPE_FETCH_PDFS (costs a call).
+    await processAllTenderFiles(out.tenders, { anthropic, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log });
+    // Remember the page only when it actually produced tenders (or was already
+    // known unchanged). Hashing a page that yielded nothing / was date-filtered
+    // would make every re-run say "unchanged — skipped" and hide a real failure.
+    if (rootHash && (out.tenders.length || out.unchanged)) await saveUrlState(conn, url, rootHash, out.unchanged ? 'unchanged' : 'ok');
+    log('DONE', `${url} → ${out.tenders.length} tender(s)${out.unchanged ? ' (unchanged)' : ''}${out.skipped ? ` (skipped: ${out.message})` : ''}${out.errors?.length ? ` · errors: ${out.errors.map((e) => e.error).join('; ')}` : ''} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     // skipped/unchanged (nothing new) is a normal 200 outcome, not an error.
     res.status(out.tenders.length || out.skipped || out.unchanged ? 200 : 502).json(out);
   } catch (err) {
     console.error('[extract-url] failed:', err);
+    log('FATAL', `${url} → ${err.stack || err.message}`);
     const conn = await getConnection().catch(() => null);
     if (conn) await bumpFail(conn, url).catch(() => {});
     res.status(500).json({ error: `URL extraction failed: ${err.message}` });
@@ -1290,6 +1314,8 @@ if (serveBuiltUI) {
   app.get(/^\/(?!api\/|data\/).*/, (req, res) => res.sendFile(path.join(distDir, 'index.html')));
 }
 
+purgeOldLogs();
+setInterval(purgeOldLogs, 6 * 3600_000).unref();
 app.listen(port, () => {
   const where = serveBuiltUI ? `app + API on http://localhost:${port}` : `API on http://localhost:${port}`;
   console.log(`TenderJo ${where} (model: ${CLAUDE_MODEL})`);
