@@ -97,6 +97,12 @@ npm start              # serves UI + API on one port (http://<machine>:3010)
 - **NSSM**: wrap `node server/index.mjs` as a Windows service.
 - **Task Scheduler**: a "at log on" task running `npm start` in the project dir.
 
+**Updating** — after a one-time setup, `git pull` is all you do. Once: `git checkout main`,
+`git pull origin main`, `npm install` (this turns on the `.githooks/post-merge` hook and
+makes `main` track `origin/main`). From then on every `git pull` installs changed
+packages, rebuilds the UI and restarts the PM2 app named `tenderjo` (without PM2 it
+tells you to restart the server yourself).
+
 For other people on the LAN to reach it, open the port in Windows Firewall. The
 login gate is fine for an internal network but is **not** hardened for the public
 internet — put it behind a reverse proxy + real auth before exposing it.

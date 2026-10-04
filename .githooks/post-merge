@@ -1,0 +1,21 @@
+#!/bin/sh
+# Runs automatically after every `git pull` that brings in new commits, so a plain
+# `git pull` is the whole update: install new packages (only if they changed),
+# rebuild the UI, and restart the server if it runs under PM2.
+# Enabled by `npm install` (scripts/postinstall.mjs sets core.hooksPath=.githooks).
+cd "$(git rev-parse --show-toplevel)" || exit 0
+
+if git diff --name-only ORIG_HEAD HEAD 2>/dev/null | grep -qE '^package(-lock)?\.json$'; then
+  echo "[update] dependencies changed - npm install"
+  npm install
+fi
+
+echo "[update] building the UI"
+npm run build || { echo "[update] BUILD FAILED - the old build is still being served"; exit 0; }
+
+if command -v pm2 >/dev/null 2>&1 && pm2 describe tenderjo >/dev/null 2>&1; then
+  echo "[update] restarting pm2 app 'tenderjo'"
+  pm2 restart tenderjo
+else
+  echo "[update] done - restart the server (not running under PM2 as 'tenderjo')"
+fi

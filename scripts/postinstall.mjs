@@ -23,6 +23,20 @@ try {
   console.warn('postinstall: could not create .env —', err.message);
 }
 
+// 3. Make `git pull` a complete update: use the versioned hooks in .githooks (the
+//    post-merge hook rebuilds + restarts) and make sure `main` tracks origin/main.
+//    Skipped when this isn't a git checkout.
+if (existsSync(join(root, '.git'))) {
+  const git = (...a) => spawnSync('git', a, { cwd: root, encoding: 'utf8' });
+  try {
+    git('config', 'core.hooksPath', '.githooks');
+    const branch = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const hasUpstream = git('rev-parse', '--abbrev-ref', '@{u}').status === 0;
+    if (branch === 'main' && !hasUpstream) git('branch', '--set-upstream-to=origin/main', 'main');
+    console.log('postinstall: git pull will now rebuild automatically (hooks enabled)');
+  } catch { /* best-effort */ }
+}
+
 // 2. Playwright Chromium
 if (process.env.SKIP_PLAYWRIGHT_DOWNLOAD || process.env.CI) {
   console.log('postinstall: skipping Playwright browser download');
