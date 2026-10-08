@@ -1597,7 +1597,7 @@ html, body { overflow-x: hidden; }
 }
 
 /* Tender cards: columns reflow to the width available instead of clipping. */
-.card-fields { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.card-fields { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .card-fields > *, .card-titles > * { min-width: 0; }
 .card-titles { flex-wrap: wrap; }
 .card-fields strong, .card-titles strong { overflow-wrap: anywhere; white-space: pre-line; }
@@ -1681,11 +1681,33 @@ html, body { overflow-x: hidden; }
 .user-reset span { font-size: 12px; font-weight: 700; color: #31575c; }
 .user-reset input { flex: 1 1 200px; min-width: 0; }
 
-/* Bookmark list: recent-files picker + paste-many-links box */
-.bm-recent { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-.bm-recent select, .bm-paste textarea { border: 1px solid #cbdedd; border-radius: 6px; background: #fff; color: #477071; font: inherit; font-size: 12px; }
-.bm-recent select { flex: 1; min-width: 0; padding: 7px 8px; }
+/* Bookmark list: recent-file cards + paste-many-links box */
+.bm-recent { margin: 8px 0; }
+.bm-recent-label { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; color: #6e9899; font-size: 11px; font-weight: 600; }
+.bm-recent-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+.bm-file { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 9px; align-items: center; padding: 9px 11px; border: 1px solid #cfe2df; border-radius: 8px; background: #f6fbfa; color: #2f6a6e; text-align: start; cursor: pointer; transition: border-color .15s, background .15s, transform .15s, box-shadow .15s; }
+.bm-file svg { grid-row: 1 / 3; color: var(--teal); }
+.bm-file:hover { border-color: var(--teal); background: #fff; transform: translateY(-1px); box-shadow: 0 4px 12px rgba(23, 72, 74, .1); }
+.bm-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 700; }
+.bm-file-meta { color: #8aa0a1; font-size: 10px; }
 .bm-paste { display: flex; gap: 8px; align-items: stretch; margin: 8px 0; }
-.bm-paste textarea { flex: 1; min-width: 0; padding: 7px 10px; resize: vertical; }
-.filter-menu input[type="date"] { padding: 5px 8px; }
-.filter-menu { flex-wrap: wrap; }
+.bm-paste textarea { flex: 1; min-width: 0; padding: 7px 10px; resize: vertical; border: 1px solid #cbdedd; border-radius: 6px; background: #fff; color: #477071; font: inherit; font-size: 12px; }
+
+/* Filter panel: date-range cards */
+.filter-menu { flex-wrap: wrap; align-items: flex-end; }
+.date-card { display: grid; gap: 9px; min-width: 270px; padding: 11px 13px; border: 1px solid #d3e4e1; border-radius: 10px; background: #fff; transition: border-color .15s, box-shadow .15s; }
+.date-card--on { border-color: var(--teal); box-shadow: 0 0 0 3px rgba(37, 139, 149, .1); }
+.date-card-head { display: flex; align-items: center; gap: 7px; color: #2f6a6e; font-size: 12px; }
+.date-card-head > svg { color: var(--teal); }
+.filter-menu .date-card-clear { display: grid; place-items: center; width: 20px; height: 20px; min-height: 0; padding: 0; margin-inline-start: auto; border: 0; border-radius: 50%; background: #eef4f3; color: #6e9092; cursor: pointer; }
+.filter-menu .date-card-clear:hover { background: #fde8e0; color: #c4501f; }
+.date-card-range { display: flex; align-items: center; gap: 7px; }
+.date-card-range input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid #cbdedd; border-radius: 6px; background: #f6fbfa; color: #347074; font: inherit; font-size: 11px; }
+.date-card-range input:focus { outline: 2px solid rgba(37, 139, 149, .35); border-color: var(--teal); }
+.date-card-arrow { flex: 0 0 auto; color: #9ab3b3; }
+[dir="rtl"] .date-card-arrow { transform: scaleX(-1); }
+.date-card-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+.filter-menu .date-card-presets button { padding: 3px 9px; border: 1px solid #d3e4e1; border-radius: 999px; background: #fff; color: #5b8587; font-size: 10px; font-weight: 600; cursor: pointer; }
+.filter-menu .date-card-presets button:hover { border-color: var(--teal); color: var(--teal); }
+.filter-menu .date-card-presets button.on { border-color: var(--teal); background: var(--teal); color: #fff; }
+.filter-badge { display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--orange); color: #fff; font-size: 9px; font-weight: 700; }

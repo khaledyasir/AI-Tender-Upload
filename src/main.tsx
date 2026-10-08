@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CalendarDays,
+  CalendarPlus,
   Check,
   ChevronDown,
   Database,
@@ -90,6 +91,54 @@ const MAX_QUEUE = 250; // bookmark-batch queue cap
 // ISO dates compare as strings. A bound is only active when set; a tender with no
 // readable date can't be placed in a range, so it's hidden while one is active.
 const inRange = (d: string, from: string, to: string) => (!from && !to) || (!!d && (!from || d >= from) && (!to || d <= to));
+
+// Local-calendar YYYY-MM-DD, `n` days from today (negative = past).
+const dayISO = (n: number) => {
+  const d = new Date();
+  d.setDate(d.getDate() + n);
+  return d.toLocaleDateString("sv-SE");
+};
+
+// One date-range group in the Filter panel: from -> to inputs plus one-click presets.
+function DateRangeCard({ icon, title, from, to, onChange, language }: {
+  icon: React.ReactNode; title: string; from: string; to: string;
+  onChange: (from: string, to: string) => void; language: "en" | "ar";
+}) {
+  const presets: [string, string, number, number][] = [
+    ["Today", "اليوم", 0, 0],
+    ["Yesterday", "أمس", -1, -1],
+    ["Last 7 days", "آخر ٧ أيام", -6, 0],
+    ["Last 30 days", "آخر ٣٠ يوماً", -29, 0],
+  ];
+  return (
+    <div className={`date-card${from || to ? " date-card--on" : ""}`}>
+      <div className="date-card-head">
+        {icon}
+        <strong>{title}</strong>
+        {(from || to) && (
+          <button type="button" className="date-card-clear" onClick={() => onChange("", "")} title={text(language, "Clear", "مسح")}>
+            <X size={13} />
+          </button>
+        )}
+      </div>
+      <div className="date-card-range">
+        <input type="date" value={from} max={to || undefined} onChange={(e) => onChange(e.target.value, to)} aria-label={text(language, "From", "من")} />
+        <ArrowRight size={14} className="date-card-arrow" />
+        <input type="date" value={to} min={from || undefined} onChange={(e) => onChange(from, e.target.value)} aria-label={text(language, "To", "إلى")} />
+      </div>
+      <div className="date-card-presets">
+        {presets.map(([en, ar, a, b]) => {
+          const active = from === dayISO(a) && to === dayISO(b);
+          return (
+            <button key={en} type="button" className={active ? "on" : ""} onClick={() => onChange(dayISO(a), dayISO(b))}>
+              {text(language, en, ar)}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 type RunLogEntry = {
   url: string;
@@ -1409,21 +1458,26 @@ function App() {
                   </div>
                   {recentFiles.length > 0 && (
                     <div className="bm-recent">
-                      <History size={13} />
-                      <select
-                        value=""
-                        onChange={(e) => {
-                          const f = recentFiles.find((x) => String(x.id) === e.target.value);
-                          if (f) addLinksToQueue(f.links);
-                        }}
-                      >
-                        <option value="">{text(language, "Recent files — pick one to load…", "الملفات الأخيرة — اختر ملفاً لتحميله…")}</option>
+                      <span className="bm-recent-label">
+                        <History size={13} /> {text(language, "Recent files — click to load", "الملفات الأخيرة — انقر للتحميل")}
+                      </span>
+                      <div className="bm-recent-list">
                         {recentFiles.map((f) => (
-                          <option key={f.id} value={f.id}>
-                            {f.name} · {f.links.length} {text(language, "links", "روابط")} · {new Date(f.createdAt).toLocaleDateString()}
-                          </option>
+                          <button
+                            key={f.id}
+                            type="button"
+                            className="bm-file"
+                            title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")}`}
+                            onClick={() => addLinksToQueue(f.links)}
+                          >
+                            <FileText size={20} />
+                            <span className="bm-file-name">{f.name}</span>
+                            <span className="bm-file-meta">
+                              {f.links.length} {text(language, "links", "روابط")} · {new Date(f.createdAt).toLocaleDateString()}
+                            </span>
+                          </button>
                         ))}
-                      </select>
+                      </div>
                     </div>
                   )}
                   <div className="bm-paste">
@@ -1711,10 +1765,25 @@ function App() {
                     />
                   </div>
                   <button
+                    className={`filter-button ${addedFrom === dayISO(0) && addedTo === dayISO(0) ? "active" : ""}`}
+                    title={text(language, "Show only tenders added to the system today", "إظهار العطاءات المضافة للنظام اليوم فقط")}
+                    onClick={() => {
+                      const on = addedFrom === dayISO(0) && addedTo === dayISO(0);
+                      setAddedFrom(on ? "" : dayISO(0));
+                      setAddedTo(on ? "" : dayISO(0));
+                    }}
+                  >
+                    <CalendarPlus size={15} /> {text(language, "Added today", "أُضيفت اليوم")}
+                  </button>
+                  <button
                     className={`filter-button ${showFilter ? "active" : ""}`}
                     onClick={() => setShowFilter(!showFilter)}
                   >
                     <Filter size={15} /> {text(language, "Filter", "تصفية")}
+                    {(() => {
+                      const n = (categoryFilter !== "All" ? 1 : 0) + (pubFrom || pubTo ? 1 : 0) + (addedFrom || addedTo ? 1 : 0);
+                      return n > 0 ? <span className="filter-badge">{n}</span> : null;
+                    })()}
                   </button>
                   <button className="export-button" onClick={exportCsv}>
                     <Download size={14} /> {text(language, "Export CSV", "تصدير CSV")}
@@ -1754,22 +1823,22 @@ function App() {
                       ))}
                     </select>
                   </label>
-                  <label>
-                    {text(language, "Published from", "تاريخ النشر من")}
-                    <input type="date" value={pubFrom} onChange={(e) => setPubFrom(e.target.value)} />
-                  </label>
-                  <label>
-                    {text(language, "Published to", "تاريخ النشر إلى")}
-                    <input type="date" value={pubTo} onChange={(e) => setPubTo(e.target.value)} />
-                  </label>
-                  <label>
-                    {text(language, "Added to system from", "تاريخ الإضافة من")}
-                    <input type="date" value={addedFrom} onChange={(e) => setAddedFrom(e.target.value)} />
-                  </label>
-                  <label>
-                    {text(language, "Added to system to", "تاريخ الإضافة إلى")}
-                    <input type="date" value={addedTo} onChange={(e) => setAddedTo(e.target.value)} />
-                  </label>
+                  <DateRangeCard
+                    language={language}
+                    icon={<CalendarDays size={15} />}
+                    title={text(language, "Published date", "تاريخ النشر")}
+                    from={pubFrom}
+                    to={pubTo}
+                    onChange={(f, t) => { setPubFrom(f); setPubTo(t); }}
+                  />
+                  <DateRangeCard
+                    language={language}
+                    icon={<CalendarPlus size={15} />}
+                    title={text(language, "Added to system", "تاريخ الإضافة للنظام")}
+                    from={addedFrom}
+                    to={addedTo}
+                    onChange={(f, t) => { setAddedFrom(f); setAddedTo(t); }}
+                  />
                   <button
                     onClick={() => {
                       setCategoryFilter("All");
