@@ -1680,3 +1680,12 @@ html, body { overflow-x: hidden; }
 .user-reset { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .user-reset span { font-size: 12px; font-weight: 700; color: #31575c; }
 .user-reset input { flex: 1 1 200px; min-width: 0; }
+
+/* Bookmark list: recent-files picker + paste-many-links box */
+.bm-recent { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.bm-recent select, .bm-paste textarea { border: 1px solid #cbdedd; border-radius: 6px; background: #fff; color: #477071; font: inherit; font-size: 12px; }
+.bm-recent select { flex: 1; min-width: 0; padding: 7px 8px; }
+.bm-paste { display: flex; gap: 8px; align-items: stretch; margin: 8px 0; }
+.bm-paste textarea { flex: 1; min-width: 0; padding: 7px 10px; resize: vertical; }
+.filter-menu input[type="date"] { padding: 5px 8px; }
+.filter-menu { flex-wrap: wrap; }

@@ -174,6 +174,21 @@ export const categories: Category[] = (
 
 export const todayISO = () => new Date().toISOString().split("T")[0];
 
+// Tender date text (ISO, y/m/d, day-first d/m/y, Arabic digits) -> "YYYY-MM-DD", or "" if unreadable.
+// Plain string compare on the result is then a correct date compare.
+export const toISODate = (s?: string) => {
+  const n = (s || "").trim().replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  const p = (x: string) => x.padStart(2, "0");
+  let m = n.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (m) return `${m[1]}-${p(m[2])}-${p(m[3])}`;
+  m = n.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  return m ? `${m[3]}-${p(m[2])}-${p(m[1])}` : "";
+};
+
+// Every distinct http(s) link in pasted text (newline/space/comma separated).
+export const extractLinks = (s: string) =>
+  Array.from(new Set(s.match(/https?:\/\/[^\s,;"'<>]+/gi) || []));
+
 export const emptyTender: Tender = {
   id: 0,
   tenderNumber: "",

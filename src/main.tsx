@@ -74,6 +74,8 @@ import {
   countries,
   categories,
   todayISO,
+  toISODate,
+  extractLinks,
   emptyTender,
   completeTender,
   isImageSrc,
@@ -84,6 +86,10 @@ import {
 import pkg from "../package.json";
 
 const MAX_QUEUE = 250; // bookmark-batch queue cap
+
+// ISO dates compare as strings. A bound is only active when set; a tender with no
+// readable date can't be placed in a range, so it's hidden while one is active.
+const inRange = (d: string, from: string, to: string) => (!from && !to) || (!!d && (!from || d >= from) && (!to || d <= to));
 
 type RunLogEntry = {
   url: string;
@@ -344,6 +350,11 @@ function App() {
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showFilter, setShowFilter] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("All");
+  // Date filters (YYYY-MM-DD from <input type="date">; "" = open-ended)
+  const [pubFrom, setPubFrom] = useState("");
+  const [pubTo, setPubTo] = useState("");
+  const [addedFrom, setAddedFrom] = useState("");
+  const [addedTo, setAddedTo] = useState("");
   const [uploadedImagePreviews, setUploadedImagePreviews] = useState<string[]>([]);
   const [editingTenderId, setEditingTenderId] = useState<number | null>(null);
   const [extractionSummary, setExtractionSummary] = useState<
@@ -429,12 +440,14 @@ function App() {
             // of its (sub)categories sits under the chosen one.
             (categoryFilter === "All" ||
               tender.categoryIds.some((c) => String(getParentId(c)) === categoryFilter)) &&
+            inRange(toISODate(tender.publishDate), pubFrom, pubTo) &&
+            inRange(toISODate(tender.uploadedAt), addedFrom, addedTo) &&
             `${tender.tndrNameEn} ${tender.tndrNameAr} ${tender.entityName} ${tender.tenderNumber} ${tender.id}`
               .toLowerCase()
               .includes(query.toLowerCase()),
         )
         .sort((a, b) => a.id - b.id),
-    [categoryFilter, countryCode, ingestMode, query, tenders],
+    [categoryFilter, countryCode, ingestMode, query, tenders, pubFrom, pubTo, addedFrom, addedTo],
   );
   const reviewTenders = useMemo(
     () => filtered.filter((t) => t.reviewState !== "Approved"),
@@ -739,6 +752,15 @@ function App() {
   // whatever's already queued (dedup'd) instead of replacing it, so a second
   // file — or the same file re-exported with a few more bookmarks — can be
   // dropped in while a batch is already running.
+  const [linkText, setLinkText] = useState("");
+  const [recentFiles, setRecentFiles] = useState<{ id: number; name: string; createdAt: string; links: string[] }[]>([]);
+  const refreshRecentFiles = () =>
+    fetch("/api/bookmark-files")
+      .then((r) => r.json())
+      .then((d: { files?: typeof recentFiles }) => setRecentFiles(Array.isArray(d.files) ? d.files : []))
+      .catch(() => {});
+  useEffect(() => { refreshRecentFiles(); }, []);
+
   const loadBookmarks = async (file: File) => {
     setUrlError("");
     setUrlNotice("");
@@ -752,6 +774,26 @@ function App() {
     );
     if (!found.length) {
       setUrlError(text(language, "No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."));
+      return;
+    }
+    // Remember it (shared, last 10) so anyone can pick it again from "Recent files".
+    if (canWrite) {
+      fetch("/api/bookmark-files", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: file.name, links: found }),
+      }).then(refreshRecentFiles).catch(() => {});
+    }
+    addLinksToQueue(found);
+  };
+
+  // Append links to the queue (dedupe'd, capped). Used by the bookmarks file,
+  // the "Recent files" picker, the paste box and the single-link "Add to list".
+  const addLinksToQueue = (found: string[]) => {
+    setUrlError("");
+    setUrlNotice("");
+    if (!found.length) {
+      setUrlError(text(language, "No web links found.", "لم يتم العثور على روابط."));
       return;
     }
     const existing = new Set(queue.map((it) => it.url));
@@ -1365,6 +1407,42 @@ function App() {
                       />
                     </label>
                   </div>
+                  {recentFiles.length > 0 && (
+                    <div className="bm-recent">
+                      <History size={13} />
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const f = recentFiles.find((x) => String(x.id) === e.target.value);
+                          if (f) addLinksToQueue(f.links);
+                        }}
+                      >
+                        <option value="">{text(language, "Recent files — pick one to load…", "الملفات الأخيرة — اختر ملفاً لتحميله…")}</option>
+                        {recentFiles.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name} · {f.links.length} {text(language, "links", "روابط")} · {new Date(f.createdAt).toLocaleDateString()}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="bm-paste">
+                    <textarea
+                      dir="ltr"
+                      rows={2}
+                      placeholder={text(language, "Paste one or many links (new line, space or comma separated)", "الصق رابطاً أو عدة روابط (سطر جديد أو مسافة أو فاصلة)")}
+                      value={linkText}
+                      onChange={(e) => setLinkText(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={!extractLinks(linkText).length}
+                      onClick={() => { addLinksToQueue(extractLinks(linkText)); setLinkText(""); }}
+                    >
+                      {text(language, "Add to list", "إضافة إلى القائمة")}
+                    </button>
+                  </div>
                   {queue.length > 0 && (() => {
                     const pendingCount = queue.filter((it) => it.status === "pending").length;
                     const doneCount = queue.filter((it) => it.status === "done").length;
@@ -1527,6 +1605,15 @@ function App() {
                         ? text(language, "Reading the page…", "جارٍ قراءة الصفحة…")
                         : text(language, "Extract tenders", "استخراج العطاءات")}
                     </button>
+                    <button
+                      type="button"
+                      className="url-since-clear"
+                      disabled={!extractLinks(tenderUrl).length}
+                      title={text(language, "Add this link to the batch list above instead of running it now", "أضف هذا الرابط إلى قائمة الدفعة أعلاه بدلاً من تشغيله الآن")}
+                      onClick={() => { addLinksToQueue(extractLinks(tenderUrl)); setTenderUrl(""); }}
+                    >
+                      {text(language, "Add to list", "إضافة إلى القائمة")}
+                    </button>
                   </div>
                 </details>
 
@@ -1667,7 +1754,28 @@ function App() {
                       ))}
                     </select>
                   </label>
-                  <button onClick={() => setCategoryFilter("All")}>
+                  <label>
+                    {text(language, "Published from", "تاريخ النشر من")}
+                    <input type="date" value={pubFrom} onChange={(e) => setPubFrom(e.target.value)} />
+                  </label>
+                  <label>
+                    {text(language, "Published to", "تاريخ النشر إلى")}
+                    <input type="date" value={pubTo} onChange={(e) => setPubTo(e.target.value)} />
+                  </label>
+                  <label>
+                    {text(language, "Added to system from", "تاريخ الإضافة من")}
+                    <input type="date" value={addedFrom} onChange={(e) => setAddedFrom(e.target.value)} />
+                  </label>
+                  <label>
+                    {text(language, "Added to system to", "تاريخ الإضافة إلى")}
+                    <input type="date" value={addedTo} onChange={(e) => setAddedTo(e.target.value)} />
+                  </label>
+                  <button
+                    onClick={() => {
+                      setCategoryFilter("All");
+                      setPubFrom(""); setPubTo(""); setAddedFrom(""); setAddedTo("");
+                    }}
+                  >
                     {text(language, "Clear filters", "مسح التصفية")}
                   </button>
                 </div>

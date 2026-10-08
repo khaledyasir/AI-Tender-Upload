@@ -134,6 +134,16 @@ export const SCHEMA_SQL = `
       updated_at   DATETIME      NOT NULL DEFAULT GETDATE()
     );
 
+  -- Recently uploaded bookmark files (name + extracted links), shared by all users
+  -- so anyone can reload one into the queue without finding the file again.
+  IF OBJECT_ID('bookmark_files','U') IS NULL
+    CREATE TABLE bookmark_files (
+      id         INT IDENTITY(1,1) PRIMARY KEY,
+      name       NVARCHAR(200)  NOT NULL,
+      links_json NVARCHAR(MAX)  NOT NULL DEFAULT '[]',
+      created_at DATETIME       NOT NULL DEFAULT GETDATE()
+    );
+
   -- Multi-user accounts. The very first row is seeded from ADMIN_USER/
   -- ADMIN_PASS (see lib/user-auth.mjs) so a fresh clone can still log in;
   -- every account after that is created via the admin's "Manage users" page.

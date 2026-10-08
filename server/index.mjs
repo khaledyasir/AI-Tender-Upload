@@ -565,6 +565,47 @@ app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
   }
 });
 
+// Recent bookmark files — the last RECENT_FILES uploads (name + links), shared by every user.
+const RECENT_FILES = 10;
+app.get('/api/bookmark-files', async (req, res) => {
+  try {
+    const conn = await getConnection();
+    const r = await conn.request().query(
+      `SELECT TOP (${RECENT_FILES}) id, name, links_json, created_at FROM bookmark_files ORDER BY id DESC`);
+    res.json({
+      files: r.recordset.map((f) => {
+        let links = [];
+        try { links = JSON.parse(f.links_json); } catch { /* corrupt row → empty */ }
+        return { id: f.id, name: f.name, createdAt: f.created_at, links: Array.isArray(links) ? links : [] };
+      }),
+    });
+  } catch (err) {
+    console.error('Error listing bookmark files', err);
+    res.status(500).json({ error: 'Failed to load recent files' });
+  }
+});
+
+app.post('/api/bookmark-files', requireRole('editor'), async (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 200);
+  const links = Array.isArray(req.body?.links)
+    ? req.body.links.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 300)
+    : [];
+  if (!name || !links.length) return res.status(400).json({ error: 'expected { name, links: [...] }' });
+  try {
+    const conn = await getConnection();
+    const rq = conn.request().input('n', sql.NVarChar(200), name).input('j', sql.NVarChar(sql.MAX), JSON.stringify(links));
+    // Same name replaces the old copy (re-uploading a re-exported file), then trim to the newest N.
+    await rq.query(`
+      DELETE FROM bookmark_files WHERE name = @n;
+      INSERT INTO bookmark_files (name, links_json) VALUES (@n, @j);
+      DELETE FROM bookmark_files WHERE id NOT IN (SELECT TOP (${RECENT_FILES}) id FROM bookmark_files ORDER BY id DESC);`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error saving bookmark file', err);
+    res.status(500).json({ error: 'Failed to save recent file' });
+  }
+});
+
 // Run logs (server/lib/run-log.mjs): every scheduled scrape and every UI batch
 // writes a text file under LOG_DIR; files older than LOG_RETENTION_DAYS are purged.
 app.get('/api/run-logs', requireRole('admin'), (req, res) => res.json({ retentionDays: LOG_RETENTION_DAYS, logs: listLogs() }));
