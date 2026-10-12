@@ -24,7 +24,7 @@ test('CHILD_RE: NewsView.aspx?NewsId=43 is a detail page', () => {
   assert.ok(CHILD_RE.test('https://dhmw.jaf.mil.jo/NewsView.aspx?NewsId=43'));
 });
 
-test('run logs: written, listed, path-traversal blocked, old ones purged', () => {
+test('run logs: written, listed, path-traversal blocked, kept forever by default', () => {
   const log = openRunLog('batch', 'JO-test');
   log('INFO', 'hello');
   assert.match(fs.readFileSync(log.file, 'utf8'), /INFO\s+hello/);
@@ -33,8 +33,8 @@ test('run logs: written, listed, path-traversal blocked, old ones purged', () =>
   assert.ok(logPath('batch-JO-test.log'));
   const old = new Date(Date.now() - 8 * 86400_000);
   fs.utimesSync(log.file, old, old);
-  assert.equal(purgeOldLogs(), 1);
-  assert.equal(listLogs().length, 0);
+  assert.equal(purgeOldLogs(), 0); // LOG_RETENTION_DAYS unset = keep everything
+  assert.equal(listLogs().length, 1);
   fs.rmSync(LOG_DIR, { recursive: true, force: true });
 });
 

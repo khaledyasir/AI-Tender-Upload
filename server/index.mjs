@@ -8,7 +8,7 @@ import path from 'path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { extractTenderFromUrl } from './extract-url.mjs';
-import { openRunLog, purgeOldLogs, listLogs, logPath, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
+import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
@@ -612,11 +612,17 @@ app.get('/api/run-logs', requireRole('admin'), (req, res) => res.json({ retentio
 app.get('/api/run-logs/:name', requireRole('admin'), (req, res) => {
   const p = logPath(req.params.name);
   if (!p) return res.status(404).json({ error: 'No such log' });
-  res.type('text/plain; charset=utf-8').sendFile(p);
+  res.download(p, req.params.name); // attachment, so the browser saves it
+});
+app.post('/api/run-logs/summary', requireRole('editor'), (req, res) => {
+  const { runId, summary } = req.body || {};
+  if (typeof runId !== 'string' || !runId || !summary || typeof summary !== 'object') return res.status(400).json({ error: 'expected { runId, summary }' });
+  res.json({ name: saveRunSummary(runId, summary) });
 });
 
 app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
-  const { url, country, sourceId, sinceDate, runId } = req.body || {};
+  const { url, country, sourceId, sinceDate, untilDate, runId } = req.body || {};
+  const dayOk = (d) => (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined);
   if (!url || !/^https?:\/\//i.test(url))
     return res.status(400).json({ error: 'A valid http(s) tender URL is required' });
   // One file per UI batch (the browser sends the same runId for every link of a run);
@@ -631,7 +637,8 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     const out = await extractTenderFromUrl(url, anthropic, CLAUDE_MODEL, {
       refs,
       fallbackCountry: country ? String(country).toUpperCase() : undefined,
-      sinceDate: sinceDate || undefined,
+      sinceDate: dayOk(sinceDate),
+      untilDate: dayOk(untilDate),
       priorHash,
       onRootHash: (h) => { rootHash = h; },
       log,

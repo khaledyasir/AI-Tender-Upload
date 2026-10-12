@@ -348,6 +348,7 @@ function App() {
   const [urlError, setUrlError] = useState("");
   const [urlNotice, setUrlNotice] = useState(""); // e.g. "nothing new since <date>"
   const [sinceDate, setSinceDate] = useState(""); // only import tenders published on/after this
+  const [untilDate, setUntilDate] = useState(""); // ...and on/before this
   const [queue, setQueue] = useState<QueueItem[]>([]); // bookmark-file batch
   // Raw text of the "Batch size" input — kept separate from the clamped number
   // below so the field can be freely cleared/retyped (a controlled <input
@@ -700,7 +701,7 @@ function App() {
       const res = await fetch("/api/extract-tender-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, country: countryCode, sourceId, sinceDate: sinceDate || undefined, runId }),
+        body: JSON.stringify({ url, country: countryCode, sourceId, sinceDate: sinceDate || undefined, untilDate: untilDate || undefined, runId }),
       });
       const data = (await res.json().catch(() => null)) as {
         tenders?: Partial<Tender>[];
@@ -962,6 +963,22 @@ function App() {
     setQueueRunning(false);
     const totalMs = Date.now() - runStartedAt;
     setLastRun({ totalMs, entries: logEntries, savedCount, failed, noNew, stopped });
+    // Keep a server-side copy of the per-link summary next to the text log (Profile -> Run logs).
+    fetch("/api/run-logs/summary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        runId,
+        summary: {
+          generatedAt: new Date().toISOString(),
+          country: countryCode,
+          dateFilter: { since: sinceDate || null, until: untilDate || null },
+          totalDurationSec: +(totalMs / 1000).toFixed(1),
+          tendersSaved: savedCount, failed, skippedNoNew: noNew, stoppedEarly: stopped,
+          links: logEntries.map((e) => ({ ...e, durationSec: +(e.durationMs / 1000).toFixed(1) })),
+        },
+      }),
+    }).catch(() => {});
 
     if (stopped) {
       setUrlNotice(
@@ -1409,33 +1426,14 @@ function App() {
                   <span>tender_source</span>
                   {sourcePicker()}
                 </div>
-                <div className="url-since">
-                  <CalendarDays size={15} />
-                  <label htmlFor="since-date">
-                    {text(language, "Only tenders published on or after", "فقط العطاءات المنشورة في أو بعد")}
-                  </label>
-                  <input
-                    id="since-date"
-                    type="date"
-                    value={sinceDate}
-                    onChange={(event) => setSinceDate(event.target.value)}
-                    title={text(language, "If the newest tender on the page is older than this, nothing is fetched", "إذا كان أحدث عطاء في الصفحة أقدم من هذا التاريخ، لن يتم جلب أي شيء")}
-                  />
-                  <button
-                    type="button"
-                    className="url-since-today"
-                    onClick={() => setSinceDate(todayISO())}
-                  >
-                    {text(language, "Today", "اليوم")}
-                  </button>
-                  {sinceDate ? (
-                    <button type="button" className="url-since-clear" onClick={() => setSinceDate("")}>
-                      {text(language, "Clear", "مسح")}
-                    </button>
-                  ) : (
-                    <span className="url-since-opt">{text(language, "optional", "اختياري")}</span>
-                  )}
-                </div>
+                <DateRangeCard
+                  icon={<CalendarDays size={15} />}
+                  title={text(language, "Only tenders published in this range (optional)", "فقط العطاءات المنشورة ضمن هذه الفترة (اختياري)")}
+                  from={sinceDate}
+                  to={untilDate}
+                  onChange={(f, t) => { setSinceDate(f); setUntilDate(t); }}
+                  language={language}
+                />
 
                 <div className="bm-batch bm-batch--primary">
                   <div className="bm-batch-head">
@@ -1914,6 +1912,19 @@ function App() {
                                   ).size;
                                   return (
                                     <>
+                                      {tender.sourceUrl && (
+                                        <button
+                                          className="row-action row-action--icon"
+                                          aria-label={text(language, "View source link", "عرض رابط المصدر")}
+                                          title={text(language, "View source link", "عرض رابط المصدر")}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            window.open(tender.sourceUrl, "_blank", "noopener");
+                                          }}
+                                        >
+                                          <Globe2 size={15} />
+                                        </button>
+                                      )}
                                       {primaryDoc && (
                                         <button
                                           className="row-action row-action--icon"
@@ -1926,19 +1937,6 @@ function App() {
                                         >
                                           <FileText size={15} />
                                           {docCount > 1 && <span className="row-action-badge">{docCount}</span>}
-                                        </button>
-                                      )}
-                                      {tender.sourceUrl && (
-                                        <button
-                                          className="row-action row-action--icon"
-                                          aria-label={text(language, "View source link", "عرض رابط المصدر")}
-                                          title={text(language, "View source link", "عرض رابط المصدر")}
-                                          onClick={(event) => {
-                                            event.stopPropagation();
-                                            window.open(tender.sourceUrl, "_blank", "noopener");
-                                          }}
-                                        >
-                                          <Globe2 size={15} />
                                         </button>
                                       )}
                                     </>
@@ -2127,7 +2125,7 @@ function App() {
                           </a>
                         )}
                         {selected.sourceUrl && (
-                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="viewer-quicklink viewer-quicklink--muted" title={text(language, "Open the source page", "فتح صفحة المصدر")}>
+                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open the source page", "فتح صفحة المصدر")}>
                             <Globe2 size={13} /> {text(language, "Source page", "صفحة المصدر")}
                           </a>
                         )}

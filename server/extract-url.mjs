@@ -101,6 +101,9 @@ export const CHILD_RE = /(details|itemid=|announcementsdetails|newsview|newsid=|
 const TENDER_WORD_RE = /(tender|\bbids?\b|procurement|\brfp\b|\brfq\b|solicitation|مناقص|عطاء|عطاءات|منافس|مشتريات|طلب\s*عروض|استدراج|دعوة\s*لتقديم|\bطرح)/i;
 const CURRENT_WORD_RE = /(current|open|active|available|مطروح|حالي|الجارية|المتاحة)/i;
 const ARCHIVE_RE = /(archiv|expired|closed|awarded|past|منتهي|مؤرشف|ارشيف|أرشيف|محال|الماضي)/i;
+// Pages that are never tenders: job vacancies/interviews, photo & video galleries, fatwa sites.
+// Checked on link text AND url so the crawler never spends a render + Claude call on them.
+export const NON_TENDER_LINK_RE = /(\bjobs?\b|career|vacanc|recruit|interview|gallery|photo|video|fatwa|وظائف|وظيفة|شاغر|توظيف|مقابلات|مقابلة شخصية|معرض الصور|ألبوم|فيديو|فتوى|فتاوى)/i;
 const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
 const stripWww = (h) => h.replace(/^www\./i, '');
 export const sameSite = (a, b) => { try { return stripWww(new URL(a).hostname) === stripWww(new URL(b).hostname); } catch { return false; } };
@@ -116,6 +119,7 @@ export function rankTenderLinks(anchors, { exclude = [], base } = {}) {
     if (!href || skip.has(href) || (base && !sameSite(href, base))) continue;
     if (DOC_RE.test(href) || DOC_URL_RE.test(href) || NOISE_RE.test(href)) continue;
     const path = decode(href);
+    if (NON_TENDER_LINK_RE.test(a.text || '') || NON_TENDER_LINK_RE.test(path)) continue;
     let score = 0;
     if (TENDER_WORD_RE.test(a.text || '')) score += 3;
     if (TENDER_WORD_RE.test(path)) score += 2;
@@ -559,7 +563,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
         try {
           await assertFetchableUrl(f.url()); // never read back an internal-host frame
           const t = await f.evaluate(() => document.body?.innerText || '');
-          if (t.length > 200) frameText += `\n\n--- EMBEDDED FRAME ${f.url()} ---\n${t}`;
+          if (t.length > 200) frameText += `\n\n--- EMBEDDED FRAME ${f.url()} ---\n${t.slice(0, 15000)}`;
           frameAnchors.push(...(await f.$$eval('a[href]', (as) =>
             as.map((a) => ({ href: a.href, text: (a.textContent || '').trim().slice(0, 120) })))));
         } catch { /* detached frame */ }
@@ -690,8 +694,8 @@ const TENDER_ITEM = {
     confidence: { type: 'integer', description: '0-100 confidence in this row' },
     rowKind: {
       type: 'string',
-      enum: ['procurement_notice', 'amendment', 'not_a_notice'],
-      description: 'What this row is. procurement_notice = any tender / RFQ / RFP / auction / EOI / prequalification / investment opportunity AND award, intent-to-award or cancellation notices (all valid). amendment = addendum / clarification / extension / corrigendum of a tender. not_a_notice = ONLY content that is not a procurement notice at all: news or press items, replies to complaints or objections, job vacancies, policy / form / instruction pages, navigation or section headings, or an index entry that merely points elsewhere and has no tender details of its own. If in any doubt use procurement_notice.',
+      enum: ['procurement_notice', 'amendment', 'job_vacancy', 'news', 'promo', 'not_a_notice'],
+      description: 'What this row is. procurement_notice = any tender / RFQ / RFP / auction / EOI / prequalification / investment opportunity AND award, intent-to-award or cancellation notices (all valid). amendment = addendum / clarification / extension / corrigendum of a tender. job_vacancy = job ad, recruitment, interview or exam announcement. news = news / press / event / fatwa / statement. promo = advertisement, banner, campaign or service announcement. not_a_notice = anything else that is not a procurement notice: replies to complaints, policy / form / instruction pages, navigation or section headings, or an index entry that merely points elsewhere with no tender details. Only use these when you are fairly sure; if truly unsure use procurement_notice.',
     },
     kindConfidence: { type: 'integer', description: '0-100 certainty of rowKind' },
   },
@@ -724,7 +728,8 @@ Regional variation you MUST handle:
 - entity: copy the issuing organisation's official name exactly as the page writes it (never abbreviate or summarise) — it is matched against a registry of ~8,000 publishers by name, so exact wording matters.
 - If a field is genuinely absent, use null / "" — never guess.
 - A page listing many tenders with only titles + numbers: still return one entry each, leaving unknown fields null.
-- rowKind: classify every row. Awards, intent-to-award, cancellations and prequalification notices are real notices (procurement_notice). Use not_a_notice ONLY for things that are clearly not a procurement notice (news, replies to complaints, job ads, policy pages, menu headings, bare pointers to another page). When unsure, procurement_notice.
+- rowKind: classify every row. Awards, intent-to-award, cancellations and prequalification notices are real notices (procurement_notice). Job ads (even with an application deadline), interview/exam announcements, news, events, promotions and service announcements are NOT tenders: use job_vacancy / news / promo. Also not_a_notice for policy pages, menu headings and bare pointers to another page. When genuinely unsure, procurement_notice.
+- Image input: the image may be an advertisement, banner or social-media post rather than a notice. If it is not a procurement notice, return an empty tenders array.
 - Always fill BOTH languages: tndrNameAr + descriptionAr must never be empty. If the portal is English-only, translate the English into professional Modern Standard Arabic. Likewise fill tndrNameEn / descriptionEn from Arabic. This dashboard is bilingual.`;
 
 async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = []) {
@@ -746,7 +751,7 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
             text:
               `Source URL: ${finalUrl}\n` +
               `Document links on the page: ${docLinks.join(', ') || 'none'}\n\n` +
-              (imageBlocks.length ? '--- The tender notice is the attached image: read it carefully. Page text (may be empty) follows. ---\n' : '--- PAGE TEXT ---\n') +
+              (imageBlocks.length ? '--- The attached image MAY be a tender notice (return no tenders if it is an ad, banner, event or news image). Page text (may be empty) follows. ---\n' : '--- PAGE TEXT ---\n') +
               (text || '').slice(0, 60000),
           },
         ],
@@ -800,6 +805,25 @@ export function toTender(d, { sourceUrl, docLinks, fallbackCountry }) {
   };
 }
 
+/** True for a row that is clearly not a procurement notice (job ad, news, promo...). */
+export function isJunkRow(d) {
+  const k = Number(d.kindConfidence) || 0;
+  if (['job_vacancy', 'news', 'promo'].includes(d.rowKind)) return k >= 70; // a job ad has a deadline too
+  return d.rowKind === 'not_a_notice' && k >= 70 && !d.submissionDeadline && !d.openingDate;
+}
+
+/** Publish-date window check -> 'in' | 'older' | 'newer' | 'undated'. since/until are epoch ms or NaN. */
+export function dateVerdict(t, since, until) {
+  const ms = pubMs(t.publishDate);
+  if (ms == null) {
+    const dl = pubMs(t.deadline);
+    return dl != null && dl < Date.now() - 86400_000 ? 'older' : 'undated'; // already closed -> not "new"
+  }
+  if (!Number.isNaN(since) && ms < since) return 'older';
+  if (!Number.isNaN(until) && ms > until) return 'newer';
+  return 'in';
+}
+
 // Key on the title first (so a thin wizard/detail page collapses into its rich
 // index row even when it has no tender number), number as the fallback.
 export const norm = (s) => (s || '').replace(/\s+/g, ' ').replace(/[()[\]{}،,.:؛;_-]/g, '').trim().toLowerCase();
@@ -837,7 +861,7 @@ export async function extractTenderFromUrl(
   url,
   anthropic,
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
-  { maxDetailPages = 25, fallbackCountry, sinceDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender } = {},
+  { maxDetailPages = 25, fallbackCountry, sinceDate, untilDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender } = {},
 ) {
   // A "dead" link is often NOT a network failure — most portals serve a normal
   // 200 for a moved/retired page (soft-404, generic homepage), which loads
@@ -857,7 +881,7 @@ export async function extractTenderFromUrl(
       try { await assertFetchableUrl(c.href); } catch { continue; }
       log('INFO', `trying candidate ${c.href}`);
       const result = await extractTenderFromUrl(c.href, anthropic, model, {
-        maxDetailPages, fallbackCountry, sinceDate, isFallback: true, refs, log,
+        maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log,
       });
       if (result.tenders.length || result.skipped) {
         const fbNote = `${why} — found the tenders at ${c.href} (${c.via})`;
@@ -867,7 +891,7 @@ export async function extractTenderFromUrl(
     return null;
   };
 
-  log('INFO', `── ${url}${isFallback ? ' [fallback]' : ''}${sinceDate ? ` · since ${sinceDate}` : ''}`);
+  log('INFO', `── ${url}${isFallback ? ' [fallback]' : ''}${sinceDate || untilDate ? ` · dates ${sinceDate || '…'} → ${untilDate || '…'}` : ' · NO date filter'}`);
   const errors = [];
   let root;
   try {
@@ -935,6 +959,7 @@ export async function extractTenderFromUrl(
   // Incremental guard. Compares the tender's *publish* date only (a future
   // deadline says nothing about when it was announced).
   const cutoff = sinceDate ? Date.parse(sinceDate) : NaN;
+  const cutoffEnd = untilDate ? Date.parse(untilDate) : NaN; // dates are day-precision: <= that day's midnight == that day
   if (!Number.isNaN(cutoff) && rootRows.length) {
     const stamps = rootRows.map((r) => pubMs(r.d.publishDate)).filter((t) => t != null);
     // Only skip the crawl when the page HAS publish dates and they're all old.
@@ -957,6 +982,7 @@ export async function extractTenderFromUrl(
       .filter((a) => CHILD_RE.test(a.href) || (TENDER_WORD_RE.test(a.text) && /\d/.test(a.text) && a.text.length > 8))
       .filter((a) => !DOC_RE.test(a.href) && !DOC_URL_RE.test(a.href) && !NOISE_RE.test(a.href))
       .filter((a) => !ARCHIVE_RE.test(a.text) && !ARCHIVE_RE.test(decode(a.href)))
+      .filter((a) => !NON_TENDER_LINK_RE.test(a.text) && !NON_TENDER_LINK_RE.test(decode(a.href)))
       .filter((a) => bare(a.href) !== bare(root.finalUrl))
       .map((a) => a.href),
   )].slice(0, maxDetailPages);
@@ -1033,9 +1059,9 @@ export async function extractTenderFromUrl(
     // Drop a row only when it is CLEARLY not a procurement notice: Claude says so with
     // >= 90% certainty AND the row has no deadline / opening date (a real notice has one).
     // Awards, cancellations and amendments are legitimate notices and are never dropped here.
-    if (d.rowKind === 'not_a_notice' && Number(d.kindConfidence) >= 90 && !d.submissionDeadline && !d.openingDate) {
+    if (isJunkRow(d)) {
       junk++;
-      log('INFO', `junk row skipped (${d.kindConfidence}% not a notice): "${(d.tndrNameEn || d.tndrNameAr || '').slice(0, 80)}"`);
+      log('INFO', `junk row skipped (${d.rowKind} ${d.kindConfidence}%): "${(d.tndrNameEn || d.tndrNameAr || '').slice(0, 80)}"`);
       continue;
     }
     const key = dedupeKey(d);
@@ -1043,6 +1069,8 @@ export async function extractTenderFromUrl(
     const row = toTender(d, { sourceUrl, docLinks: [...imgs, ...docLinks], fallbackCountry });
     const prev = byKey.get(key);
     if (!prev) { byKey.set(key, row); continue; }
+    // The fields were completed from this (detail) page, so link to it rather than the listing.
+    if (row.sourceUrl !== prev.sourceUrl && CHILD_RE.test(row.sourceUrl) && !CHILD_RE.test(prev.sourceUrl)) prev.sourceUrl = row.sourceUrl;
     for (const [k, v] of Object.entries(row)) {
       if ((prev[k] === '' || prev[k] == null || (Array.isArray(prev[k]) && !prev[k].length)) && v) prev[k] = v;
     }
@@ -1053,7 +1081,7 @@ export async function extractTenderFromUrl(
 
   // A tender with no publish date often has it only inside its PDF. Read the document
   // FIRST so the date filter below can judge it, instead of guessing.
-  if (!Number.isNaN(cutoff) && enrichTender) {
+  if ((!Number.isNaN(cutoff) || !Number.isNaN(cutoffEnd)) && enrichTender) {
     const undated = tenders.filter((t) => pubMs(t.publishDate) == null && (t.attachmentUrls || []).length);
     if (undated.length) {
       log('INFO', `${undated.length} tender(s) have no publish date — reading their documents to find it`);
@@ -1065,33 +1093,29 @@ export async function extractTenderFromUrl(
   // with no visible date is kept (and counted in the note): dropping it hid every
   // tender on portals that only print the date inside the PDF, which is why a
   // date-filtered run came back empty although tenders were plainly on the page.
-  if (!Number.isNaN(cutoff)) {
+  if (!Number.isNaN(cutoff) || !Number.isNaN(cutoffEnd)) {
     const kept = [];
     let older = 0;
     let undated = 0;
     for (const t of tenders) {
-      const ms = pubMs(t.publishDate);
-      if (ms != null && ms < cutoff) { older++; continue; }
-      // No publish date but the deadline already passed: closed tender, not "new".
-      if (ms == null) {
-        const dl = pubMs(t.deadline);
-        if (dl != null && dl < Date.now() - 86400_000) { older++; continue; }
-        undated++;
-      }
+      const v = dateVerdict(t, cutoff, cutoffEnd);
+      if (v === 'older' || v === 'newer') { older++; continue; }
+      if (v === 'undated') undated++;
       kept.push(t);
     }
     tenders = kept;
-    log('INFO', `date filter (since ${sinceDate}): ${kept.length - undated} new, ${undated} undated kept, ${older} older dropped`);
+    const range = `${sinceDate || '…'} → ${untilDate || '…'}`;
+    log('INFO', `date filter (${range}): ${kept.length - undated} in range, ${undated} undated kept, ${older} outside dropped`);
     if (!kept.length && !errors.length && older) {
       return {
         tenders: [],
         errors: [],
         skipped: true,
-        message: `Nothing published on or after ${sinceDate} — ${older} older tender(s) on the page.`,
+        message: `Nothing published in ${range} — ${older} tender(s) on the page are outside it.`,
       };
     }
     if (older || undated) {
-      note = `${kept.length - undated} new${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} older (since ${sinceDate}).`;
+      note = `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`;
     }
   }
 

@@ -3,6 +3,7 @@ import { AlertCircle, Camera, CheckCircle2, KeyRound, LogOut, ShieldCheck, Trash
 import { Country, text } from "./lib";
 import { readAvatarFile, getRole, hasRole } from "./auth";
 import { SourcesAdmin } from "./SourcesAdmin";
+import { LogsAdmin } from "./LogsAdmin";
 import { clearDrafts } from "./drafts";
 
 export function Profile({
@@ -190,6 +191,7 @@ export function Profile({
 
       {/* Admin only here for UX; the server enforces it on /api/sources/import. */}
       {hasRole(getRole(), "admin") && <SourcesAdmin language={language} onChanged={onSourcesChanged} />}
+      {hasRole(getRole(), "admin") && <LogsAdmin language={language} />}
 
       <section className="table-panel">
         <div className="wl-head">
