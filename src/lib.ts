@@ -53,6 +53,7 @@ export type QueueItem = {
   lastSeenAt?: string; // when this exact URL was last checked, any previous run — lets the user pick a starting point
   lastStatus?: string;
   durationMs?: number; // how long this link took to check, this run
+  selected?: boolean; // ticked in the list (undefined = ticked) — only ticked links are run / re-run
 };
 
 export type SourceRow = { id: number; name_en: string; name_ar: string; region: string; live_id?: number };

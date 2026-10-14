@@ -7,6 +7,9 @@ import {
   CalendarPlus,
   Check,
   ChevronDown,
+  ChevronUp,
+  RotateCcw,
+  Eye,
   Database,
   Download,
   Edit3,
@@ -397,7 +400,8 @@ function App() {
 
   const [uploadError, setUploadError] = useState("");
   const [fullScreenImage, setFullScreenImage] = useState<string | null>(null);
-  const [showDetailModal, setShowDetailModal] = useState(false);
+  const [rowOpen, setRowOpen] = useState(false); // the selected tender's row is expanded inline
+  const [previewTender, setPreviewTender] = useState<Tender | null>(null); // image/PDF preview overlay
   const [showFilter, setShowFilter] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("All");
   // Date filters (YYYY-MM-DD from <input type="date">; "" = open-ended)
@@ -432,7 +436,6 @@ function App() {
   const [attachDrag, setAttachDrag] = useState(false);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const [viewActiveIndex, setViewActiveIndex] = useState(0); // which doc/image the modal viewer shows
-  useEffect(() => setViewActiveIndex(0), [selected.id]);
 
   // Restore an unsaved draft the moment a tender enters edit mode (crash/refresh
   // recovery). Only when the modal is still on the same row.
@@ -905,11 +908,13 @@ function App() {
   // extracted, not batched up for one save at the very end — so Stop, a crash,
   // or a reload can lose at most the ONE link that was mid-flight, never the
   // links already done in this run.
-  const runQueue = async () => {
+  // `q`/`only` let "Re-run failed" run an updated snapshot of just those links;
+  // a plain run takes the next batch of ticked PENDING links.
+  const runQueue = async (q: QueueItem[] = queue, only?: number[]) => {
     if (!sourceId || queueRunning) return;
-    const pending = queue.map((it, i) => (it.status === "pending" ? i : -1)).filter((i) => i >= 0);
-    if (!pending.length) return;
-    const batch = pending.slice(0, Math.max(1, queueLimit));
+    const pending = q.map((it, i) => (it.status === "pending" && it.selected !== false ? i : -1)).filter((i) => i >= 0);
+    const batch = only ?? pending.slice(0, Math.max(1, queueLimit));
+    if (!batch.length) return;
 
     setQueueRunning(true);
     queueStopRef.current = false;
@@ -926,7 +931,7 @@ function App() {
 
     for (const idx of batch) {
       if (queueStopRef.current) { stopped = true; break; }
-      const item = queue[idx];
+      const item = q[idx];
       const itemStart = Date.now();
       setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running" } : it)));
       const out = await extractOneUrl(item.url, runId);
@@ -1036,6 +1041,20 @@ function App() {
     URL.revokeObjectURL(link.href);
   };
   const stopQueue = () => { queueStopRef.current = true; };
+
+  // Put the ticked failed links back to pending (keeping their last error until the
+  // new result replaces it) and run just those.
+  const rerunFailed = () => {
+    const idx = queue.map((it, i) => (it.status === "failed" && it.selected !== false ? i : -1)).filter((i) => i >= 0);
+    if (!idx.length) return;
+    const next = queue.map((it, i) => (idx.includes(i) ? { ...it, status: "pending" as const } : it));
+    setQueue(next);
+    runQueue(next, idx);
+  };
+  const setQueueSelection = (pick: (it: QueueItem) => boolean) =>
+    setQueue((q) => q.map((it) => ({ ...it, selected: pick(it) })));
+  const removeSelectedLinks = () => setQueue((q) => q.filter((it) => it.status === "running" || it.selected === false));
+  const [errTip, setErrTip] = useState<{ text: string; x: number; y: number } | null>(null);
 
   // This queue runs in the browser tab, not on the server — a reload or closed
   // tab genuinely stops it (unlike the scheduled scraper, which runs server-
@@ -1200,7 +1219,7 @@ function App() {
           setEditingTenderId(next.id);
         }
       } else {
-        setShowDetailModal(false);
+        setRowOpen(false);
         setEditingTenderId(null);
         setIngestMode("approved");
       }
@@ -1285,11 +1304,13 @@ function App() {
   // Keyboard-first review: Esc closes the detail modal, Ctrl/Cmd+Enter publishes.
   // Drafts are autosaved (see the effects above), so Esc mid-edit loses nothing.
   useEffect(() => {
-    if (!showDetailModal) return;
+    if (!rowOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (fullScreenImage) { setFullScreenImage(null); return; }
+        if (previewTender) { setPreviewTender(null); return; }
         if (publishWarn) { setPublishWarn(false); return; }
-        setShowDetailModal(false);
+        setRowOpen(false);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -1306,7 +1327,382 @@ function App() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showDetailModal, publishWarn, selected]);
+  }, [rowOpen, publishWarn, selected, previewTender, fullScreenImage]);
+
+  // Bring a freshly expanded row into view.
+  useEffect(() => {
+    if (rowOpen) document.getElementById(`tender-row-${selected.id}`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [rowOpen, selected.id]);
+
+  type ViewKind = "image" | "pdf" | "other";
+  // Everything viewable for a tender: the source image first, then attachments / spec documents.
+  const buildViewItems = (t: Tender) => {
+    const imgSrc = isImageSrc(t.imageUrl) ? t.imageUrl! : "";
+    const docLinks = Array.from(
+      new Set(
+        [
+          ...(t.attachmentUrls ?? []),
+          t.attachment,
+          isImageSrc(t.imageUrl) ? undefined : t.imageUrl,
+        ].filter((u): u is string => !!u && u !== imgSrc),
+      ),
+    );
+    const items: { url: string; kind: ViewKind; label: string }[] = [];
+    if (imgSrc) items.push({ url: imgSrc, kind: "image", label: text(language, "Source image", "الصورة المصدر") });
+    docLinks.forEach((u, i) => {
+      items.push({
+        url: u,
+        kind: /\.pdf(\?|#|$)/i.test(u) ? "pdf" : "other",
+        label: u.startsWith("/data/")
+          ? u.split("/").pop() || text(language, "Attached file", "ملف مرفق")
+          : `${text(language, "Spec document", "وثيقة المواصفات")}${docLinks.length > 1 ? " " + (i + 1) : ""}`,
+      });
+    });
+    return items;
+  };
+  const openPreview = (t: Tender, url?: string) => {
+    const items = buildViewItems(t);
+    if (!items.length && !t.sourceUrl) return;
+    setPreviewTender(t);
+    setViewActiveIndex(Math.max(0, url ? items.findIndex((x) => x.url === url) : 0));
+  };
+  const toggleRow = (tender: Tender) => {
+    if (rowOpen && selected.id === tender.id) {
+      setRowOpen(false);
+      return;
+    }
+    setSelected(tender);
+    if (canWrite) setEditingTenderId(tender.id); // viewers get the read-only Field view instead
+    setRowOpen(true);
+  };
+
+  // The expanded editor shown inline under the clicked tender row. Always edits `selected`.
+  const renderExpanded = () => {
+    const editing = editingTenderId === selected.id;
+    const viewItems = buildViewItems(selected);
+    return (
+      <div className="tender-expand" onClick={(e) => e.stopPropagation()}>
+        <div className={`tx-cols${editing ? "" : " tx-cols--view"}`}>
+          {editing ? (
+            <>
+              <div className="tx-col">
+                <div className="modal-fields">
+                    <div className={`edit-field edit-field-wide${!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Tender name (English)", "اسم العطاء (إنجليزي)")}
+                        {!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() && (
+                          <>
+                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
+                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "tndrNameEn", "N/A")}>
+                              {text(language, "Mark N/A", "غير مطلوب")}
+                            </button>
+                          </>
+                        )}
+                      </label>
+                      <textarea className="edit-title" rows={2} data-field="tndrNameEn" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
+                    </div>
+                    <div className="edit-field edit-field-wide" dir="rtl">
+                      <label>اسم العطاء (عربي)</label>
+                      <textarea className="edit-title" rows={2} data-field="tndrNameAr" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
+                    </div>
+                    <div className={`edit-field${!selected.entityName?.trim() ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Issuing entity", "الجهة المصدرة")}
+                        {!selected.entityName?.trim() && (
+                          <>
+                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
+                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
+                              {text(language, "Mark N/A", "غير مطلوب")}
+                            </button>
+                          </>
+                        )}
+                      </label>
+                      <SearchSelect
+                        dataField="entityName"
+                        value={selected.entityId}
+                        label={selected.entityName}
+                        initialQuery={selected.entityId ? "" : selected.entityName === "N/A" ? "" : selected.entityName}
+                        placeholder={text(language, "Search the publisher list…", "ابحث في قائمة الجهات…")}
+                        language={language}
+                        search={searchEntities(selected.country)}
+                        onPick={(it) => {
+                          const r = it.data as EntityRow;
+                          patchTender(selected.id, {
+                            entityId: r.id,
+                            entityName: r.name_ar || r.name_en,
+                            entityLiveId: r.live_id || 0,
+                          });
+                        }}
+                        onNew={(q) => patchTender(selected.id, { entityId: 0, entityName: q, entityLiveId: 0 })}
+                      />
+                      {selected.entityName?.trim() && selected.entityName !== "N/A" && (
+                        <div className={`ss-status ${selected.entityId && selected.entityLiveId ? "ss-status--ok" : "ss-status--new"}`}>
+                          {selected.entityId && selected.entityLiveId ? (
+                            <><CheckCircle2 size={12} /> {text(language, `Matched to TenderJo publisher #${selected.entityLiveId}`, `مطابقة لجهة تندرجو رقم ${selected.entityLiveId}`)}</>
+                          ) : (
+                            <><AlertCircle size={12} /> {text(language, "Not matched to the TenderJo list — pick one above, or it is saved as pending", "غير مطابقة لقائمة تندرجو — اختر جهة من الأعلى وإلا ستُحفظ كمعلّقة")}</>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className={`edit-field${!selected.adTypeId ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Notice type", "نوع العطاء")}
+                        {!selected.adTypeId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                      </label>
+                      <select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
+                        <option value="0">{text(language, "— Pick a notice type —", "— اختر نوع العطاء —")}</option>
+                        {adTypes.map((n) => (
+                          <option key={n.id} value={String(n.id)}>
+                            {language === "ar" ? `${n.name_ar} — ${n.name_en}` : `${n.name_en} — ${n.name_ar}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="edit-field">
+                      <label>{text(language, "Tender number", "رقم العطاء")}</label>
+                      <input data-field="tenderNumber" type="text" value={selected.tenderNumber} onChange={(e) => updateTender(selected.id, "tenderNumber", e.target.value)} />
+                    </div>
+                    <div className="edit-field">
+                      <label>{text(language, "Tender status", "حالة العطاء")}</label>
+                      <select value={selected.tenderStatus} onChange={(e) => updateTender(selected.id, "tenderStatus", e.target.value)}>
+                        {TENDER_STATUSES.map((s) => (
+                          <option key={s.value} value={s.value}>
+                            {language === "ar" ? `${s.ar} — ${s.en}` : `${s.en} — ${s.ar}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className={`edit-field edit-field-wide${!selected.sourceId ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Source", "المصدر")}
+                        {!selected.sourceId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                      </label>
+                      {sourceField({
+                        dataField: "sourceId",
+                        value: selected.sourceId,
+                        label: selected.sourceName || sourceLabel(selected.sourceId),
+                        region: selected.country || countryCode,
+                        chosen: (id) => updateTender(selected.id, "sourceId", String(id)),
+                      })}
+                    </div>
+                    <div className="edit-field edit-field-wide"><label>{text(language, "Qualifications", "المؤهلات المطلوبة")}</label><textarea value={selected.qualifications ?? ""} onChange={(e) => updateTender(selected.id, "qualifications", e.target.value)} /></div>
+                    <div className="edit-field edit-field-wide"><label>{text(language, "Description (English)", "الوصف (إنجليزي)")}</label><textarea data-field="descriptionEn" value={selected.descriptionEn ?? ""} onChange={(e) => updateTender(selected.id, "descriptionEn", e.target.value)} /></div>
+                    <div className="edit-field edit-field-wide" dir="rtl"><label>الوصف (عربي)</label><textarea data-field="descriptionAr" value={selected.descriptionAr ?? ""} onChange={(e) => updateTender(selected.id, "descriptionAr", e.target.value)} /></div>
+                </div>
+              </div>
+              <div className="tx-col">
+                <div className="modal-fields">
+                    <div className={`edit-field edit-field-wide${!selected.categoryIds.length ? " edit-field-warn" : ""}`}>
+                      <label>
+                        {text(language, "Categories (1–10, first = primary)", "الفئات (١–١٠، الأولى = الأساسية)")}
+                        {!selected.categoryIds.length && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
+                      </label>
+                      <div data-field="categoryIds" tabIndex={-1}>
+                        <CategoryMultiSelect
+                          ids={selected.categoryIds}
+                          onChange={(ids) => setCategoryIds(selected.id, ids)}
+                          language={language}
+                        />
+                      </div>
+                    </div>
+                    <div className="edit-field"><label>{text(language, "Publish date", "تاريخ النشر")}</label><input type="text" value={selected.publishDate} onChange={(e) => updateTender(selected.id, "publishDate", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Deadline", "الموعد النهائي")}</label><input data-field="deadline" type="text" value={selected.deadline} onChange={(e) => updateTender(selected.id, "deadline", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Tender price", "سعر العطاء")}</label><input data-field="tenderPrice" type="text" value={selected.tenderPrice} onChange={(e) => updateTender(selected.id, "tenderPrice", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Bid bond", "كفالة العطاء")}</label><input type="text" value={selected.bidBond ?? ""} onChange={(e) => updateTender(selected.id, "bidBond", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Submission location", "مكان التقديم")}</label><input type="text" value={selected.submissionLocation ?? ""} onChange={(e) => updateTender(selected.id, "submissionLocation", e.target.value)} /></div>
+                    <div className="edit-field"><label>{text(language, "Country", "الدولة")}</label><input type="text" value={selected.country} onChange={(e) => updateTender(selected.id, "country", e.target.value)} /></div>
+                    <div className="edit-field edit-field-wide">
+                      <label>{text(language, "Notes", "ملاحظات")}</label>
+                      <textarea
+                        placeholder={text(language, "Internal notes — status, follow-ups, anything worth flagging for the next person reviewing this tender.", "ملاحظات داخلية — الحالة، المتابعات، أي شيء يستحق الإشارة إليه للمراجع التالي.")}
+                        value={selected.notes ?? ""}
+                        onChange={(e) => updateTender(selected.id, "notes", e.target.value)}
+                      />
+                    </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="tx-col">
+              <div className="modal-fields">
+                    <Field label="tender_id" value={selected.id ? `#${selected.id}` : "—"} />
+                    <Field label="tender_number" value={selected.tenderNumber || "—"} />
+                    <Field wide label="tndr_name_en" value={selected.tndrNameEn || "—"} />
+                    <Field wide label="tndr_name_ar" value={selected.tndrNameAr || "—"} />
+                    {(() => {
+                      const entityMissing = !selected.entityName?.trim();
+                      return (
+                        <div className={`detail-wide${entityMissing ? " detail-field-missing" : ""}`}>
+                          <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                            {columnLabel("issuing_entity")}
+                            {entityMissing && (
+                              <>
+                                <span className="field-warn-badge" style={{ marginLeft: 6 }}><AlertCircle size={10} /> {text(language, "Missing", "مفقود")}</span>
+                                <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
+                                  {text(language, "Mark N/A", "غير مطلوب")}
+                                </button>
+                              </>
+                            )}
+                          </span>
+                          <strong style={{ color: entityMissing ? "#c0723a" : undefined }}>{entityMissing ? "—" : selected.entityName}</strong>
+                        </div>
+                      );
+                    })()}
+                    <Field label="tender_status" value={tenderStatusText(language, selected.tenderStatus)} />
+                    <Field label="notice_type" value={noticeTypeText(language, selected.noticeType, selected.adTypeId)} />
+                    <Field label="publish_date" value={selected.publishDate || "—"} />
+                    <Field label="deadline" value={selected.deadline || "—"} />
+                    <Field label="tender_price" value={selected.tenderPrice || "—"} />
+                    <Field
+                      wide
+                      label="category_id"
+                      value={
+                        selected.categoryIds.length
+                          ? selected.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
+                          : "—"
+                      }
+                    />
+                    <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "—"} />
+                    {selected.sourceUrl && (
+                      <div className="detail-wide">
+                        <span>{columnLabel("source_url")}</span>
+                        <strong>
+                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="field-link">
+                            {selected.sourceUrl.replace(/^https?:\/\//, "")}
+                          </a>
+                        </strong>
+                      </div>
+                    )}
+                    <Field label="country" value={selected.country || "—"} />
+                    <Field label="review_state" value={reviewStateText(language, selected.reviewState)} />
+                    <Field label="bid_bond" value={selected.bidBond || "—"} />
+                    <Field wide label="qualifications" value={selected.qualifications || "—"} />
+                    <Field wide label="submission_location" value={selected.submissionLocation || "—"} />
+                    <Field wide label="description_en" value={selected.descriptionEn || "—"} />
+                    <Field wide label="description_ar" value={selected.descriptionAr || "—"} />
+                    <Field wide label="notes" value={selected.notes || "—"} />
+                    <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
+              </div>
+            </div>
+          )}
+          <div className="tx-col tx-col--files">
+              <div
+                className={`attach-zone${attachDrag ? " attach-zone--over" : ""}`}
+                onDragOver={canWrite ? (e) => { e.preventDefault(); setAttachDrag(true); } : undefined}
+                onDragLeave={canWrite ? () => setAttachDrag(false) : undefined}
+                onDrop={canWrite ? (e) => {
+                  e.preventDefault();
+                  setAttachDrag(false);
+                  if (e.dataTransfer.files.length) uploadAttachments(e.dataTransfer.files);
+                } : undefined}
+              >
+                <div className="attach-zone-head">
+                  <Paperclip size={13} />
+                  <span>{text(language, "Attachments", "المرفقات")}</span>
+                  {canWrite && (
+                    <button type="button" className="attach-add" onClick={() => attachInputRef.current?.click()} disabled={attachBusy}>
+                      {attachBusy ? <Loader size={12} className="spin" /> : <FilePlus2 size={12} />}
+                      {text(language, "Add file", "إضافة ملف")}
+                    </button>
+                  )}
+                  <input
+                    ref={attachInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+                    multiple
+                    hidden
+                    onChange={(e) => { if (e.target.files?.length) uploadAttachments(e.target.files); e.target.value = ""; }}
+                  />
+                </div>
+                {viewItems.length > 0 ? (
+                  <ul className="attach-chips">
+                    {viewItems.map((it) => (
+                      <li key={it.url} className="attach-chip">
+                        {it.kind === "image" ? <ImageIcon size={12} /> : <FileText size={12} />}
+                        <a href={it.url} target="_blank" rel="noreferrer" dir="ltr" title={it.label}>{it.label}</a>
+                        <button
+                          type="button"
+                          className="attach-eye"
+                          onClick={() => openPreview(selected, it.url)}
+                          title={text(language, "Preview", "معاينة")}
+                        >
+                          <Eye size={11} />
+                        </button>
+                        {canWrite && (selected.attachmentUrls ?? []).includes(it.url) && (
+                          <button type="button" onClick={() => removeAttachment(it.url)} title={text(language, "Remove", "إزالة")}>
+                            <X size={11} />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="attach-hint">
+                    {canWrite
+                      ? text(language, "Drop PDF/PNG/JPG files here, or press Ctrl+U", "أفلت ملفات PDF أو PNG أو JPG هنا، أو اضغط Ctrl+U")
+                      : text(language, "No attachments.", "لا مرفقات.")}
+                  </p>
+                )}
+                {attachError && <p className="attach-error">{attachError}</p>}
+              </div>
+              {selected.confidence > 0 && (
+                <div className="confidence">
+                  <span>AI Extraction Confidence</span>
+                  <strong>{selected.confidence}%</strong>
+                </div>
+              )}
+          </div>
+        </div>
+              <div className="modal-action-bar">
+                {editingTenderId === selected.id && (
+                  <button
+                    className="save-compact"
+                    onClick={() => saveTenderEdits(selected.id)}
+                    title={text(language, "Save changes", "حفظ التغييرات")}
+                  >
+                    <Save size={14} /> {text(language, "Save", "حفظ")}
+                  </button>
+                )}
+                {editingTenderId === selected.id &&
+                  !selected.tndrNameAr?.trim() &&
+                  selected.tndrNameEn?.trim() && (
+                    <button
+                      className="save-compact"
+                      onClick={translateToArabic}
+                      disabled={translating}
+                      title={text(language, "Fill Arabic fields from the English text", "تعبئة الحقول العربية من النص الإنجليزي")}
+                    >
+                      <Globe2 size={14} />{" "}
+                      {translating
+                        ? text(language, "Translating…", "جارٍ الترجمة…")
+                        : text(language, "Translate → عربي", "ترجمة ← عربي")}
+                    </button>
+                  )}
+                {canWrite && (() => {
+                  const missing = missingFieldsFor(selected);
+                  const incomplete = missing.length > 0;
+                  return (
+                    <button
+                      className={`publish-button${incomplete ? " publish-button--warn" : ""}`}
+                      onClick={() => (incomplete ? setPublishWarn(true) : approveTender())}
+                      title={
+                        incomplete
+                          ? `${text(language, "Some fields are still empty:", "بعض الحقول فارغة:")} ${missing
+                              .map((f) => text(language, f.en, f.ar))
+                              .join(", ")}`
+                          : text(language, "Publish tender", "نشر العطاء")
+                      }
+                    >
+                      <Send size={15} />
+                      {language === "ar" ? "نشر" : "Publish"}
+                    </button>
+                  );
+                })()}
+              </div>
+      </div>
+    );
+  };
 
   return (
     <div
@@ -1496,7 +1892,9 @@ function App() {
                     </button>
                   </div>
                   {queue.length > 0 && (() => {
-                    const pendingCount = queue.filter((it) => it.status === "pending").length;
+                    const pendingCount = queue.filter((it) => it.status === "pending" && it.selected !== false).length;
+                    const selectedCount = queue.filter((it) => it.selected !== false).length;
+                    const failedSelected = queue.filter((it) => it.status === "failed" && it.selected !== false).length;
                     const doneCount = queue.filter((it) => it.status === "done").length;
                     const failedCount = queue.filter((it) => it.status === "failed").length;
                     const skippedCount = queue.filter((it) => it.status === "skipped").length;
@@ -1504,17 +1902,39 @@ function App() {
                     let pendingSeen = 0;
                     return (
                       <>
+                        <div className="bm-select-bar">
+                          <span>{text(language, `${selectedCount} of ${queue.length} selected`, `${selectedCount} من ${queue.length} محدد`)}</span>
+                          <button type="button" onClick={() => setQueueSelection(() => true)}>{text(language, "All", "الكل")}</button>
+                          <button type="button" onClick={() => setQueueSelection((it) => it.status === "failed")} disabled={!failedCount}>
+                            {text(language, "Failed only", "الفاشلة فقط")}
+                          </button>
+                          <button type="button" onClick={() => setQueueSelection(() => false)}>{text(language, "None", "لا شيء")}</button>
+                          {!queueRunning && selectedCount > 0 && (
+                            <button type="button" className="bm-select-remove" onClick={removeSelectedLinks}>
+                              <Trash2 size={11} /> {text(language, "Remove selected", "حذف المحدد")}
+                            </button>
+                          )}
+                        </div>
                         <ul className="bm-list">
                           {queue.map((it, i) => {
                             const inNextBatch = it.status === "pending" && pendingSeen < nextBatchSize;
                             if (it.status === "pending") pendingSeen++;
+                            // A re-queued failed link keeps its last error until a new result replaces it.
                             const reason =
-                              it.status === "failed" || it.status === "skipped" ? it.note || "" : "";
+                              it.status === "failed" || it.status === "skipped" || it.status === "pending" || it.status === "running" ? it.note || "" : "";
                             return (
                               <li
                                 key={it.url + i}
                                 className={`bm-item bm-${it.status}${it.status === "pending" && !inNextBatch ? " bm-out" : ""}`}
                               >
+                                <input
+                                  type="checkbox"
+                                  className="bm-check"
+                                  checked={it.selected !== false}
+                                  disabled={queueRunning && it.status === "running"}
+                                  onChange={(e) => setQueue((q) => q.map((x, j) => (j === i ? { ...x, selected: e.target.checked } : x)))}
+                                  aria-label={text(language, "Select this link", "تحديد هذا الرابط")}
+                                />
                                 <span className="bm-num">{i + 1}</span>
                                 <span className="bm-status">
                                   {it.status === "running" ? (
@@ -1549,11 +1969,15 @@ function App() {
                                     <Clock size={10} /> {(it.durationMs / 1000).toFixed(1)}s
                                   </span>
                                 )}
-                                <span className="bm-meta" title={reason}>
+                                <span
+                                  className={`bm-meta${reason ? " bm-meta--reason" : ""}`}
+                                  onMouseEnter={reason ? (e) => { const r = e.currentTarget.getBoundingClientRect(); setErrTip({ text: reason, x: r.right, y: r.bottom }); } : undefined}
+                                  onMouseLeave={reason ? () => setErrTip(null) : undefined}
+                                >
                                   {it.status === "done"
                                     ? `+${it.found}`
                                     : reason
-                                      ? reason.length > 26 ? reason.slice(0, 25) + "…" : reason
+                                      ? reason
                                       : it.status === "skipped"
                                         ? text(language, "no new", "لا جديد")
                                         : it.status === "failed"
@@ -1614,12 +2038,22 @@ function App() {
                               className="primary-button"
                               disabled={!sourceId || !pendingCount || !canWrite}
                               title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
-                              onClick={runQueue}
+                              onClick={() => runQueue()}
                             >
                               <Globe2 size={15} />
                               {doneCount + failedCount + skippedCount > 0
                                 ? text(language, `Continue — ${nextBatchSize} more`, `متابعة — ${nextBatchSize} أخرى`)
                                 : text(language, `Run ${nextBatchSize} link${nextBatchSize === 1 ? "" : "s"}`, `تشغيل ${nextBatchSize} رابط`)}
+                            </button>
+                          )}
+                          {!queueRunning && failedCount > 0 && (
+                            <button
+                              className="primary-button bm-rerun"
+                              disabled={!sourceId || !failedSelected || !canWrite}
+                              title={text(language, "Check the ticked failed links again", "إعادة فحص الروابط الفاشلة المحددة")}
+                              onClick={rerunFailed}
+                            >
+                              <RotateCcw size={15} /> {text(language, `Re-run failed (${failedSelected})`, `إعادة تشغيل الفاشلة (${failedSelected})`)}
                             </button>
                           )}
                           {!queueRunning && (
@@ -1863,20 +2297,17 @@ function App() {
                     </tr>
                   </thead>
                   <tbody className="card-table-body">
-                    {tabTenders.map((tender) => (
+                    {tabTenders.map((tender) => {
+                      const open = rowOpen && selected.id === tender.id;
+                      const hasDocs = buildViewItems(tender).length > 0 || !!tender.sourceUrl;
+                      return (
                       <tr
                         key={tender.id}
-                        onClick={() => {
-                          setSelected(tender);
-                          if (canWrite) setEditingTenderId(tender.id); // viewers get the read-only Field view instead
-                          setShowDetailModal(true);
-                        }}
-                        className={
-                          selected.id === tender.id ? "selected-row" : ""
-                        }
+                        id={`tender-row-${tender.id}`}
+                        className={open ? "selected-row tender-row--open" : selected.id === tender.id ? "selected-row" : ""}
                       >
                         <td colSpan={8}>
-                          <div className="tender-card">
+                          <div className="tender-card tender-card--compact" onClick={() => toggleRow(tender)}>
                             <div className="card-topline">
                               {hasRole(role, "admin") && (
                                 <input
@@ -1889,9 +2320,7 @@ function App() {
                                 />
                               )}
                               <strong className="id-cell">#{tender.id || "—"}</strong>
-                              <span
-                                className={`status ${tender.reviewState.toLowerCase()}`}
-                              >
+                              <span className={`status ${tender.reviewState.toLowerCase()}`}>
                                 <i />
                                 {reviewStateText(language, tender.reviewState)}
                               </span>
@@ -1904,57 +2333,40 @@ function App() {
                                 {tender.sourceName || sourceLabel(tender.sourceId) || "—"}
                               </span>
                               <div className="row-actions">
-                                {(() => {
-                                  const primaryDoc = tender.imageUrl || tender.attachment || tender.attachmentUrls?.[0] || "";
-                                  // distinct documents: the source file may also be listed in attachmentUrls
-                                  const docCount = new Set(
-                                    [tender.attachment, ...(tender.attachmentUrls ?? [])].filter(Boolean),
-                                  ).size;
-                                  return (
-                                    <>
-                                      {tender.sourceUrl && (
-                                        <button
-                                          className="row-action row-action--icon"
-                                          aria-label={text(language, "View source link", "عرض رابط المصدر")}
-                                          title={text(language, "View source link", "عرض رابط المصدر")}
-                                          onClick={(event) => {
-                                            event.stopPropagation();
-                                            window.open(tender.sourceUrl, "_blank", "noopener");
-                                          }}
-                                        >
-                                          <Globe2 size={15} />
-                                        </button>
-                                      )}
-                                      {primaryDoc && (
-                                        <button
-                                          className="row-action row-action--icon"
-                                          aria-label={text(language, "View document", "عرض المستند")}
-                                          title={text(language, "View document", "عرض المستند")}
-                                          onClick={(event) => {
-                                            event.stopPropagation();
-                                            window.open(primaryDoc, "_blank", "noopener");
-                                          }}
-                                        >
-                                          <FileText size={15} />
-                                          {docCount > 1 && <span className="row-action-badge">{docCount}</span>}
-                                        </button>
-                                      )}
-                                    </>
-                                  );
-                                })()}
+                                {tender.sourceUrl && (
+                                  <button
+                                    className="row-action row-action--icon"
+                                    aria-label={text(language, "View source link", "عرض رابط المصدر")}
+                                    title={text(language, "View source link", "عرض رابط المصدر")}
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      window.open(tender.sourceUrl, "_blank", "noopener");
+                                    }}
+                                  >
+                                    <Globe2 size={15} />
+                                  </button>
+                                )}
+                                {hasDocs && (
+                                  <button
+                                    className="row-action"
+                                    aria-label={text(language, "Preview image / PDF", "معاينة الصورة / PDF")}
+                                    title={text(language, "Preview image / PDF", "معاينة الصورة / PDF")}
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      openPreview(tender);
+                                    }}
+                                  >
+                                    <Eye size={15} />
+                                    <span>{text(language, "Preview", "معاينة")}</span>
+                                  </button>
+                                )}
                                 <button
                                   className="row-action"
-                                  aria-label={text(language, "View tender in edit mode", "عرض العطاء وتعديله")}
-                                  title={text(language, "View tender in edit mode", "عرض العطاء وتعديله")}
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    setSelected(tender);
-                                    if (canWrite) setEditingTenderId(tender.id);
-                                    setShowDetailModal(true);
-                                  }}
+                                  aria-expanded={open}
+                                  title={text(language, "Review tender", "مراجعة العطاء")}
                                 >
-                                  <Edit3 size={17} />
-                                  <span>{text(language, "Review tender", "مراجعة العطاء")}</span>
+                                  {open ? <ChevronUp size={16} /> : <Edit3 size={16} />}
+                                  <span>{open ? text(language, "Collapse", "طي") : text(language, "Review tender", "مراجعة العطاء")}</span>
                                 </button>
                               </div>
                             </div>
@@ -1969,43 +2381,18 @@ function App() {
                               </div>
                             </div>
                             <div className="card-fields">
-                              <Field
-                                label="tender_number"
-                                value={tender.tenderNumber || "—"}
-                              />
-                              <Field
-                                label="issuing_entity"
-                                value={tender.entityName || "—"}
-                              />
-                              <Field
-                                label="notice_type"
-                                value={noticeTypeText(language, tender.noticeType, tender.adTypeId)}
-                              />
-                              <Field
-                                label="publish_date"
-                                value={tender.publishDate || "—"}
-                              />
-                              <Field
-                                label="deadline"
-                                value={tender.deadline || "—"}
-                              />
-                              <Field
-                                label="tender_price"
-                                value={tender.tenderPrice || "—"}
-                              />
-                              <Field
-                                label="category_id"
-                                value={
-                                  tender.categoryIds.length
-                                    ? tender.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
-                                    : "—"
-                                }
-                              />
+                              <Field label="tender_number" value={tender.tenderNumber || "—"} />
+                              <Field label="issuing_entity" value={tender.entityName || "—"} />
+                              <Field label="notice_type" value={noticeTypeText(language, tender.noticeType, tender.adTypeId)} />
+                              <Field label="deadline" value={tender.deadline || "—"} />
+                              <Field label="tender_price" value={tender.tenderPrice || "—"} />
                             </div>
                           </div>
+                          {open && renderExpanded()}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
                 {!tabTenders.length && (
@@ -2046,460 +2433,82 @@ function App() {
         </div>
       )}
 
-      {/* Tender Detail Modal — clicking the backdrop does NOT close it;
-          use the X button (or the nav arrows) to leave. */}
-      {showDetailModal && (
-        <div className="modal-backdrop">
-          {/* Prev arrow */}
-          {tabTenders.findIndex((t) => t.id === selected.id) > 0 && (
-            <button
-              className="modal-nav-arrow modal-nav-prev"
-              onClick={(e) => {
-                e.stopPropagation();
-                const idx = tabTenders.findIndex((t) => t.id === selected.id);
-                const prev = tabTenders[idx - 1];
-                if (prev) { setSelected(prev); setEditingTenderId(prev.id); }
-              }}
-              title={text(language, "Previous tender", "العطاء السابق")}
-            >
-              <ArrowLeft size={22} />
-            </button>
-          )}
-          {/* Next arrow */}
-          {tabTenders.findIndex((t) => t.id === selected.id) < tabTenders.length - 1 && (
-            <button
-              className="modal-nav-arrow modal-nav-next"
-              onClick={(e) => {
-                e.stopPropagation();
-                const idx = tabTenders.findIndex((t) => t.id === selected.id);
-                const next = tabTenders[idx + 1];
-                if (next) { setSelected(next); setEditingTenderId(next.id); }
-              }}
-              title={text(language, "Next tender", "العطاء التالي")}
-            >
-              <ArrowRight size={22} />
-            </button>
-          )}
-          <div className="detail-modal" onClick={(e) => e.stopPropagation()}>
-            <button
-              className="close-button"
-              onClick={() => setShowDetailModal(false)}
-            >
-              <X size={19} />
-            </button>
-
-            {(() => {
-              const imgSrc = isImageSrc(selected.imageUrl) ? selected.imageUrl! : "";
-              const docLinks = Array.from(
-                new Set(
-                  [
-                    ...(selected.attachmentUrls ?? []),
-                    selected.attachment,
-                    isImageSrc(selected.imageUrl) ? undefined : selected.imageUrl,
-                  ].filter((u): u is string => !!u && u !== imgSrc),
-                ),
-              );
-              type ViewKind = "image" | "pdf" | "other";
-              const viewItems: { url: string; kind: ViewKind; label: string }[] = [];
-              if (imgSrc) viewItems.push({ url: imgSrc, kind: "image", label: text(language, "Source image", "الصورة المصدر") });
-              docLinks.forEach((u, i) => {
-                viewItems.push({
-                  url: u,
-                  kind: /\.pdf(\?|#|$)/i.test(u) ? "pdf" : "other",
-                  label: u.startsWith("/data/")
-                    ? u.split("/").pop() || text(language, "Attached file", "ملف مرفق")
-                    : `${text(language, "Spec document", "وثيقة المواصفات")}${docLinks.length > 1 ? " " + (i + 1) : ""}`,
-                });
-              });
-              const active = viewItems[Math.min(viewActiveIndex, Math.max(0, viewItems.length - 1))];
-              const hasToolbar = viewItems.length > 0 || !!selected.sourceUrl;
-
-              return (
-                <div className={`modal-image ${hasToolbar ? "has-viewer" : ""}`}>
-                  {hasToolbar && (
-                    <div className="viewer-toolbar" onClick={(e) => e.stopPropagation()}>
-                      <div className="viewer-quicklinks">
-                        {active && (
-                          <a href={active.url} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open in a new tab", "فتح في تبويب جديد")}>
-                            <Download size={13} /> {text(language, "Open document", "فتح المستند")}
-                          </a>
-                        )}
-                        {selected.sourceUrl && (
-                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open the source page", "فتح صفحة المصدر")}>
-                            <Globe2 size={13} /> {text(language, "Source page", "صفحة المصدر")}
-                          </a>
-                        )}
-                      </div>
-                      {viewItems.length > 1 && (
-                        <select
-                          className="viewer-select"
-                          value={viewItems.indexOf(active)}
-                          onChange={(e) => setViewActiveIndex(Number(e.target.value))}
-                        >
-                          {viewItems.map((item, i) => (
-                            <option key={item.url} value={i}>{item.label}</option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-                  )}
-                  <div
-                    className={`viewer-stage ${active?.kind === "image" ? "clickable" : ""}`}
-                    onClick={() => active?.kind === "image" && setFullScreenImage(active.url)}
-                    role={active?.kind === "image" ? "button" : undefined}
-                    tabIndex={active?.kind === "image" ? 0 : -1}
-                    title={active?.kind === "image" ? "View full image" : undefined}
-                    onKeyDown={(event) => {
-                      if (active?.kind === "image" && (event.key === "Enter" || event.key === " ")) setFullScreenImage(active.url);
-                    }}
-                  >
-                    {!active ? (
-                      <FileImage size={42} aria-label="No source image" />
-                    ) : active.kind === "image" ? (
-                      <>
-                        <img src={active.url} alt="Tender source" />
-                        <span className="image-watermark">{brandName}</span>
-                        <span className="image-view-hint">{text(language, "Click to view full image", "اضغط لعرض الصورة كاملة")}</span>
-                      </>
-                    ) : active.kind === "pdf" ? (
-                      <iframe
-                        className="modal-pdf-frame"
-                        src={active.url}
-                        title={text(language, "Attached document", "المستند المرفق")}
-                      />
-                    ) : (
-                      <div className="viewer-unsupported">
-                        <FileText size={30} />
-                        <span>{text(language, "No inline preview for this file — open it above.", "لا تتوفر معاينة لهذا الملف — افتحه من الأعلى.")}</span>
-                      </div>
+      {/* Image / PDF preview — the old document viewer, now opened on demand from a row. */}
+      {previewTender && (() => {
+        const pt = previewTender;
+        const viewItems = buildViewItems(pt);
+        const active = viewItems[Math.min(viewActiveIndex, Math.max(0, viewItems.length - 1))];
+        return (
+          <div className="modal-backdrop" onClick={() => setPreviewTender(null)}>
+            <div className="detail-modal preview-only" onClick={(e) => e.stopPropagation()}>
+              <button className="close-button" onClick={() => setPreviewTender(null)}>
+                <X size={19} />
+              </button>
+              <div className="modal-image has-viewer">
+                <div className="viewer-toolbar" onClick={(e) => e.stopPropagation()}>
+                  <div className="viewer-quicklinks">
+                    {active && (
+                      <a href={active.url} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open in a new tab", "فتح في تبويب جديد")}>
+                        <Download size={13} /> {text(language, "Open document", "فتح المستند")}
+                      </a>
+                    )}
+                    {pt.sourceUrl && (
+                      <a href={pt.sourceUrl} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open the source page", "فتح صفحة المصدر")}>
+                        <Globe2 size={13} /> {text(language, "Source page", "صفحة المصدر")}
+                      </a>
                     )}
                   </div>
+                  {viewItems.length > 1 && (
+                    <select
+                      className="viewer-select"
+                      value={viewItems.indexOf(active)}
+                      onChange={(e) => setViewActiveIndex(Number(e.target.value))}
+                    >
+                      {viewItems.map((item, i) => (
+                        <option key={item.url} value={i}>{item.label}</option>
+                      ))}
+                    </select>
+                  )}
                 </div>
-              );
-            })()}
-
-            <div className="modal-content">
-              <div className="modal-header">
-                <div className="bilingual-title">
-                  <h2>{selected.tndrNameEn || text(language, "Untitled tender", "عطاء بدون عنوان")}</h2>
-                  <p dir="rtl" style={{ fontFamily: "'Cairo', sans-serif" }}>{selected.tndrNameAr || "لا يوجد عنوان عربي"}</p>
-                </div>
-                {editingTenderId !== selected.id && canWrite && (
-                  <button
-                    className="edit-button"
-                    onClick={() => setEditingTenderId(selected.id)}
-                  >
-                    <Edit2 size={16} /> {text(language, "Edit", "تعديل")}
-                  </button>
-                )}
-              </div>
-
-              <div className="modal-fields">
-                {editingTenderId === selected.id ? (
-                  <>
-                    <div className="edit-field">
-                      <label>{text(language, "Tender number", "رقم العطاء")}</label>
-                      <input data-field="tenderNumber" type="text" value={selected.tenderNumber} onChange={(e) => updateTender(selected.id, "tenderNumber", e.target.value)} />
+                <div
+                  className={`viewer-stage ${active?.kind === "image" ? "clickable" : ""}`}
+                  onClick={() => active?.kind === "image" && setFullScreenImage(active.url)}
+                  role={active?.kind === "image" ? "button" : undefined}
+                  tabIndex={active?.kind === "image" ? 0 : -1}
+                  title={active?.kind === "image" ? "View full image" : undefined}
+                  onKeyDown={(event) => {
+                    if (active?.kind === "image" && (event.key === "Enter" || event.key === " ")) setFullScreenImage(active.url);
+                  }}
+                >
+                  {!active ? (
+                    <div className="viewer-unsupported">
+                      <FileImage size={42} aria-label="No source image" />
+                      <span>{text(language, "No image or document attached to this tender.", "لا توجد صورة أو مستند مرفق بهذا العطاء.")}</span>
                     </div>
-                    <div className="edit-field">
-                      <label>{text(language, "Tender status", "حالة العطاء")}</label>
-                      <select value={selected.tenderStatus} onChange={(e) => updateTender(selected.id, "tenderStatus", e.target.value)}>
-                        {TENDER_STATUSES.map((s) => (
-                          <option key={s.value} value={s.value}>
-                            {language === "ar" ? `${s.ar} — ${s.en}` : `${s.en} — ${s.ar}`}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className={`edit-field edit-field-wide${!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Tender name (English)", "اسم العطاء (إنجليزي)")}
-                        {!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() && (
-                          <>
-                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
-                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "tndrNameEn", "N/A")}>
-                              {text(language, "Mark N/A", "غير مطلوب")}
-                            </button>
-                          </>
-                        )}
-                      </label>
-                      <textarea className="edit-title" rows={2} data-field="tndrNameEn" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
-                    </div>
-                    <div className="edit-field edit-field-wide" dir="rtl">
-                      <label>اسم العطاء (عربي)</label>
-                      <textarea className="edit-title" rows={2} data-field="tndrNameAr" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
-                    </div>
-                    <div className={`edit-field${!selected.entityName?.trim() ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Issuing entity", "الجهة المصدرة")}
-                        {!selected.entityName?.trim() && (
-                          <>
-                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
-                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
-                              {text(language, "Mark N/A", "غير مطلوب")}
-                            </button>
-                          </>
-                        )}
-                      </label>
-                      <SearchSelect
-                        dataField="entityName"
-                        value={selected.entityId}
-                        label={selected.entityName}
-                        initialQuery={selected.entityId ? "" : selected.entityName === "N/A" ? "" : selected.entityName}
-                        placeholder={text(language, "Search the publisher list…", "ابحث في قائمة الجهات…")}
-                        language={language}
-                        search={searchEntities(selected.country)}
-                        onPick={(it) => {
-                          const r = it.data as EntityRow;
-                          patchTender(selected.id, {
-                            entityId: r.id,
-                            entityName: r.name_ar || r.name_en,
-                            entityLiveId: r.live_id || 0,
-                          });
-                        }}
-                        onNew={(q) => patchTender(selected.id, { entityId: 0, entityName: q, entityLiveId: 0 })}
-                      />
-                      {selected.entityName?.trim() && selected.entityName !== "N/A" && (
-                        <div className={`ss-status ${selected.entityId && selected.entityLiveId ? "ss-status--ok" : "ss-status--new"}`}>
-                          {selected.entityId && selected.entityLiveId ? (
-                            <><CheckCircle2 size={12} /> {text(language, `Matched to TenderJo publisher #${selected.entityLiveId}`, `مطابقة لجهة تندرجو رقم ${selected.entityLiveId}`)}</>
-                          ) : (
-                            <><AlertCircle size={12} /> {text(language, "Not matched to the TenderJo list — pick one above, or it is saved as pending", "غير مطابقة لقائمة تندرجو — اختر جهة من الأعلى وإلا ستُحفظ كمعلّقة")}</>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    <div className={`edit-field${!selected.adTypeId ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Notice type", "نوع العطاء")}
-                        {!selected.adTypeId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
-                      </label>
-                      <select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
-                        <option value="0">{text(language, "— Pick a notice type —", "— اختر نوع العطاء —")}</option>
-                        {adTypes.map((n) => (
-                          <option key={n.id} value={String(n.id)}>
-                            {language === "ar" ? `${n.name_ar} — ${n.name_en}` : `${n.name_en} — ${n.name_ar}`}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="edit-field"><label>{text(language, "Publish date", "تاريخ النشر")}</label><input type="text" value={selected.publishDate} onChange={(e) => updateTender(selected.id, "publishDate", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Deadline", "الموعد النهائي")}</label><input data-field="deadline" type="text" value={selected.deadline} onChange={(e) => updateTender(selected.id, "deadline", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Tender price", "سعر العطاء")}</label><input data-field="tenderPrice" type="text" value={selected.tenderPrice} onChange={(e) => updateTender(selected.id, "tenderPrice", e.target.value)} /></div>
-                    <div className={`edit-field edit-field-wide${!selected.sourceId ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Source", "المصدر")}
-                        {!selected.sourceId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
-                      </label>
-                      {sourceField({
-                        dataField: "sourceId",
-                        value: selected.sourceId,
-                        label: selected.sourceName || sourceLabel(selected.sourceId),
-                        region: selected.country || countryCode,
-                        chosen: (id) => updateTender(selected.id, "sourceId", String(id)),
-                      })}
-                    </div>
-                    <div className="edit-field"><label>{text(language, "Country", "الدولة")}</label><input type="text" value={selected.country} onChange={(e) => updateTender(selected.id, "country", e.target.value)} /></div>
-                    <div className={`edit-field edit-field-wide${!selected.categoryIds.length ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Categories (1–10, first = primary)", "الفئات (١–١٠، الأولى = الأساسية)")}
-                        {!selected.categoryIds.length && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
-                      </label>
-                      <div data-field="categoryIds" tabIndex={-1}>
-                        <CategoryMultiSelect
-                          ids={selected.categoryIds}
-                          onChange={(ids) => setCategoryIds(selected.id, ids)}
-                          language={language}
-                        />
-                      </div>
-                    </div>
-                    <div className="edit-field"><label>{text(language, "Bid bond", "كفالة العطاء")}</label><input type="text" value={selected.bidBond ?? ""} onChange={(e) => updateTender(selected.id, "bidBond", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Submission location", "مكان التقديم")}</label><input type="text" value={selected.submissionLocation ?? ""} onChange={(e) => updateTender(selected.id, "submissionLocation", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide"><label>{text(language, "Qualifications", "المؤهلات المطلوبة")}</label><textarea value={selected.qualifications ?? ""} onChange={(e) => updateTender(selected.id, "qualifications", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide"><label>{text(language, "Description (English)", "الوصف (إنجليزي)")}</label><textarea data-field="descriptionEn" value={selected.descriptionEn ?? ""} onChange={(e) => updateTender(selected.id, "descriptionEn", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide" dir="rtl"><label>الوصف (عربي)</label><textarea data-field="descriptionAr" value={selected.descriptionAr ?? ""} onChange={(e) => updateTender(selected.id, "descriptionAr", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide">
-                      <label>{text(language, "Notes", "ملاحظات")}</label>
-                      <textarea
-                        placeholder={text(language, "Internal notes — status, follow-ups, anything worth flagging for the next person reviewing this tender.", "ملاحظات داخلية — الحالة، المتابعات، أي شيء يستحق الإشارة إليه للمراجع التالي.")}
-                        value={selected.notes ?? ""}
-                        onChange={(e) => updateTender(selected.id, "notes", e.target.value)}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <Field label="tender_id" value={selected.id ? `#${selected.id}` : "—"} />
-                    <Field label="tender_number" value={selected.tenderNumber || "—"} />
-                    <Field wide label="tndr_name_en" value={selected.tndrNameEn || "—"} />
-                    <Field wide label="tndr_name_ar" value={selected.tndrNameAr || "—"} />
-                    {(() => {
-                      const entityMissing = !selected.entityName?.trim();
-                      return (
-                        <div className={`detail-wide${entityMissing ? " detail-field-missing" : ""}`}>
-                          <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                            {columnLabel("issuing_entity")}
-                            {entityMissing && (
-                              <>
-                                <span className="field-warn-badge" style={{ marginLeft: 6 }}><AlertCircle size={10} /> {text(language, "Missing", "مفقود")}</span>
-                                <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
-                                  {text(language, "Mark N/A", "غير مطلوب")}
-                                </button>
-                              </>
-                            )}
-                          </span>
-                          <strong style={{ color: entityMissing ? "#c0723a" : undefined }}>{entityMissing ? "—" : selected.entityName}</strong>
-                        </div>
-                      );
-                    })()}
-                    <Field label="tender_status" value={tenderStatusText(language, selected.tenderStatus)} />
-                    <Field label="notice_type" value={noticeTypeText(language, selected.noticeType, selected.adTypeId)} />
-                    <Field label="publish_date" value={selected.publishDate || "—"} />
-                    <Field label="deadline" value={selected.deadline || "—"} />
-                    <Field label="tender_price" value={selected.tenderPrice || "—"} />
-                    <Field
-                      wide
-                      label="category_id"
-                      value={
-                        selected.categoryIds.length
-                          ? selected.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
-                          : "—"
-                      }
+                  ) : active.kind === "image" ? (
+                    <>
+                      <img src={active.url} alt="Tender source" />
+                      <span className="image-watermark">{brandName}</span>
+                      <span className="image-view-hint">{text(language, "Click to view full image", "اضغط لعرض الصورة كاملة")}</span>
+                    </>
+                  ) : active.kind === "pdf" ? (
+                    <iframe
+                      className="modal-pdf-frame"
+                      src={active.url}
+                      title={text(language, "Attached document", "المستند المرفق")}
                     />
-                    <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "—"} />
-                    {selected.sourceUrl && (
-                      <div className="detail-wide">
-                        <span>{columnLabel("source_url")}</span>
-                        <strong>
-                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="field-link">
-                            {selected.sourceUrl.replace(/^https?:\/\//, "")}
-                          </a>
-                        </strong>
-                      </div>
-                    )}
-                    <Field label="country" value={selected.country || "—"} />
-                    <Field label="review_state" value={reviewStateText(language, selected.reviewState)} />
-                    <Field label="bid_bond" value={selected.bidBond || "—"} />
-                    <Field wide label="qualifications" value={selected.qualifications || "—"} />
-                    <Field wide label="submission_location" value={selected.submissionLocation || "—"} />
-                    <Field wide label="description_en" value={selected.descriptionEn || "—"} />
-                    <Field wide label="description_ar" value={selected.descriptionAr || "—"} />
-                    <Field wide label="notes" value={selected.notes || "—"} />
-                    <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
-                  </>
-                )}
-              </div>
-
-              {/* Supplementary attachments — separate from the auto-extracted
-                  source image/doc above. Drag files in, or Ctrl+U. Viewers see
-                  the existing chips (read-only) but can't add/remove. */}
-              <div
-                className={`attach-zone${attachDrag ? " attach-zone--over" : ""}`}
-                onDragOver={canWrite ? (e) => { e.preventDefault(); setAttachDrag(true); } : undefined}
-                onDragLeave={canWrite ? () => setAttachDrag(false) : undefined}
-                onDrop={canWrite ? (e) => {
-                  e.preventDefault();
-                  setAttachDrag(false);
-                  if (e.dataTransfer.files.length) uploadAttachments(e.dataTransfer.files);
-                } : undefined}
-              >
-                <div className="attach-zone-head">
-                  <Paperclip size={13} />
-                  <span>{text(language, "Attachments", "المرفقات")}</span>
-                  {canWrite && (
-                    <button type="button" className="attach-add" onClick={() => attachInputRef.current?.click()} disabled={attachBusy}>
-                      {attachBusy ? <Loader size={12} className="spin" /> : <FilePlus2 size={12} />}
-                      {text(language, "Add file", "إضافة ملف")}
-                    </button>
+                  ) : (
+                    <div className="viewer-unsupported">
+                      <FileText size={30} />
+                      <span>{text(language, "No inline preview for this file — open it above.", "لا تتوفر معاينة لهذا الملف — افتحه من الأعلى.")}</span>
+                    </div>
                   )}
-                  <input
-                    ref={attachInputRef}
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
-                    multiple
-                    hidden
-                    onChange={(e) => { if (e.target.files?.length) uploadAttachments(e.target.files); e.target.value = ""; }}
-                  />
                 </div>
-                {(selected.attachmentUrls ?? []).length > 0 ? (
-                  <ul className="attach-chips">
-                    {(selected.attachmentUrls ?? []).map((u) => (
-                      <li key={u} className="attach-chip">
-                        <a href={u} target="_blank" rel="noreferrer" dir="ltr">{u.split("/").pop()}</a>
-                        {canWrite && (
-                          <button type="button" onClick={() => removeAttachment(u)} title={text(language, "Remove", "إزالة")}>
-                            <X size={11} />
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="attach-hint">
-                    {canWrite
-                      ? text(language, "Drop PDF/PNG/JPG files here, or press Ctrl+U", "أفلت ملفات PDF أو PNG أو JPG هنا، أو اضغط Ctrl+U")
-                      : text(language, "No attachments.", "لا مرفقات.")}
-                  </p>
-                )}
-                {attachError && <p className="attach-error">{attachError}</p>}
-              </div>
-
-              {selected.confidence > 0 && (
-                <div className="confidence">
-                  <span>AI Extraction Confidence</span>
-                  <strong>{selected.confidence}%</strong>
-                </div>
-              )}
-              <div className="modal-action-bar">
-                {editingTenderId === selected.id && (
-                  <button
-                    className="save-compact"
-                    onClick={() => saveTenderEdits(selected.id)}
-                    title={text(language, "Save changes", "حفظ التغييرات")}
-                  >
-                    <Save size={14} /> {text(language, "Save", "حفظ")}
-                  </button>
-                )}
-                {editingTenderId === selected.id &&
-                  !selected.tndrNameAr?.trim() &&
-                  selected.tndrNameEn?.trim() && (
-                    <button
-                      className="save-compact"
-                      onClick={translateToArabic}
-                      disabled={translating}
-                      title={text(language, "Fill Arabic fields from the English text", "تعبئة الحقول العربية من النص الإنجليزي")}
-                    >
-                      <Globe2 size={14} />{" "}
-                      {translating
-                        ? text(language, "Translating…", "جارٍ الترجمة…")
-                        : text(language, "Translate → عربي", "ترجمة ← عربي")}
-                    </button>
-                  )}
-                {canWrite && (() => {
-                  const missing = missingFieldsFor(selected);
-                  const incomplete = missing.length > 0;
-                  return (
-                    <button
-                      className={`publish-button${incomplete ? " publish-button--warn" : ""}`}
-                      onClick={() => (incomplete ? setPublishWarn(true) : approveTender())}
-                      title={
-                        incomplete
-                          ? `${text(language, "Some fields are still empty:", "بعض الحقول فارغة:")} ${missing
-                              .map((f) => text(language, f.en, f.ar))
-                              .join(", ")}`
-                          : text(language, "Publish tender", "نشر العطاء")
-                      }
-                    >
-                      <Send size={15} />
-                      {language === "ar" ? "نشر" : "Publish"}
-                    </button>
-                  );
-                })()}
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
       {publishWarn && (() => {
         const missing = missingFieldsFor(selected);
         return (
@@ -2842,7 +2851,7 @@ function App() {
                   if (target) {
                     setSelected(target);
                     setEditingTenderId(target.id);
-                    setShowDetailModal(true);
+                    setRowOpen(true);
                   }
                 }}
               >
@@ -2857,6 +2866,9 @@ function App() {
             </div>
           </div>
         </div>
+      )}
+      {errTip && (
+        <div className="bm-tip" style={{ left: Math.min(errTip.x, window.innerWidth - 16), top: errTip.y + 6 }}>{errTip.text}</div>
       )}
       {fullScreenImage && (
         <div
