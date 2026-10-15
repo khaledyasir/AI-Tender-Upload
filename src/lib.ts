@@ -1,6 +1,15 @@
 /* Types, reference data and pure helpers shared across the UI.
    No React, no component state — safe to import anywhere. */
 
+/** Two-letter avatar text: first letters of the first two words of the name (or its first two characters). */
+export const initials = (name: string) => {
+  const base = (name || "").split("@")[0].trim();
+  const words = base.split(/[\s._-]+/).filter(Boolean);
+  const chars = (w: string) => Array.from(w);
+  const two = words.length >= 2 ? chars(words[0])[0] + chars(words[1])[0] : chars(words[0] || "?").slice(0, 2).join("");
+  return two.toUpperCase();
+};
+
 export type Country = { code: string; name: string; arabicName: string; flag: string };
 export type Category = { id: number; name: string; arabicName: string; count: number };
 export type ReviewState = "Review" | "Approved";

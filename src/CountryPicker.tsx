@@ -49,7 +49,7 @@ export function CountryPicker({
           onError={(e) => { e.currentTarget.src = "/flags/global.svg"; }}
           alt=""
         />
-        <strong>{selected.name}</strong>
+        <strong>{language === "ar" ? selected.arabicName : selected.name}</strong>
         <span className="country-abbr">{selected.code}</span>
         <span className="country-language">{language === "en" ? "ENGLISH" : "العربية"}</span>
         <ChevronDown size={16} />

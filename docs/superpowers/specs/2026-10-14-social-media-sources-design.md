@@ -52,7 +52,7 @@ Errors surface as ordinary failed links, so they appear in the bookmark queue's 
 ### 3. Storage & config
 
 - `.env`: `SOCIAL_SESSION_KEY` (32-byte hex). Without it the credentials feature is disabled (A: detect-and-fail still works).
-- `data/social/<platform>.json.enc` — AES-256-GCM of `{ username, password, storageState, status, lastLoginAt, lastError }`. Directory is git-ignored.
+- `.social/<platform>.enc` (outside `data/`, which the API serves statically) — AES-256-GCM of `{ username, password, storageState, status, lastLoginAt, lastError }`. The directory is git-ignored (`SOCIAL_DIR` overrides it).
 - Passwords are never returned by any endpoint.
 
 ### 4. API (admin role)

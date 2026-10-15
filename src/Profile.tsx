@@ -1,8 +1,9 @@
 import { ChangeEvent, FormEvent, useRef, useState } from "react";
 import { AlertCircle, Camera, CheckCircle2, KeyRound, LogOut, ShieldCheck, Trash2 } from "lucide-react";
-import { Country, text } from "./lib";
+import { Country, text, initials } from "./lib";
 import { readAvatarFile, getRole, hasRole } from "./auth";
 import { SourcesAdmin } from "./SourcesAdmin";
+import { SocialAccounts } from "./SocialAccounts";
 import { LogsAdmin } from "./LogsAdmin";
 import { clearDrafts } from "./drafts";
 
@@ -23,7 +24,7 @@ export function Profile({
   onSignOut: () => void;
   onSourcesChanged: () => void;
 }) {
-  const initial = (username || "?").trim().charAt(0).toUpperCase();
+  const initial = initials(username);
   const fileRef = useRef<HTMLInputElement>(null);
   const [cacheMsg, setCacheMsg] = useState("");
 
@@ -191,6 +192,7 @@ export function Profile({
 
       {/* Admin only here for UX; the server enforces it on /api/sources/import. */}
       {hasRole(getRole(), "admin") && <SourcesAdmin language={language} onChanged={onSourcesChanged} />}
+      {hasRole(getRole(), "admin") && <SocialAccounts language={language} />}
       {hasRole(getRole(), "admin") && <LogsAdmin language={language} />}
 
       <section className="table-panel">

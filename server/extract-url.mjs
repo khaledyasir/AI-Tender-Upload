@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { assertFetchableUrl, safeGet, startEgressProxy, isInsecureHost } from './lib/safe-net.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { promptLists } from './lib/matching.mjs';
+import { socialPlatform, collectSocial, ensureSession } from './lib/social.mjs';
 
 // SSRF defences live in lib/safe-net.mjs (DNS-pinned lookups + the browser's egress proxy).
 export { assertFetchableUrl };
@@ -488,7 +489,9 @@ async function applySearchFilters(page, sinceDate, log) {
 }
 
 /** Render one URL. Returns { text, links, anchors, docLinks, finalUrl }. Throws on nav failure. */
-async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate } = {}) {
+// A hardened browser context: ordinary Arabic-locale desktop Chrome, SSRF-guarded routing, and
+// (optionally) a saved login session. Shared by page renders and the social-media login flow.
+async function newContext(url, storageState = null) {
   const browser = await getBrowser();
   // Look like an ordinary Arabic-locale desktop Chrome in Amman, not an automation
   // default (no viewport / timezone / language is itself a bot signal).
@@ -499,6 +502,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     viewport: { width: 1366, height: 768 },
     ignoreHTTPSErrors: isInsecureHost(url), // verified unless the operator listed this host in TLS_INSECURE_HOSTS
     extraHTTPHeaders: { 'Accept-Language': 'ar,en-US;q=0.8,en;q=0.6' },
+    ...(storageState ? { storageState } : {}),
   });
   await context.addInitScript(() => {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -518,6 +522,11 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     if (!hostOk.has(host)) hostOk.set(host, assertFetchableUrl(u).then(() => true, () => false));
     return (await hostOk.get(host)) ? route.continue() : route.abort('blockedbyclient');
   });
+  return context;
+}
+
+async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate } = {}) {
+  const context = await newContext(url);
   const page = await context.newPage();
   try {
     // 'domcontentloaded' + a fixed settle beats 'networkidle', which many gov
@@ -852,6 +861,77 @@ async function extractFromImages(anthropic, model, page, refs, log, maxImages = 
   return rows;
 }
 
+const socialDeps = ({ anthropic, model, refs, log }) => ({
+  log,
+  newContext,
+  llmExtract: (text, finalUrl, blocks) => llmExtract(anthropic, model, { text, finalUrl, docLinks: [] }, refs, blocks),
+  // Download a post's images (CDN links are signed + public) and wrap them as Claude image blocks.
+  imageBlocks: async (images) => {
+    const out = [];
+    for (const img of images) {
+      try {
+        const f = await downloadFile(img.src, { maxBytes: 5 * 1024 * 1024 });
+        if (!f.mime.startsWith('image/') || f.buf.length < 15000) continue; // icon / sprite
+        out.push({ src: img.src, block: { type: 'image', source: { type: 'base64', media_type: f.mime, data: f.buf.toString('base64') } } });
+      } catch (err) {
+        log?.('WARN', `image ${img.src.slice(0, 80)} skipped: ${String(err?.message || err).split('\n')[0]}`);
+      }
+    }
+    return out;
+  },
+});
+
+/** Facebook / Instagram link (a post, or a page/profile): collect posts, then the usual junk/dedupe/date pass. */
+async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender }) {
+  log('INFO', `social link (${platform})`);
+  const { rows, errors } = await collectSocial(url, platform, socialDeps({ anthropic, model, refs, log }));
+  if (errors.length) return { tenders: [], errors };
+
+  const byKey = new Map();
+  let junk = 0;
+  for (const { d, sourceUrl, docLinks, imgs = [] } of rows) {
+    if (isJunkRow(d)) { junk++; continue; }
+    const key = dedupeKey(d);
+    if (!key) continue;
+    const row = toTender(d, { sourceUrl, docLinks: [...imgs, ...docLinks], fallbackCountry });
+    const prev = byKey.get(key);
+    if (!prev) { byKey.set(key, row); continue; }
+    for (const [k, v] of Object.entries(row)) {
+      if ((prev[k] === '' || prev[k] == null || (Array.isArray(prev[k]) && !prev[k].length)) && v) prev[k] = v;
+    }
+    prev.confidence = Math.max(prev.confidence, row.confidence);
+  }
+  let tenders = [...byKey.values()];
+  let note;
+
+  const cutoff = sinceDate ? Date.parse(sinceDate) : NaN;
+  const cutoffEnd = untilDate ? Date.parse(untilDate) : NaN;
+  if (!Number.isNaN(cutoff) || !Number.isNaN(cutoffEnd)) {
+    const kept = [];
+    let older = 0;
+    let undated = 0;
+    for (const t of tenders) {
+      const v = dateVerdict(t, cutoff, cutoffEnd);
+      if (v === 'older' || v === 'newer') { older++; continue; }
+      if (v === 'undated') undated++;
+      kept.push(t);
+    }
+    tenders = kept;
+    const range = `${sinceDate || '…'} → ${untilDate || '…'}`;
+    if (!kept.length && older) return { tenders: [], errors: [], skipped: true, message: `Nothing published in ${range} — ${older} post(s) are outside it.` };
+    if (older || undated) note = `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`;
+  }
+  if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender post(s) skipped`;
+  if (!tenders.length) return { tenders: [], errors: [{ url, error: 'No tender found in this post / page (it may not be a tender, or the images were unreadable).' }] };
+  log('OK', `social result: ${tenders.length} tender(s)${note ? ` — ${note}` : ''}`);
+  return { tenders, errors: [], note };
+}
+
+/** Admin "Test login": sign the saved account in now and report the resulting status. */
+export async function testSocialLogin(platform, log = () => {}) {
+  return ensureSession(platform, { log, newContext }, { force: true });
+}
+
 /**
  * Extract every tender reachable from `url`.
  * `anthropic` is the shared SDK client from server/index.mjs.
@@ -894,6 +974,16 @@ export async function extractTenderFromUrl(
   log('INFO', `── ${url}${isFallback ? ' [fallback]' : ''}${sinceDate || untilDate ? ` · dates ${sinceDate || '…'} → ${untilDate || '…'}` : ' · NO date filter'}`);
   const errors = [];
   let root;
+  const platform = socialPlatform(url);
+  if (platform) {
+    try {
+      await assertFetchableUrl(url);
+      return await extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender });
+    } catch (err) {
+      log('ERROR', `social extraction failed: ${String(err?.message || err).split('\n')[0]}`);
+      return { tenders: [], errors: [{ url, error: categorizeError(err) }] };
+    }
+  }
   try {
     await assertFetchableUrl(url);
     // The landing page may be a lazy-loading, non-date-sorted results grid

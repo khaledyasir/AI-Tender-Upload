@@ -29,3 +29,7 @@ Thumbs.db
 .claude-flow/
 .vscode/
 logs/
+
+# saved Facebook/Instagram sessions (encrypted, but still never commit)
+.social/
+

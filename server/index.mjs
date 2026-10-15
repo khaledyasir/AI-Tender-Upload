@@ -7,7 +7,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { extractTenderFromUrl } from './extract-url.mjs';
+import { extractTenderFromUrl, testSocialLogin } from './extract-url.mjs';
+import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
 import { logUsage } from './lib/usage.mjs';
@@ -618,6 +619,43 @@ app.post('/api/run-logs/summary', requireRole('editor'), (req, res) => {
   const { runId, summary } = req.body || {};
   if (typeof runId !== 'string' || !runId || !summary || typeof summary !== 'object') return res.status(400).json({ error: 'expected { runId, summary }' });
   res.json({ name: saveRunSummary(runId, summary) });
+});
+
+// Facebook / Instagram accounts used to get past login walls (admin only). Passwords are
+// write-only: no route ever returns them. See server/lib/social.mjs.
+const socialPlatformOr404 = (req, res) => {
+  const p = String(req.params.platform || '').toLowerCase();
+  if (!SOCIAL_PLATFORMS[p]) { res.status(404).json({ error: 'unknown platform' }); return null; }
+  return p;
+};
+app.get('/api/social', requireRole('admin'), (req, res) => res.json(socialStatus()));
+app.put('/api/social/:platform', requireRole('admin'), (req, res) => {
+  const p = socialPlatformOr404(req, res);
+  if (!p) return;
+  if (!socialKeyConfigured()) return res.status(400).json({ error: 'Set SOCIAL_SESSION_KEY in .env first (64 hex characters) and restart the server.' });
+  try {
+    setSocialCredentials(p, req.body?.username, req.body?.password);
+    res.json(socialStatus());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+app.post('/api/social/:platform/test', requireRole('admin'), async (req, res) => {
+  const p = socialPlatformOr404(req, res);
+  if (!p) return;
+  try {
+    const status = await testSocialLogin(p, (lvl, msg) => console.log(`[social:${p}] ${lvl} ${msg}`));
+    res.json({ status, ...socialStatus() });
+  } catch (err) {
+    console.error('[social] test login failed:', err);
+    res.status(500).json({ error: 'Login test failed — see the server log.' });
+  }
+});
+app.delete('/api/social/:platform', requireRole('admin'), (req, res) => {
+  const p = socialPlatformOr404(req, res);
+  if (!p) return;
+  deleteSocialAccount(p);
+  res.json(socialStatus());
 });
 
 app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {

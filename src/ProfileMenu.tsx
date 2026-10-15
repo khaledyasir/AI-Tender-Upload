@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, LogOut, User, Gauge, Users as UsersIcon } from "lucide-react";
-import { text } from "./lib";
+import { text, initials } from "./lib";
 import { Role, hasRole } from "./auth";
 
 const ROLE_LABEL: Record<Role, { en: string; ar: string }> = {
@@ -38,7 +38,7 @@ export function ProfileMenu({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  const initial = (username || "?").trim().charAt(0).toUpperCase();
+  const initial = initials(username);
 
   useEffect(() => {
     if (!open) return;
