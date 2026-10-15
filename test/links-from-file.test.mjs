@@ -114,3 +114,23 @@ test('inspectFile explains why a file cannot be imported', () => {
   // success has no problem
   assert.equal(inspectFile(Buffer.from('https://ok.jo/x'), 'a.txt').problem, undefined);
 });
+
+test('zip bomb: total decompression is capped across entries, and unread entries are never unpacked', () => {
+  const MB = 1024 * 1024;
+  // 9 entries x 8 MB of zeros (tiny once compressed) = 72 MB > the 64 MB budget; the link sits in the LAST entry
+  const entries = {};
+  for (let i = 0; i < 9; i++) entries[`xl/worksheets/sheet${i}.xml`] = Buffer.alloc(8 * MB, 0x20);
+  entries['xl/sharedStrings.xml'] = '<t>https://after-the-budget.jo/x</t>';
+  const zip = makeZip(entries);
+  assert.ok(zip.length < 200 * 1024, 'the archive itself is small');
+  const t0 = Date.now();
+  const r = linksFromBuffer(zip, 'bomb.xlsx');
+  assert.deepEqual(r.links, [], 'stopped once the budget was spent');
+  assert.ok(Date.now() - t0 < 5000);
+  // media entries are not decompressed at all, so a huge image cannot cost anything
+  const withMedia = makeZip({ 'xl/media/huge.png': Buffer.alloc(60 * MB, 1), 'xl/sharedStrings.xml': '<t>https://found.jo/ok</t>' });
+  assert.deepEqual(linksFromBuffer(withMedia, 'a.xlsx').links, ['https://found.jo/ok']);
+  // and an entry that declares more than the per-entry cap is skipped outright
+  const big = makeZip({ 'xl/sharedStrings.xml': Buffer.alloc(30 * MB, 0x20) });
+  assert.deepEqual(linksFromBuffer(big, 'big.xlsx').links, []);
+});

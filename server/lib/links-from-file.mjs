@@ -11,8 +11,10 @@
 import zlib from 'node:zlib';
 
 const MAX_LINKS = 5000;
-const MAX_ENTRY_BYTES = 25 * 1024 * 1024; // per decompressed ZIP entry / PDF stream — a zip-bomb guard
+const MAX_ENTRY_BYTES = 25 * 1024 * 1024; // one decompressed ZIP entry / PDF stream
+const MAX_TOTAL_BYTES = 64 * 1024 * 1024; // ALL decompression for one file — a per-entry cap alone lets 400 entries add up to 10 GB
 const MAX_ENTRIES = 400;
+const budgetOf = () => ({ left: MAX_TOTAL_BYTES });
 
 // Namespace / schema URLs that appear inside every Office file and are never links the user means.
 const NOISE_HOSTS = /(^|\.)(schemas\.openxmlformats\.org|schemas\.microsoft\.com|schemas\.xmlsoap\.org|w3\.org|purl\.org|openoffice\.org|ns\.adobe\.com|docs\.oasis-open\.org|oasis-open\.org|xml\.org|openxmlformats\.org|apache\.org|mozilla\.org)$/i;
@@ -51,8 +53,17 @@ export function linksInText(text) {
 }
 
 // ── ZIP (OOXML / ODF) ───────────────────────────────────────────────────────────────────
-/** Minimal reader: yields { name, data } for each entry, using the central directory. */
-export function* zipEntries(buf) {
+/** Names of the entries, read from the central directory only — nothing is decompressed. */
+export function zipNames(buf) {
+  return [...zipEntries(buf, { want: () => false, names: true })].map((e) => e.name);
+}
+
+/**
+ * Minimal reader using the central directory. Yields { name, data } for entries `want(name)` accepts.
+ * Decompression is bounded: each entry by MAX_ENTRY_BYTES and the whole archive by the shared `budget`.
+ * With `names: true` it yields every entry name without touching the data.
+ */
+export function* zipEntries(buf, { want = () => true, names = false, budget = budgetOf() } = {}) {
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
     if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
@@ -63,26 +74,33 @@ export function* zipEntries(buf) {
   for (let n = 0; n < count && p + 46 <= buf.length && buf.readUInt32LE(p) === 0x02014b50; n++) {
     const method = buf.readUInt16LE(p + 10);
     const compSize = buf.readUInt32LE(p + 20);
+    const rawSize = buf.readUInt32LE(p + 24);
     const nameLen = buf.readUInt16LE(p + 28);
     const extraLen = buf.readUInt16LE(p + 30);
     const commentLen = buf.readUInt16LE(p + 32);
     const local = buf.readUInt32LE(p + 42);
     const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
     p += 46 + nameLen + extraLen + commentLen;
+    if (names) { yield { name }; continue; }
+    if (!want(name)) continue; // media, fonts, thumbnails… are never unpacked
+    if (budget.left <= 0) return; // the file has used up its decompression allowance
+    if (rawSize > MAX_ENTRY_BYTES) continue; // declared size already over the cap (the inflate limit below still guards a lying header)
     if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) continue;
     const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const raw = buf.subarray(start, start + compSize);
     try {
-      const data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_BYTES }) : null;
-      if (data) yield { name, data };
+      const limit = Math.min(MAX_ENTRY_BYTES, budget.left);
+      const data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: limit }) : null;
+      if (!data || data.length > limit) continue;
+      budget.left -= data.length;
+      yield { name, data };
     } catch { /* corrupt / oversized entry — skip it */ }
   }
 }
 
 function linksFromZip(buf) {
   const out = new Set();
-  for (const { name, data } of zipEntries(buf)) {
-    if (!/\.(xml|rels|html?|txt|csv|json)$/i.test(name)) continue; // skip media, fonts, binaries
+  for (const { name, data } of zipEntries(buf, { want: (n) => /\.(xml|rels|html?|txt|csv|json)$/i.test(n) })) {
     for (const u of linksInText(data.toString('utf8'))) out.add(u);
     if (out.size >= MAX_LINKS) break;
   }
@@ -94,12 +112,14 @@ function linksFromPdf(buf) {
   const out = new Set(linksInText(buf.toString('latin1')));
   const s = buf.toString('latin1');
   const re = /stream\r?\n/g;
+  const budget = budgetOf();
   let m;
-  while ((m = re.exec(s)) && out.size < MAX_LINKS) {
+  while ((m = re.exec(s)) && out.size < MAX_LINKS && budget.left > 0) {
     const end = s.indexOf('endstream', re.lastIndex);
     if (end < 0) break;
     try {
-      const inflated = zlib.inflateSync(buf.subarray(re.lastIndex, end), { maxOutputLength: MAX_ENTRY_BYTES });
+      const inflated = zlib.inflateSync(buf.subarray(re.lastIndex, end), { maxOutputLength: Math.min(MAX_ENTRY_BYTES, budget.left) });
+      budget.left -= inflated.length;
       for (const u of linksInText(inflated.toString('latin1'))) out.add(u);
     } catch { /* not a Flate stream (image, font…) */ }
     re.lastIndex = end + 9;
@@ -149,7 +169,7 @@ export function inspectFile(buf, name = '') {
   if (sniffed) return { links: [], kind: sniffed, problem: sniffed };
 
   if (startsWith(buf, 0x50, 0x4b, 0x03, 0x04)) {
-    const names = [...zipEntries(buf)].map((e) => e.name);
+    const names = zipNames(buf);
     if (!names.length) return { links: [], kind: 'zip', problem: 'corrupt' };
     const office = names.some((n) => n === '[Content_Types].xml' || n === 'content.xml' || n === 'mimetype' || /^(xl|word|ppt)\//.test(n));
     if (!office) return { links: [], kind: 'zip', problem: 'archive' };
