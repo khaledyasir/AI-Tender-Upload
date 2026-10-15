@@ -866,6 +866,8 @@ function App() {
   // dropped in while a batch is already running.
   const [linkText, setLinkText] = useState("");
   const [bmDrag, setBmDrag] = useState(false);
+  const [bmReading, setBmReading] = useState(false);
+  const [bmError, setBmError] = useState<{ title: string; hint?: string } | null>(null); // why the last file could not be imported
   const [recentError, setRecentError] = useState("");
   const [recentFiles, setRecentFiles] = useState<{ id: number; name: string; createdAt: string; links: string[] }[]>([]);
   const refreshRecentFiles = () =>
@@ -879,19 +881,66 @@ function App() {
       .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
   useEffect(() => { refreshRecentFiles(); }, []);
 
+  // Plain-language reason for a file that could not be imported (codes come from /api/extract-links).
+  const fileProblem = (code: string): { title: string; hint?: string } => {
+    const t = (en: string, ar: string) => text(language, en, ar);
+    const kinds = t("Load a bookmarks .html, CSV, Excel, Word, PDF or text file.", "حمّل ملف إشارات .html أو CSV أو Excel أو Word أو PDF أو نص.");
+    switch (code) {
+      case "empty": return { title: t("That file is empty.", "هذا الملف فارغ."), hint: t("Pick a file that has links in it.", "اختر ملفاً يحتوي على روابط.") };
+      case "image": return { title: t("That is a picture, not a list of links.", "هذه صورة وليست قائمة روابط."), hint: t("To read tenders from a picture, use the Images tab.", "لقراءة العطاءات من صورة، استخدم تبويب الصور.") };
+      case "media": return { title: t("Audio and video files can't hold links to import.", "ملفات الصوت والفيديو لا تحتوي روابط يمكن استيرادها."), hint: kinds };
+      case "executable": return { title: t("Programs can't be imported.", "لا يمكن استيراد البرامج."), hint: kinds };
+      case "archive": return { title: t("ZIP and RAR archives aren't supported.", "الملفات المضغوطة ZIP وRAR غير مدعومة."), hint: t("Open the archive and load the file inside it.", "افتح الملف المضغوط وحمّل الملف الموجود بداخله.") };
+      case "encrypted": return { title: t("That file is password-protected.", "هذا الملف محمي بكلمة مرور."), hint: t("Remove the password, save it, and load it again.", "أزل كلمة المرور واحفظ الملف ثم حمّله مجدداً.") };
+      case "corrupt": return { title: t("That file looks damaged and could not be opened.", "يبدو هذا الملف تالفاً ولا يمكن فتحه."), hint: t("Re-save or re-export it from the original program and try again.", "أعد حفظه أو تصديره من البرنامج الأصلي وحاول مجدداً.") };
+      case "unsupported": return { title: t("That file type isn't supported.", "نوع هذا الملف غير مدعوم."), hint: kinds };
+      case "too_large": return { title: t("That file is too large (over 20 MB).", "حجم الملف كبير جداً (أكثر من 20 ميغابايت)."), hint: t("Split it into smaller files, or paste the links instead.", "قسّمه إلى ملفات أصغر، أو الصق الروابط بدلاً من ذلك.") };
+      case "no_links": return { title: t("No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."), hint: t("Links must start with http:// or https:// — plain site names like example.com aren't picked up.", "يجب أن تبدأ الروابط بـ http:// أو https:// — أسماء المواقع المجردة مثل example.com لا تُقرأ.") };
+      default: return { title: t("That file could not be imported.", "تعذر استيراد هذا الملف."), hint: t("Try again, or paste the links instead.", "حاول مجدداً أو الصق الروابط بدلاً من ذلك.") };
+    }
+  };
+
   const loadBookmarks = async (file: File) => {
     setUrlError("");
     setUrlNotice("");
-    const doc = new DOMParser().parseFromString(await file.text(), "text/html");
-    const found = Array.from(
-      new Set(
-        Array.from(doc.querySelectorAll("a[href]"))
-          .map((a) => a.getAttribute("href") || "")
-          .filter((h) => /^https?:\/\//i.test(h)),
-      ),
-    );
+    setBmError(null);
+    if (file.size > 20 * 1024 * 1024) { setBmError(fileProblem("too_large")); return; }
+    if (file.type.startsWith("image/")) { setBmError(fileProblem("image")); return; }
+    if (file.type.startsWith("video/") || file.type.startsWith("audio/")) { setBmError(fileProblem("media")); return; }
+    if (file.size === 0) { setBmError(fileProblem("empty")); return; }
+    let found: string[];
+    if (/\.html?$/i.test(file.name) || file.type === "text/html") {
+      // a browser bookmarks export — read right here
+      const doc = new DOMParser().parseFromString(await file.text(), "text/html");
+      found = Array.from(
+        new Set(
+          Array.from(doc.querySelectorAll("a[href]"))
+            .map((a) => a.getAttribute("href") || "")
+            .filter((h) => /^https?:\/\//i.test(h)),
+        ),
+      );
+    } else {
+      // CSV, Excel, Word, PDF, text… — the server pulls the links out
+      setBmReading(true);
+      try {
+        const body = new FormData();
+        body.append("file", file);
+        const res = await fetch("/api/extract-links", { method: "POST", body });
+        const d = (await res.json().catch(() => ({}))) as { links?: string[]; error?: string; code?: string };
+        if (!res.ok) {
+          setBmError(d.code ? fileProblem(d.code) : { title: text(language, "Could not read that file.", "تعذرت قراءة هذا الملف."), hint: d.error || `HTTP ${res.status}` });
+          return;
+        }
+        found = d.links ?? [];
+      } catch {
+        setBmError({ title: text(language, "Could not reach the server.", "تعذر الاتصال بالخادم."), hint: text(language, "Check your connection and try again.", "تحقق من اتصالك وحاول مجدداً.") });
+        return;
+      } finally {
+        setBmReading(false);
+      }
+    }
     if (!found.length) {
-      setUrlError(text(language, "No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."));
+      setBmError(fileProblem("no_links"));
       return;
     }
     // Remember it (shared, last 10) so anyone can pick it again from "Recent files".
@@ -1929,19 +1978,28 @@ function App() {
                   >
                     <input
                       type="file"
-                      accept=".html,.htm,text/html"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         if (f) loadBookmarks(f);
                         e.target.value = "";
                       }}
                     />
-                    <FileText size={26} />
+                    {bmReading ? <Loader size={26} className="spin" /> : <FileText size={26} />}
                     <span className="bm-drop-text">
-                      <strong>{text(language, "Load your bookmarks file", "حمّل ملف الإشارات المرجعية")}</strong>
-                      <small>{text(language, "Drop the exported .html here, or click to choose", "أفلت ملف .html المُصدَّر هنا أو انقر للاختيار")}</small>
+                      <strong>{bmReading ? text(language, "Reading the file…", "جارٍ قراءة الملف…") : text(language, "Load a file with your links", "حمّل ملفاً يحتوي روابطك")}</strong>
+                      <small>{text(language, "Bookmarks .html, CSV, Excel, Word, PDF or text — drop it here, or click to choose", "إشارات مرجعية .html أو CSV أو Excel أو Word أو PDF أو نص — أفلته هنا أو انقر للاختيار")}</small>
                     </span>
                   </label>
+                  {bmError && (
+                    <div className="bm-error" role="alert">
+                      <AlertCircle size={18} />
+                      <div>
+                        <strong>{bmError.title}</strong>
+                        {bmError.hint && <span>{bmError.hint}</span>}
+                      </div>
+                      <button type="button" onClick={() => setBmError(null)} aria-label={text(language, "Dismiss", "إغلاق")}><X size={14} /></button>
+                    </div>
+                  )}
                   <div className="bm-filerow">
                     <span className="bm-recent-label"><History size={13} /> {text(language, "Recent files", "الملفات الأخيرة")}</span>
                     {recentError ? (

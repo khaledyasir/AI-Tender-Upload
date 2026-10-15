@@ -8,6 +8,7 @@ import path from 'path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { extractTenderFromUrl, testSocialLogin } from './extract-url.mjs';
+import { inspectFile } from './lib/links-from-file.mjs';
 import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
@@ -565,6 +566,41 @@ app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
     res.status(500).json({ error: 'Failed to save bookmarks' });
   }
 });
+
+// Links from an uploaded file of almost any type (bookmarks HTML, CSV, Excel, Word, PDF, text…).
+// The file is only read for http(s) links and is never stored.
+const LINK_FILE_PROBLEMS = {
+  empty: 'The file is empty.',
+  image: 'This is a picture, not a document with links.',
+  media: 'Audio and video files cannot contain links to import.',
+  executable: 'Programs cannot be imported.',
+  archive: 'Archives are not supported — open it and load the file inside.',
+  encrypted: 'The file is password-protected.',
+  corrupt: 'The file looks damaged and could not be opened.',
+  unsupported: 'This file type is not supported.',
+  no_links: 'No web links found in the file.',
+};
+app.post(
+  '/api/extract-links',
+  requireRole('editor'),
+  (req, res, next) =>
+    upload.single('file')(req, res, (err) => {
+      if (!err) return next();
+      const tooBig = err.code === 'LIMIT_FILE_SIZE';
+      res.status(tooBig ? 413 : 400).json({ code: tooBig ? 'too_large' : 'upload', error: tooBig ? 'The file is over 20 MB.' : 'The upload failed.' });
+    }),
+  (req, res) => {
+    if (!req.file) return res.status(400).json({ code: 'no_file', error: 'Choose a file first.' });
+    try {
+      const { links, kind, problem } = inspectFile(req.file.buffer, req.file.originalname || '');
+      if (problem) return res.status(422).json({ code: problem, error: LINK_FILE_PROBLEMS[problem] || 'Could not read that file.' });
+      res.json({ links, kind });
+    } catch (err) {
+      console.error('Error reading links from file', err);
+      res.status(422).json({ code: 'corrupt', error: LINK_FILE_PROBLEMS.corrupt });
+    }
+  },
+);
 
 // Recent bookmark files — the last RECENT_FILES uploads (name + links), shared by every user.
 const RECENT_FILES = 10;

@@ -2235,3 +2235,15 @@ html, body { overflow-x: hidden; }
 /* The old `.topbar-center span { display: none }` also hid the avatar letters — show them */
 .topbar-center span.profile-avatar, .topbar span.profile-avatar { display: grid !important; }
 .topbar .profile-menu-button { gap: 8px; }
+
+/* Panel subtitles sit inside the panel padding, level with the heading */
+.table-panel > .profile-note { margin: 4px 0 0; padding: 0 16px 12px; max-width: none; }
+
+/* Why a file could not be imported — right under the file box */
+.url-center .bm-error { order: 1; display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; border: 1px solid #f0c6b2; border-radius: 10px; background: #fff3ec; color: #a8481f; }
+.url-center .bm-error > svg { flex: 0 0 auto; margin-top: 1px; }
+.url-center .bm-error > div { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.url-center .bm-error strong { font-size: 13px; color: #8f3a17; }
+.url-center .bm-error span { font-size: 12px; color: #a8481f; line-height: 1.45; }
+.url-center .bm-error > button { display: grid; place-items: center; width: 22px; height: 22px; border: 0; border-radius: 50%; background: rgba(168, 72, 31, .12); color: #a8481f; cursor: pointer; }
+.url-center .bm-error > button:hover { background: rgba(168, 72, 31, .22); }
