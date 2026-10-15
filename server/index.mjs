@@ -703,6 +703,9 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   // a lone import without a runId gets its own file.
   const log = openRunLog('batch', typeof runId === 'string' ? runId : '');
   const t0 = Date.now();
+  // Stop pressed / tab closed: the response socket closes before we have answered — cancel the browser and Claude work.
+  const cancel = new AbortController();
+  res.on('close', () => { if (!res.writableFinished) cancel.abort(); });
   try {
     const conn = await getConnection();
     const priorHash = await getPriorHash(conn, url);
@@ -715,10 +718,12 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
       untilDate: dayOk(untilDate),
       priorHash,
       onRootHash: (h) => { rootHash = h; },
+      signal: cancel.signal,
       log,
       // undated tenders get their PDF read BEFORE the date filter (see extract-url.mjs)
       enrichTender: (t) => processTenderFiles(t, { country: country || t.country, anthropic, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log }),
     });
+    if (cancel.signal.aborted) { log('STOP', `${url} → cancelled by the user after ${((Date.now() - t0) / 1000).toFixed(1)}s`); return; }
     for (const t of out.tenders) {
       if (country) t.country = String(country).toUpperCase();
       if (sourceId) t.sourceId = parseInt(sourceId, 10);
@@ -735,6 +740,8 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     // skipped/unchanged (nothing new) is a normal 200 outcome, not an error.
     res.status(out.tenders.length || out.skipped || out.unchanged ? 200 : 502).json(out);
   } catch (err) {
+    // A cancelled link is not a failure: don't log it as an error or count it against the page.
+    if (cancel.signal.aborted) { log('STOP', `${url} → cancelled by the user`); return; }
     console.error('[extract-url] failed:', err);
     log('FATAL', `${url} → ${err.stack || err.message}`);
     const conn = await getConnection().catch(() => null);

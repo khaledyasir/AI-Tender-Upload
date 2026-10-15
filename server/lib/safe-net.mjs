@@ -114,8 +114,9 @@ export function safeGet(url, opts = {}) {
 
 // maxBytes aborts the download as soon as it is exceeded (never buffer an unbounded body);
 // the overall deadline stops a server that drips bytes forever.
-function safeGetOnce(url, { headers = {}, timeoutMs = 30000, insecure = false, maxBytes = 25 * 1024 * 1024 } = {}) {
+function safeGetOnce(url, { headers = {}, timeoutMs = 30000, insecure = false, maxBytes = 25 * 1024 * 1024, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('cancelled'));
     const u = new URL(url);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('only http(s) URLs are allowed'));
     if (literalBlocked(u.hostname)) return reject(new Error(`blocked address (${u.hostname})`));
@@ -133,7 +134,9 @@ function safeGetOnce(url, { headers = {}, timeoutMs = 30000, insecure = false, m
       res.on('error', reject);
     });
     const deadline = setTimeout(() => req.destroy(new Error('timeout')), timeoutMs * 2);
-    req.on('close', () => clearTimeout(deadline));
+    req.on('close', () => { clearTimeout(deadline); signal?.removeEventListener('abort', onAbort); });
+    const onAbort = () => req.destroy(new Error('cancelled'));
+    signal?.addEventListener('abort', onAbort, { once: true });
     req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', reject);
     req.end();

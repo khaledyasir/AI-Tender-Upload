@@ -169,3 +169,24 @@ test('cpu: millions of repeated links do not buy unlimited work', () => {
   assert.deepEqual(r, ['http://a.example.com/x']);
   assert.ok(Date.now() - t0 < 2500, `took ${Date.now() - t0} ms`);
 });
+
+test('cap bypass: truncated PDF streams (valid header, cut off mid-way) are charged for the work they cause', () => {
+  const MB = 1024 * 1024;
+  const full = zlib.deflateSync(Buffer.alloc(30 * MB, 0x20));
+  const truncated = full.subarray(0, Math.floor(full.length * 0.6)); // inflates ~18 MB, then fails with Z_BUF_ERROR
+  const parts = [Buffer.from('%PDF-1.4\n')];
+  for (let i = 0; i < 1500; i++) parts.push(Buffer.from('1 0 obj<<>>stream\n'), truncated, Buffer.from('\nendstream endobj\n'));
+  parts.push(Buffer.from('2 0 obj<<>>stream\n'), zlib.deflateSync(Buffer.from('<</URI(https://last-stream.jo/x)>>')), Buffer.from('\nendstream endobj\n%%EOF'));
+  const pdf = Buffer.concat(parts);
+  const t0 = Date.now();
+  const r = linksFromBuffer(pdf, 'trunc.pdf');
+  assert.deepEqual(r.links, [], 'the budget ran out before the last stream');
+  assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`);
+});
+
+test('pdf: non-zlib streams (images, fonts) cost nothing, so real PDFs still work', () => {
+  const parts = [Buffer.from('%PDF-1.4\n')];
+  for (let i = 0; i < 200; i++) parts.push(Buffer.from('1 0 obj<<>>stream\n'), Buffer.alloc(50000, 0xab), Buffer.from('\nendstream endobj\n')); // DCT-like blobs
+  parts.push(Buffer.from('2 0 obj<<>>stream\n'), zlib.deflateSync(Buffer.from('<</URI(https://after-images.jo/ok)>>')), Buffer.from('\nendstream endobj\n%%EOF'));
+  assert.deepEqual(linksFromBuffer(Buffer.concat(parts), 'imgs.pdf').links, ['https://after-images.jo/ok']);
+});

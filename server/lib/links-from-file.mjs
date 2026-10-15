@@ -18,6 +18,13 @@ const MAX_MATCHES = 100_000; // URL-looking strings examined per text, duplicate
 const MAX_PDF_STREAMS = 3000;
 const budgetOf = () => ({ left: MAX_TOTAL_BYTES });
 
+// Deflate cannot expand data more than ~1032:1, so when an inflate FAILS partway (truncated stream, corrupt tail, over the
+// limit) this is an upper bound on the work it did. Failures are charged this much — they must never be free.
+const MAX_DEFLATE_RATIO = 1032;
+const failedWork = (compressedBytes, limit) => Math.min(limit, compressedBytes * MAX_DEFLATE_RATIO);
+// A zlib stream starts with a 2-byte header: method 8 in the low nibble and (CMF*256+FLG) divisible by 31.
+const looksLikeZlib = (b) => b.length > 2 && (b[0] & 0x0f) === 8 && ((b[0] << 8) | b[1]) % 31 === 0;
+
 // Namespace / schema URLs that appear inside every Office file and are never links the user means.
 const NOISE_HOSTS = /(^|\.)(schemas\.openxmlformats\.org|schemas\.microsoft\.com|schemas\.xmlsoap\.org|w3\.org|purl\.org|openoffice\.org|ns\.adobe\.com|docs\.oasis-open\.org|oasis-open\.org|xml\.org|openxmlformats\.org|apache\.org|mozilla\.org)$/i;
 
@@ -96,9 +103,9 @@ export function* zipEntries(buf, { want = () => true, names = false, budget = bu
     try {
       data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: limit }) : null;
     } catch {
-      // Corrupt, or it inflated past `limit` despite a small declared size. Either way up to `limit` bytes of work
-      // were done, so they are charged — otherwise 400 lying entries would each cost 25 MB for free.
-      budget.left -= limit;
+      // Corrupt, truncated, or it inflated past `limit` despite a small declared size: some work was done, so it is
+      // charged — otherwise 400 lying entries would each cost 25 MB for free.
+      budget.left -= failedWork(raw.length, limit);
       continue;
     }
     if (!data) continue;
@@ -128,16 +135,18 @@ function linksFromPdf(buf) {
   while ((m = re.exec(s)) && out.size < MAX_LINKS && budget.left > 0 && streams++ < MAX_PDF_STREAMS) {
     const end = s.indexOf('endstream', re.lastIndex);
     if (end < 0) break;
+    const body = buf.subarray(re.lastIndex, end);
+    re.lastIndex = end + 9;
+    if (!looksLikeZlib(body)) continue; // image / font / plain-text streams: nothing to inflate, and nothing charged
     const limit = Math.min(MAX_ENTRY_BYTES, budget.left);
     try {
-      const inflated = zlib.inflateSync(buf.subarray(re.lastIndex, end), { maxOutputLength: limit });
+      const inflated = zlib.inflateSync(body, { maxOutputLength: limit });
       budget.left -= inflated.length;
       for (const u of linksInText(inflated.toString('latin1'))) out.add(u);
-    } catch (err) {
-      // an over-limit stream did `limit` bytes of work; a plain "not Flate" failure (image, font…) is cheap and free
-      if (err?.code === 'ERR_BUFFER_TOO_LARGE') budget.left -= limit;
+    } catch {
+      // truncated / corrupt / over the limit — whatever it managed to inflate before failing is charged
+      budget.left -= failedWork(body.length, limit);
     }
-    re.lastIndex = end + 9;
   }
   return [...out];
 }

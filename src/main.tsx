@@ -373,7 +373,9 @@ function App() {
   const [queueLimitText, setQueueLimitText] = useState("10");
   const queueLimit = Math.max(1, Math.min(MAX_QUEUE, parseInt(queueLimitText, 10) || 1)); // batch size: how many PENDING links "Run"/"Continue" processes per click
   const [queueRunning, setQueueRunning] = useState(false);
-  const queueStopRef = useRef(false); // set by the Stop button; checked between links, not mid-fetch
+  const queueStopRef = useRef(false); // set by the Stop button; also checked between links
+  const abortRef = useRef<AbortController | null>(null); // cancels the link being checked right now
+  const [stopping, setStopping] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const followRef = useRef(true); // the list scrolls along with the running link until the user scrolls it themselves
   const [lastRun, setLastRun] = useState<{
@@ -791,10 +793,12 @@ function App() {
   const extractOneUrl = async (
     url: string,
     runId?: string, // groups every link of one batch into a single server-side log file
-  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string }> => {
+    signal?: AbortSignal, // Stop cancels the request; the server then closes the browser it opened for this link
+  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string; aborted?: boolean }> => {
     try {
       const res = await fetch("/api/extract-tender-url", {
         method: "POST",
+        signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url, country: countryCode, sourceId: urlSourceId, sinceDate: sinceDate || undefined, untilDate: untilDate || undefined, runId }),
       });
@@ -816,6 +820,7 @@ function App() {
         };
       return { tenders: data.tenders, note: data.note };
     } catch (err) {
+      if (signal?.aborted) return { tenders: [], aborted: true };
       return { tenders: [], error: err instanceof Error ? err.message : "network error" };
     }
   };
@@ -1051,8 +1056,18 @@ function App() {
       const item = q[idx];
       const itemStart = Date.now();
       setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running" } : it)));
-      const out = await extractOneUrl(item.url, runId);
+      const ac = new AbortController();
+      abortRef.current = ac;
+      if (queueStopRef.current) ac.abort(); // Stop landed between the check above and now
+      const out = await extractOneUrl(item.url, runId, ac.signal);
+      abortRef.current = null;
       const durationMs = Date.now() - itemStart;
+      if (out.aborted) {
+        // Stopped mid-link: put it back in the list exactly as it was so it can simply be run again.
+        setQueue((q) => q.map((it, j) => (j === idx ? item : it)));
+        stopped = true;
+        break;
+      }
       let next: QueueItem;
       let tendersSaved = 0;
       // No dedupe against what's already on file — every tender this link
@@ -1085,6 +1100,8 @@ function App() {
       });
     }
     setQueueRunning(false);
+    setStopping(false);
+    abortRef.current = null;
     setRunProgress(null);
     const totalMs = Date.now() - runStartedAt;
     setLastRun({ totalMs, entries: logEntries, savedCount, failed, noNew, stopped });
@@ -1142,7 +1159,12 @@ function App() {
     link.click();
     URL.revokeObjectURL(link.href);
   };
-  const stopQueue = () => { queueStopRef.current = true; };
+  // Stop right away: cancel the link in flight (the server shuts its browser down) and don't start another.
+  const stopQueue = () => {
+    queueStopRef.current = true;
+    setStopping(true);
+    abortRef.current?.abort();
+  };
 
   // Put the ticked failed links back to pending (keeping their last error until the
   // new result replaces it) and run just those.
@@ -2125,8 +2147,8 @@ function App() {
                             />
                           </label>
                           {queueRunning ? (
-                            <button className="danger-button" onClick={stopQueue}>
-                              <X size={15} /> {text(language, "Stop", "إيقاف")}
+                            <button className="danger-button" onClick={stopQueue} disabled={stopping}>
+                              {stopping ? <Loader size={15} className="spin" /> : <X size={15} />} {stopping ? text(language, "Stopping…", "جارٍ الإيقاف…") : text(language, "Stop", "إيقاف")}
                             </button>
                           ) : (
                             <button

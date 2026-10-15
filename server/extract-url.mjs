@@ -298,11 +298,12 @@ const MORE_TEXT_RE = /^\s*(load more|show more|view more|more|المزيد|عر�
 // attachment on an HTML body, HTTP/2 resets, odd TLS) that a plain HTTP client
 // reads fine — so on a navigation error we re-fetch the bytes ourselves and, if
 // they're really HTML, render them with setContent. Returns the final URL.
-async function openPage(context, page, url, timeoutMs, log) {
+async function openPage(context, page, url, timeoutMs, log, signal) {
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
     return page.url();
   } catch (err) {
+    if (signal?.aborted) throw err; // cancelled: the context was closed under us — don't retry over HTTP
     const msg = String(err?.message || err);
     if (/ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED/i.test(msg)) throw err; // genuinely dead
     log?.('WARN', `browser navigation failed (${msg.split('\n')[0]}) — retrying over plain HTTP`);
@@ -310,7 +311,7 @@ async function openPage(context, page, url, timeoutMs, log) {
     let resp;
     for (let hop = 0; hop < 8; hop++) {
       await assertFetchableUrl(finalUrl);
-      resp = await safeGet(finalUrl, { timeoutMs: 30000, maxBytes: 8 * 1024 * 1024, headers: { 'user-agent': UA, 'accept-language': 'ar,en-US;q=0.8,en;q=0.6' } });
+      resp = await safeGet(finalUrl, { signal, timeoutMs: 30000, maxBytes: 8 * 1024 * 1024, headers: { 'user-agent': UA, 'accept-language': 'ar,en-US;q=0.8,en;q=0.6' } });
       const loc = resp.headers.location;
       if (resp.status >= 300 && resp.status < 400 && loc) { finalUrl = new URL(loc, finalUrl).href; continue; }
       break;
@@ -491,7 +492,16 @@ async function applySearchFilters(page, sinceDate, log) {
 /** Render one URL. Returns { text, links, anchors, docLinks, finalUrl }. Throws on nav failure. */
 // A hardened browser context: ordinary Arabic-locale desktop Chrome, SSRF-guarded routing, and
 // (optionally) a saved login session. Shared by page renders and the social-media login flow.
-async function newContext(url, storageState = null) {
+/** Close `context` as soon as `signal` aborts (Stop pressed / client gone); detaches itself when the context closes. */
+export function closeOnAbort(context, signal) {
+  if (!signal) return;
+  const onAbort = () => { context.close().catch(() => {}); };
+  if (signal.aborted) { onAbort(); return; }
+  signal.addEventListener('abort', onAbort, { once: true });
+  context.on('close', () => signal.removeEventListener('abort', onAbort));
+}
+
+async function newContext(url, storageState = null, signal = null) {
   const browser = await getBrowser();
   // Look like an ordinary Arabic-locale desktop Chrome in Amman, not an automation
   // default (no viewport / timezone / language is itself a bot signal).
@@ -522,16 +532,17 @@ async function newContext(url, storageState = null) {
     if (!hostOk.has(host)) hostOk.set(host, assertFetchableUrl(u).then(() => true, () => false));
     return (await hostOk.get(host)) ? route.continue() : route.abort('blockedbyclient');
   });
+  closeOnAbort(context, signal);
   return context;
 }
 
-async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate } = {}) {
-  const context = await newContext(url);
+async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate, signal } = {}) {
+  const context = await newContext(url, null, signal);
   const page = await context.newPage();
   try {
     // 'domcontentloaded' + a fixed settle beats 'networkidle', which many gov
     // portals never reach (long-poll, analytics beacons).
-    let finalUrl = await openPage(context, page, url, timeoutMs, log);
+    let finalUrl = await openPage(context, page, url, timeoutMs, log, signal);
     await page.waitForTimeout(2500); // let client rendering / __doPostBack finish
     await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
 
@@ -741,7 +752,7 @@ Regional variation you MUST handle:
 - Image input: the image may be an advertisement, banner or social-media post rather than a notice. If it is not a procurement notice, return an empty tenders array.
 - Always fill BOTH languages: tndrNameAr + descriptionAr must never be empty. If the portal is English-only, translate the English into professional Modern Standard Arabic. Likewise fill tndrNameEn / descriptionEn from Arabic. This dashboard is bilingual.`;
 
-async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = []) {
+async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal) {
   if ((!text || text.length < 40) && !imageBlocks.length) return [];
   const resp = await anthropic.messages.create({
     model,
@@ -766,7 +777,7 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
         ],
       },
     ],
-  });
+  }, signal ? { signal } : undefined);
   logUsage('url_extract', model, resp.usage); // fire-and-forget — never block extraction on a logging write
   const call = resp.content.find((c) => c.type === 'tool_use');
   // Claude occasionally returns the array as a JSON string — accept that, reject anything else.
@@ -844,14 +855,15 @@ export const dedupeKey = (d) =>
 // A page whose tenders are pictures (scanned notice / flyer): download the big
 // <img>s, send each to Claude on its own so every row stays attributable to its
 // image, and remember the image URL so it is stored as that tender's attachment.
-async function extractFromImages(anthropic, model, page, refs, log, maxImages = 4) {
+async function extractFromImages(anthropic, model, page, refs, log, maxImages = 4, signal) {
   const rows = [];
   for (const img of (page.images || []).slice(0, maxImages)) {
     try {
       const f = await downloadFile(img.src, { maxBytes: 5 * 1024 * 1024 });
       if (!f.mime.startsWith('image/') || f.buf.length < 15000) continue; // icon / sprite
       const block = { type: 'image', source: { type: 'base64', media_type: f.mime, data: f.buf.toString('base64') } };
-      const found = await llmExtract(anthropic, model, { text: page.text, finalUrl: page.finalUrl, docLinks: [] }, refs, [block]);
+      if (signal?.aborted) break;
+      const found = await llmExtract(anthropic, model, { text: page.text, finalUrl: page.finalUrl, docLinks: [] }, refs, [block], signal);
       log('INFO', `image ${img.src} (${img.w}x${img.h}) → ${found.length} row(s)`);
       for (const d of found) rows.push({ d, sourceUrl: page.finalUrl, docLinks: [], imgs: [img.src] });
     } catch (err) {
@@ -861,10 +873,10 @@ async function extractFromImages(anthropic, model, page, refs, log, maxImages = 
   return rows;
 }
 
-const socialDeps = ({ anthropic, model, refs, log }) => ({
+const socialDeps = ({ anthropic, model, refs, log, signal }) => ({
   log,
-  newContext,
-  llmExtract: (text, finalUrl, blocks) => llmExtract(anthropic, model, { text, finalUrl, docLinks: [] }, refs, blocks),
+  newContext: (url, storageState) => newContext(url, storageState, signal),
+  llmExtract: (text, finalUrl, blocks) => llmExtract(anthropic, model, { text, finalUrl, docLinks: [] }, refs, blocks, signal),
   // Download a post's images (CDN links are signed + public) and wrap them as Claude image blocks.
   imageBlocks: async (images) => {
     const out = [];
@@ -882,9 +894,9 @@ const socialDeps = ({ anthropic, model, refs, log }) => ({
 });
 
 /** Facebook / Instagram link (a post, or a page/profile): collect posts, then the usual junk/dedupe/date pass. */
-async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender }) {
+async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }) {
   log('INFO', `social link (${platform})`);
-  const { rows, errors } = await collectSocial(url, platform, socialDeps({ anthropic, model, refs, log }));
+  const { rows, errors } = await collectSocial(url, platform, socialDeps({ anthropic, model, refs, log, signal }));
   if (errors.length) return { tenders: [], errors };
 
   const byKey = new Map();
@@ -941,7 +953,7 @@ export async function extractTenderFromUrl(
   url,
   anthropic,
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
-  { maxDetailPages = 25, fallbackCountry, sinceDate, untilDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender } = {},
+  { maxDetailPages = 25, fallbackCountry, sinceDate, untilDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender, signal } = {},
 ) {
   // A "dead" link is often NOT a network failure — most portals serve a normal
   // 200 for a moved/retired page (soft-404, generic homepage), which loads
@@ -950,8 +962,11 @@ export async function extractTenderFromUrl(
   // found on it. It looks for the site's real tender section (links on the
   // page, links on the home page, common paths) and tries up to 3 candidates
   // in order. Never a fallback of a fallback.
+  // Stop pressed (or the browser tab gone): every step below checks this before starting new work.
+  const cancelled = () => !!signal?.aborted;
+  const stopIfCancelled = () => { if (cancelled()) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' }); };
   const runFallback = async (why, pageAnchors) => {
-    if (isFallback) return null;
+    if (isFallback || cancelled()) return null;
     log('INFO', `${why} — looking for the site's tender section`);
     const cands = await discoverCandidates(url, pageAnchors, log);
     log('INFO', `candidates: ${cands.length ? cands.map((c) => `${c.href} (${c.via})`).join(' | ') : 'none found'}`);
@@ -960,8 +975,9 @@ export async function extractTenderFromUrl(
       if (tried++ >= 3) break;
       try { await assertFetchableUrl(c.href); } catch { continue; }
       log('INFO', `trying candidate ${c.href}`);
+      if (cancelled()) return null;
       const result = await extractTenderFromUrl(c.href, anthropic, model, {
-        maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log,
+        maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log, signal,
       });
       if (result.tenders.length || result.skipped) {
         const fbNote = `${why} — found the tenders at ${c.href} (${c.via})`;
@@ -978,7 +994,7 @@ export async function extractTenderFromUrl(
   if (platform) {
     try {
       await assertFetchableUrl(url);
-      return await extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender });
+      return await extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal });
     } catch (err) {
       log('ERROR', `social extraction failed: ${String(err?.message || err).split('\n')[0]}`);
       return { tenders: [], errors: [{ url, error: categorizeError(err) }] };
@@ -1004,7 +1020,7 @@ export async function extractTenderFromUrl(
         return Math.min(...ds) >= pivot;
       },
     };
-    root = await renderPage(url, { sort: true, scroll: true, log, sinceDate, paginate });
+    root = await renderPage(url, { sort: true, scroll: true, log, sinceDate, paginate, signal });
   } catch (err) {
     log('ERROR', `load failed: ${String(err?.message || err).split('\n')[0]}`);
     // A bot wall on this page is on the whole site — hunting for other pages won't help.
@@ -1027,21 +1043,23 @@ export async function extractTenderFromUrl(
   // Always parse the page we were handed. docLinks starts empty — final
   // attribution happens once every page in this crawl has been rendered (see
   // the recurrence pass below `isIndex`), not here.
-  let rootRows = (await llmExtract(anthropic, model, root, refs)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
+  stopIfCancelled();
+  let rootRows = (await llmExtract(anthropic, model, root, refs, [], signal)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
   log('INFO', `listing page → ${rootRows.length} tender row(s), ${rootRows.filter((r) => pubMs(r.d.publishDate) != null).length} with a publish date (page text ${root.text.length} chars)`);
   const pages = [
     { finalUrl: root.finalUrl, docLinks: root.docLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
   ];
   // Further listing pages reached by following "next page".
   for (const [i, pg] of (root.extraPages || []).entries()) {
-    const rows = (await llmExtract(anthropic, model, pg, refs)).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
+    stopIfCancelled();
+    const rows = (await llmExtract(anthropic, model, pg, refs, [], signal)).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
     log('INFO', `listing page ${i + 2} → ${rows.length} tender row(s)`);
     pages.push({ finalUrl: pg.finalUrl, docLinks: pg.docLinks, rows, allowFullSet: false });
   }
   // Image-only listing: no tender in the text of ANY listing page, but real content images.
   if (!pages.some((p) => p.rows.length) && root.images?.length) {
     log('INFO', `no tenders in the text but ${root.images.length} content image(s) on the page — reading them with Claude`);
-    rootRows = await extractFromImages(anthropic, model, root, refs, log, 3);
+    rootRows = await extractFromImages(anthropic, model, root, refs, log, 3, signal);
     pages[0].rows = rootRows;
   }
   const listingAnchors = [root, ...(root.extraPages || [])].flatMap((p) => p.anchors);
@@ -1097,8 +1115,10 @@ export async function extractTenderFromUrl(
   if (isIndex) {
     const results = await pool(detailLinks, 3, async (link) => {
       await assertFetchableUrl(link);
-      const page = await renderPage(link, { log });
-      const found = await llmExtract(anthropic, model, page, refs);
+      stopIfCancelled();
+      const page = await renderPage(link, { log, signal });
+      stopIfCancelled();
+      const found = await llmExtract(anthropic, model, page, refs, [], signal);
       log('INFO', `detail ${link} → ${found.length} row(s)`);
       return {
         finalUrl: page.finalUrl,
