@@ -109,3 +109,282 @@ test('account store: encrypted at rest, password never in the public status', ()
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+import { mapPool, socialLimits } from '../server/lib/social.mjs';
+import { windowCheck } from '../server/extract-url.mjs';
+
+test('mapPool: bounded concurrency, ordered results, errors returned not thrown', async () => {
+  let inFlight = 0, peak = 0;
+  const out = await mapPool([1, 2, 3, 4, 5, 6], 3, async (n) => {
+    inFlight++; peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 15));
+    inFlight--;
+    if (n === 4) throw new Error('boom');
+    return n * 10;
+  });
+  assert.equal(peak, 3);
+  assert.deepEqual(out.map((r) => (r.ok ? r.value : 'ERR')), [10, 20, 30, 'ERR', 50, 60]);
+  assert.equal(out[3].error.message, 'boom');
+  assert.deepEqual(await mapPool([], 3, async () => 1), []);
+});
+
+test('socialLimits: sensible defaults, env overrides clamped', () => {
+  const keep = { p: process.env.SOCIAL_MAX_POSTS, s: process.env.SOCIAL_MAX_SECONDS, c: process.env.SOCIAL_CONCURRENCY };
+  try {
+    delete process.env.SOCIAL_MAX_POSTS; delete process.env.SOCIAL_MAX_SECONDS; delete process.env.SOCIAL_CONCURRENCY;
+    assert.deepEqual(socialLimits(), { maxPosts: 8, maxSeconds: 50, concurrency: 3 });
+    process.env.SOCIAL_MAX_POSTS = '9999'; process.env.SOCIAL_MAX_SECONDS = '1'; process.env.SOCIAL_CONCURRENCY = 'abc';
+    assert.deepEqual(socialLimits(), { maxPosts: 30, maxSeconds: 10, concurrency: 3 });
+  } finally {
+    for (const [k, v] of [['SOCIAL_MAX_POSTS', keep.p], ['SOCIAL_MAX_SECONDS', keep.s], ['SOCIAL_CONCURRENCY', keep.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test('windowCheck: only posts KNOWN to be outside the chosen dates are skipped', () => {
+  const outside = windowCheck('2026-10-14', '2026-10-15');
+  assert.equal(outside('2026-10-13T23:59:00+03:00'), true);
+  assert.equal(outside('2026-10-14T08:00:00'), false);
+  assert.equal(outside('2026-10-15'), false);
+  assert.equal(outside('2026-10-16T01:00:00'), true);
+  assert.equal(outside(''), false); // no date visible → keep it and let the model decide
+  assert.equal(windowCheck('', '')('2020-01-01'), false);
+  assert.equal(windowCheck('2026-10-14', '')('2026-12-01'), false);
+});
+
+import { collectSocial } from '../server/lib/social.mjs';
+
+// A fake browser: a profile page listing posts, each post page taking `ms` to "load".
+function fakeBrowser({ posts, ms = 40 }) {
+  const state = { open: 0, peak: 0, visited: [] };
+  const profileHrefs = posts.map((p) => p.url);
+  const makePage = () => {
+    let cur = '';
+    return {
+      url: () => cur,
+      goto: async (u) => { cur = u; if (posts.some((p) => p.url === u)) { state.open++; state.peak = Math.max(state.peak, state.open); state.visited.push(u); await new Promise((r) => setTimeout(r, ms)); state.open--; } },
+      waitForTimeout: async () => {},
+      mouse: { wheel: async () => {} },
+      keyboard: { press: async () => {} },
+      viewportSize: () => ({ width: 1366, height: 768 }),
+      locator: () => ({ first: () => ({ click: async () => {} }) }),
+      close: async () => {},
+      evaluate: async () => {
+        const post = posts.find((p) => p.url === cur);
+        return post
+          ? { title: 'post', ogDesc: '', ogImage: '', msg: post.caption, articleText: post.caption, bodyText: post.caption, imgs: [], time: post.time || '', hrefs: [] }
+          : { title: 'page', ogDesc: '', ogImage: '', msg: '', articleText: 'feed', bodyText: 'feed '.repeat(40), imgs: [], time: '', hrefs: profileHrefs };
+      },
+    };
+  };
+  return { state, newContext: async () => ({ newPage: async () => makePage(), close: async () => {} }) };
+}
+const mkPosts = (n, over = (i) => ({})) => Array.from({ length: n }, (_, i) => ({
+  url: `https://www.facebook.com/acme/posts/${1000 + i}`,
+  caption: `Tender announcement number ${i}: supply of equipment, deadline soon, contact the procurement office`,
+  time: '2026-10-15T08:00:00',
+  ...over(i),
+}));
+
+test('collectSocial reads a page in parallel, within the post cap, and sends each caption to Claude once', async () => {
+  const posts = mkPosts(20);
+  const b = fakeBrowser({ posts, ms: 60 });
+  const asked = [];
+  const t0 = Date.now();
+  const out = await collectSocial('https://www.facebook.com/acme', 'facebook', {
+    newContext: b.newContext,
+    llmExtract: async (text, url) => { asked.push(url); return [{ tndrNameEn: 'T', tndrNameAr: 'ع', countryOfOrigin: 'JO', confidence: 80, rowKind: 'procurement_notice', kindConfidence: 90 }]; },
+    imageBlocks: async () => [],
+    limits: { maxPosts: 12, concurrency: 3, maxSeconds: 20, pageGapMs: 0, postGapMs: 0 },
+  });
+  assert.equal(out.errors.length, 0);
+  assert.equal(b.state.visited.length, 12, 'only the newest 12 posts are opened');
+  assert.equal(b.state.peak, 3, 'three at a time');
+  assert.equal(asked.length, 12);
+  assert.equal(out.rows.length, 12);
+  assert.ok(out.rows.every((r) => r.sourceUrl.includes('/posts/')), 'each row points at its own post');
+  assert.ok(Date.now() - t0 < 12 * 60, 'faster than reading them one by one');
+  assert.equal(out.note, undefined);
+});
+
+test('collectSocial skips posts outside the chosen dates BEFORE calling Claude', async () => {
+  const posts = mkPosts(6, (i) => ({ time: i % 2 ? '2026-09-01T10:00:00' : '2026-10-15T10:00:00' }));
+  const b = fakeBrowser({ posts });
+  let calls = 0;
+  const out = await collectSocial('https://www.facebook.com/acme', 'facebook', {
+    newContext: b.newContext,
+    llmExtract: async () => { calls++; return [{ tndrNameEn: 'T', tndrNameAr: 'ع', countryOfOrigin: 'JO', confidence: 80, rowKind: 'procurement_notice', kindConfidence: 90 }]; },
+    imageBlocks: async () => [],
+    outsideWindow: (t) => t < '2026-10-14',
+    limits: { maxPosts: 10, concurrency: 3, maxSeconds: 20, pageGapMs: 0, postGapMs: 0 },
+  });
+  assert.equal(calls, 3, 'the 3 old posts never reached Claude');
+  assert.equal(out.rows.length, 3);
+  assert.deepEqual(out.stats, { posts: 6, outside: 3, older: 0, notOpened: 0 });
+});
+
+test('collectSocial stops at the time budget and returns what it has, with a note', async () => {
+  const posts = mkPosts(12);
+  const b = fakeBrowser({ posts, ms: 200 });
+  const out = await collectSocial('https://www.facebook.com/acme', 'facebook', {
+    newContext: b.newContext,
+    llmExtract: async () => [{ tndrNameEn: 'T', tndrNameAr: 'ع', countryOfOrigin: 'JO', confidence: 80, rowKind: 'procurement_notice', kindConfidence: 90 }],
+    imageBlocks: async () => [],
+    limits: { maxPosts: 12, concurrency: 2, maxSeconds: 0.5, pageGapMs: 0, postGapMs: 0 },
+  });
+  assert.ok(out.rows.length > 0 && out.rows.length < 12, `got ${out.rows.length} rows`);
+  assert.match(out.note, /before the .*limit/);
+});
+
+test('collectSocial stops starting new posts once the request is cancelled', async () => {
+  const posts = mkPosts(10);
+  const b = fakeBrowser({ posts, ms: 100 });
+  let cancelled = false;
+  setTimeout(() => { cancelled = true; }, 150);
+  const out = await collectSocial('https://www.facebook.com/acme', 'facebook', {
+    newContext: b.newContext,
+    llmExtract: async () => [],
+    imageBlocks: async () => [],
+    cancelled: () => cancelled,
+    limits: { maxPosts: 10, concurrency: 1, maxSeconds: 20, pageGapMs: 0, postGapMs: 0 },
+  });
+  assert.ok(b.state.visited.length < 10, `opened ${b.state.visited.length} posts`);
+  assert.equal(out.errors.length, 0);
+});
+
+import { postAgeDays, latestPostDay, pickPostAnchors } from '../server/lib/social.mjs';
+import { beforeWindowCheck } from '../server/extract-url.mjs';
+
+test('postAgeDays reads the age a feed shows next to a post (English and Arabic)', () => {
+  const now = new Date(2026, 9, 15, 12, 0, 0); // 15 Oct 2026
+  const age = (t) => postAgeDays(t, now);
+  assert.equal(age('Just now'), 0);
+  assert.equal(age('5m'), 0);
+  assert.equal(age('2 hrs'), 0);
+  assert.equal(age('Yesterday at 3:15 PM'), 1);
+  assert.equal(age('3d'), 3);
+  assert.equal(age('3 days ago'), 3);
+  assert.equal(age('2w'), 14);
+  assert.equal(age('1 month ago'), 30);
+  assert.equal(age('2y'), 730);
+  assert.equal(age('أمس'), 1);
+  assert.equal(age('منذ ٣ أيام'), 3);
+  assert.equal(age('منذ ساعتين'), 0);
+  assert.equal(age('October 12'), 3);
+  assert.equal(age('12 October 2025'), 368);
+  assert.equal(age('December 3'), 316); // a future month this year means last year
+  // not an age: captions, empty, unrelated
+  assert.equal(age(''), null);
+  assert.equal(age('Tender for the supply of 3 days of catering services, see the attached documents'), null);
+  assert.equal(age('See more'), null);
+});
+
+test('latestPostDay: the newest day a post of that age could have been published', () => {
+  const now = new Date(2026, 9, 15, 12, 0, 0);
+  assert.equal(latestPostDay(0, now), '2026-10-15');
+  assert.equal(latestPostDay(3, now), '2026-10-12');
+  assert.equal(latestPostDay(20, now), '2026-09-25');
+  // "3d old" with a start date of 13 Oct is clearly before it; "2h old" is not
+  const before = beforeWindowCheck('2026-10-13');
+  assert.equal(before(latestPostDay(3, now)), true);
+  assert.equal(before(latestPostDay(0, now)), false);
+  assert.equal(before(latestPostDay(2, now)), false); // 13 Oct itself is in range
+  assert.equal(beforeWindowCheck('')(latestPostDay(400, now)), false);
+  assert.equal(before(''), false);
+});
+
+test('pickPostAnchors keeps the timestamp text for each distinct post', () => {
+  const out = pickPostAnchors([
+    { href: 'https://www.facebook.com/acme/posts/111?__cft__=x', text: 'Tender for a lot of things, read the long caption here' },
+    { href: 'https://www.facebook.com/acme/posts/111?other=1', text: '3d' },
+    { href: 'https://www.facebook.com/acme/about', text: 'About' },
+    { href: 'https://www.facebook.com/acme/posts/222', text: '' },
+    { href: 'https://www.instagram.com/p/AAA/', text: '1d' },
+  ], 'facebook');
+  assert.deepEqual(out, [
+    { href: 'https://www.facebook.com/acme/posts/111', text: '3d' },
+    { href: 'https://www.facebook.com/acme/posts/222', text: '' },
+  ]);
+});
+
+// a profile page whose feed shows an age beside every post link
+function ageFeedBrowser(items, ms = 20) {
+  const state = { visited: [] };
+  const makePage = () => {
+    let cur = '';
+    return {
+      url: () => cur,
+      goto: async (u) => { cur = u; if (items.some((i) => i.url === u)) { state.visited.push(u); await new Promise((r) => setTimeout(r, ms)); } },
+      waitForTimeout: async () => {}, mouse: { wheel: async () => {} }, keyboard: { press: async () => {} },
+      viewportSize: () => ({ width: 1366, height: 768 }), locator: () => ({ first: () => ({ click: async () => {} }) }), close: async () => {},
+      evaluate: async () => {
+        const it = items.find((i) => i.url === cur);
+        return it
+          ? { title: 'post', ogDesc: '', ogImage: '', msg: it.caption, articleText: it.caption, bodyText: it.caption, imgs: [], time: it.time || '', hrefs: [], anchors: [] }
+          : { title: 'page', ogDesc: '', ogImage: '', msg: '', articleText: 'feed', bodyText: 'feed '.repeat(40), imgs: [], time: '', hrefs: [], anchors: items.map((i) => ({ href: i.url, text: i.age })) };
+      },
+    };
+  };
+  return { state, newContext: async () => ({ newPage: async () => makePage(), close: async () => {} }) };
+}
+const captionOf = (i) => `Tender announcement number ${i}: supply of equipment, deadline soon, contact the procurement office`;
+const oneRow = [{ tndrNameEn: 'T', tndrNameAr: 'ع', countryOfOrigin: 'JO', confidence: 80, rowKind: 'procurement_notice', kindConfidence: 90 }];
+const feedLimits = { maxPosts: 10, concurrency: 1, maxSeconds: 20, pageGapMs: 0, postGapMs: 0 };
+const daysAgo = (d) => { const t = new Date(); return new Date(t.getFullYear(), t.getMonth(), t.getDate() - d).toLocaleDateString('sv-SE'); };
+
+test('collectSocial does not even open posts the feed says are older than the start date', async () => {
+  const since = daysAgo(1); // yesterday onward
+  const items = [
+    { url: 'https://www.facebook.com/a/posts/1', age: '2h', caption: captionOf(1), time: daysAgo(0) },
+    { url: 'https://www.facebook.com/a/posts/2', age: '5d', caption: captionOf(2), time: daysAgo(5) },
+    { url: 'https://www.facebook.com/a/posts/3', age: 'Yesterday at 9:00 AM', caption: captionOf(3), time: daysAgo(1) },
+    { url: 'https://www.facebook.com/a/posts/4', age: '2w', caption: captionOf(4), time: daysAgo(14) },
+  ];
+  const b = ageFeedBrowser(items);
+  let calls = 0;
+  const out = await collectSocial('https://www.facebook.com/a', 'facebook', {
+    newContext: b.newContext,
+    llmExtract: async () => { calls++; return oneRow; },
+    imageBlocks: async () => [],
+    beforeWindow: beforeWindowCheck(since),
+    outsideWindow: windowCheck(since, ''),
+    limits: feedLimits,
+  });
+  assert.deepEqual(b.state.visited, ['https://www.facebook.com/a/posts/1', 'https://www.facebook.com/a/posts/3'], 'the 5d and 2w posts were never opened');
+  assert.equal(calls, 2);
+  assert.equal(out.rows.length, 2);
+  assert.deepEqual(out.stats, { posts: 2, outside: 0, older: 2, notOpened: 2 });
+});
+
+test('collectSocial stops opening posts once the feed has gone past the start date (ages unknown, e.g. Instagram)', async () => {
+  const items = [
+    { url: 'https://www.facebook.com/a/posts/10', age: '', caption: captionOf(10), time: daysAgo(0) },
+    { url: 'https://www.facebook.com/a/posts/11', age: '', caption: captionOf(11), time: daysAgo(9) },
+    { url: 'https://www.facebook.com/a/posts/12', age: '', caption: captionOf(12), time: daysAgo(10) },
+    ...Array.from({ length: 5 }, (_, k) => ({ url: `https://www.facebook.com/a/posts/${20 + k}`, age: '', caption: captionOf(20 + k), time: daysAgo(30 + k) })),
+  ];
+  const b = ageFeedBrowser(items);
+  const out = await collectSocial('https://www.facebook.com/a', 'facebook', {
+    newContext: b.newContext, llmExtract: async () => oneRow, imageBlocks: async () => [],
+    beforeWindow: beforeWindowCheck(daysAgo(2)), outsideWindow: windowCheck(daysAgo(2), ''), limits: feedLimits,
+  });
+  // 1 in-window post, then 2 older ones (the feed has passed the start date) → the other 5 are never opened
+  assert.equal(b.state.visited.length, 3);
+  assert.equal(out.rows.length, 1);
+  assert.equal(out.stats.notOpened, 5);
+});
+
+test('a single old pinned post at the top does not stop the page being read', async () => {
+  const items = [
+    { url: 'https://www.facebook.com/a/posts/30', age: '', caption: captionOf(30), time: daysAgo(400) }, // pinned, old
+    { url: 'https://www.facebook.com/a/posts/31', age: '', caption: captionOf(31), time: daysAgo(0) },
+    { url: 'https://www.facebook.com/a/posts/32', age: '', caption: captionOf(32), time: daysAgo(0) },
+  ];
+  const b = ageFeedBrowser(items);
+  const out = await collectSocial('https://www.facebook.com/a', 'facebook', {
+    newContext: b.newContext, llmExtract: async () => oneRow, imageBlocks: async () => [],
+    beforeWindow: beforeWindowCheck(daysAgo(1)), outsideWindow: windowCheck(daysAgo(1), ''), limits: feedLimits,
+  });
+  assert.equal(out.rows.length, 2);
+  assert.equal(b.state.visited.length, 3);
+});
+

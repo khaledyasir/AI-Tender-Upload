@@ -873,8 +873,31 @@ async function extractFromImages(anthropic, model, page, refs, log, maxImages = 
   return rows;
 }
 
-const socialDeps = ({ anthropic, model, refs, log, signal }) => ({
+/** (time string) → true when the post is KNOWN to be published outside [sinceDate, untilDate]; unknown dates are kept. */
+export const windowCheck = (sinceDate, untilDate) => {
+  const since = sinceDate ? Date.parse(sinceDate) : NaN;
+  const until = untilDate ? Date.parse(untilDate) : NaN;
+  return (time) => {
+    const ms = pubMs(time);
+    if (ms == null) return false;
+    return (!Number.isNaN(since) && ms < since) || (!Number.isNaN(until) && ms > until);
+  };
+};
+
+/** (time string) → true when the post is KNOWN to be published BEFORE sinceDate. Unknown dates are kept. */
+export const beforeWindowCheck = (sinceDate) => {
+  const since = sinceDate ? Date.parse(sinceDate) : NaN;
+  return (time) => {
+    const ms = pubMs(time);
+    return ms != null && !Number.isNaN(since) && ms < since;
+  };
+};
+
+const socialDeps = ({ anthropic, model, refs, log, signal, sinceDate, untilDate }) => ({
   log,
+  cancelled: () => !!signal?.aborted,
+  outsideWindow: windowCheck(sinceDate, untilDate),
+  beforeWindow: sinceDate ? beforeWindowCheck(sinceDate) : undefined,
   newContext: (url, storageState) => newContext(url, storageState, signal),
   llmExtract: (text, finalUrl, blocks) => llmExtract(anthropic, model, { text, finalUrl, docLinks: [] }, refs, blocks, signal),
   // Download a post's images (CDN links are signed + public) and wrap them as Claude image blocks.
@@ -896,7 +919,7 @@ const socialDeps = ({ anthropic, model, refs, log, signal }) => ({
 /** Facebook / Instagram link (a post, or a page/profile): collect posts, then the usual junk/dedupe/date pass. */
 async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }) {
   log('INFO', `social link (${platform})`);
-  const { rows, errors } = await collectSocial(url, platform, socialDeps({ anthropic, model, refs, log, signal }));
+  const { rows, errors, note: collectNote, stats } = await collectSocial(url, platform, socialDeps({ anthropic, model, refs, log, signal, sinceDate, untilDate }));
   if (errors.length) return { tenders: [], errors };
 
   const byKey = new Map();
@@ -914,7 +937,7 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
     prev.confidence = Math.max(prev.confidence, row.confidence);
   }
   let tenders = [...byKey.values()];
-  let note;
+  let note = collectNote;
 
   const cutoff = sinceDate ? Date.parse(sinceDate) : NaN;
   const cutoffEnd = untilDate ? Date.parse(untilDate) : NaN;
@@ -931,10 +954,15 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
     tenders = kept;
     const range = `${sinceDate || '…'} → ${untilDate || '…'}`;
     if (!kept.length && older) return { tenders: [], errors: [], skipped: true, message: `Nothing published in ${range} — ${older} post(s) are outside it.` };
-    if (older || undated) note = `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`;
+    if (older || undated) note = [collectNote, `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`].filter(Boolean).join(' · ');
   }
   if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender post(s) skipped`;
-  if (!tenders.length) return { tenders: [], errors: [{ url, error: 'No tender found in this post / page (it may not be a tender, or the images were unreadable).' }] };
+  if (!tenders.length) {
+    const why = stats
+      ? `Read ${stats.posts} post(s)${stats.older ? `; ${stats.older} older than the start date were not read${stats.notOpened ? ` (${stats.notOpened} not even opened)` : ''}` : ''}${stats.outside ? `; ${stats.outside} newer than the end date were not read` : ''} — no tender in the rest.`
+      : 'No tender found in this post (it may not be a tender, or the images were unreadable).';
+    return { tenders: [], errors: [{ url, error: [why, collectNote].filter(Boolean).join(' ') }] };
+  }
   log('OK', `social result: ${tenders.length} tender(s)${note ? ` — ${note}` : ''}`);
   return { tenders, errors: [], note };
 }

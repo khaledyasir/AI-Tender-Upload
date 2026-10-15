@@ -22,7 +22,7 @@ const HOSTS = {
   instagram: /(^|\.)(instagram\.com|instagr\.am)$/i,
 };
 const COOLDOWN_MS = 6 * 3600_000; // after a failed login, don't try again for this long
-const MAX_POSTS = 15;
+const MAX_POSTS = 15; // default cap for pickPostLinks when a caller gives none (collectSocial passes socialLimits().maxPosts)
 
 /** 'facebook' | 'instagram' | null */
 export function socialPlatform(url) {
@@ -58,21 +58,87 @@ export function classifyLoginOutcome({ url = '', text = '', cookieNames = [], pl
 const POST_PATH_RE = /\/(posts|photos?|videos?|reels?|permalink|p|tv|share\/(p|v|r))\b|story\.php|[?&](fbid|story_fbid)=\d/i;
 export const isPostUrl = (u) => POST_PATH_RE.test(u);
 
+/** One post permalink: same platform, post-shaped, tracking stripped. Returns null for anything else. */
+function normalizePostUrl(h, platform) {
+  let u;
+  try { u = new URL(h); } catch { return null; }
+  if (socialPlatform(u.href) !== platform || !isPostUrl(u.href)) return null;
+  const keep = ['fbid', 'story_fbid', 'id', 'v'];
+  for (const k of [...u.searchParams.keys()]) if (!keep.includes(k)) u.searchParams.delete(k);
+  u.hash = '';
+  return u.href.replace(/\/$/, '');
+}
+
 /** Post permalinks from a profile/page's anchors: same platform, post-shaped, tracking stripped, deduped. */
 export function pickPostLinks(hrefs, platform, limit = MAX_POSTS) {
   const out = new Set();
   for (const h of hrefs) {
-    let u;
-    try { u = new URL(h); } catch { continue; }
-    if (socialPlatform(u.href) !== platform || !isPostUrl(u.href)) continue;
-    const keep = ['fbid', 'story_fbid', 'id', 'v'];
-    for (const k of [...u.searchParams.keys()]) if (!keep.includes(k)) u.searchParams.delete(k);
-    u.hash = '';
-    out.add(u.href.replace(/\/$/, ''));
+    const n = normalizePostUrl(h, platform);
+    if (n) out.add(n);
     if (out.size >= limit) break;
   }
   return [...out];
 }
+
+/** Same as pickPostLinks, but each result carries the link's visible text ("3d", "Yesterday at 3:15 PM"…) — the post's age. */
+export function pickPostAnchors(anchors, platform, limit = MAX_POSTS) {
+  const byUrl = new Map();
+  for (const a of anchors) {
+    const n = normalizePostUrl(a.href, platform);
+    if (!n) continue;
+    const prev = byUrl.get(n);
+    const text = (a.text || '').trim();
+    // the timestamp link has SHORT text; keep the shortest non-empty one (a long one is a caption or a photo link)
+    if (!prev) byUrl.set(n, { href: n, text });
+    else if (text && (!prev.text || text.length < prev.text.length)) prev.text = text;
+  }
+  return [...byUrl.values()].slice(0, limit);
+}
+
+const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+const MONTHS = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b/i;
+
+/**
+ * How old a post is, from the text next to its link ("3d", "2 hrs", "Yesterday", "منذ 3 أيام", "October 12"…),
+ * as a number of days — the LOWEST it could be, so "the post is at least this old". null when the text is not an age.
+ * "3d" means 3 to 4 days, so 3; "2w" means 14 to 20 days, so 14. Hours and minutes are 0.
+ */
+export function postAgeDays(rawText, now = new Date()) {
+  const t = String(rawText || '').trim().replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d)));
+  if (!t || t.length > 45) return null; // a timestamp link is short; anything longer is a caption
+  const n = (re) => { const m = t.match(re); return m ? parseInt(m[1], 10) : null; };
+  if (/\b(just now|now)\b|الآن|الان/i.test(t)) return 0;
+  if (/\byesterday\b|أمس|امس/i.test(t)) return 1;
+  let v;
+  if ((v = n(/(\d+)\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b/i)) != null) return 0;
+  if ((v = n(/(\d+)\s*(?:d|days?)\b/i)) != null) return v;
+  if ((v = n(/(\d+)\s*(?:w|wks?|weeks?)\b/i)) != null) return v * 7;
+  if ((v = n(/(\d+)\s*(?:mo|mos|months?)\b/i)) != null) return v * 30;
+  if ((v = n(/(\d+)\s*(?:y|yrs?|years?)\b/i)) != null) return v * 365;
+  if (/دقيقة|دقائق|دقيقتين|ساعة|ساعات|ساعتين/.test(t)) return 0;
+  if ((v = n(/(\d+)\s*(?:يوم|أيام|ايام)/)) != null) return v;
+  if (/يومين/.test(t)) return 2;
+  if (/(\d+)\s*(?:أسبوع|اسبوع|أسابيع|اسابيع)/.test(t)) return parseInt(t.match(/(\d+)/)[1], 10) * 7;
+  if (/(\d+)\s*(?:شهر|أشهر|اشهر)/.test(t)) return parseInt(t.match(/(\d+)/)[1], 10) * 30;
+  if (/(\d+)\s*(?:سنة|سنوات)/.test(t)) return parseInt(t.match(/(\d+)/)[1], 10) * 365;
+  // an absolute date: "October 12", "12 October 2025", "Oct 12, 2025"
+  if (MONTHS.test(t) && /\d/.test(t)) {
+    const hasYear = /\b(19|20)\d{2}\b/.test(t);
+    let d = new Date(hasYear ? t : `${t} ${now.getFullYear()}`);
+    if (Number.isNaN(d.getTime())) return null;
+    if (!hasYear && d.getTime() > now.getTime() + 86400000) d = new Date(d.getFullYear() - 1, d.getMonth(), d.getDate());
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const days = Math.floor((today - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+    return days >= 0 ? days : null;
+  }
+  return null;
+}
+
+/** ISO date (local) of the most recent day a post `ageDays` old could have been published. */
+export const latestPostDay = (ageDays, now = new Date()) => {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ageDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 /** Instagram's og:description is `12 likes, 3 comments - user on May 1, 2024: "caption"`; keep just the caption. */
 export function captionFromOg(desc, platform) {
@@ -147,18 +213,15 @@ const patchAccount = (platform, patch) => {
   if (a) saveAccount(platform, { ...a, ...patch });
 };
 
-// ── politeness: one social page at a time, with a gap, so the platforms don't flag us ──
-let lastHit = 0;
-let chain = Promise.resolve();
+// ── politeness: page loads START at least a gap apart (so the platforms don't see a burst), but may overlap ──
+let nextSlot = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-export function throttled(fn, gapMs = 5000) {
-  const run = chain.then(async () => {
-    const wait = lastHit + gapMs - Date.now();
-    if (wait > 0) await sleep(wait + Math.random() * 2000);
-    try { return await fn(); } finally { lastHit = Date.now(); }
-  });
-  chain = run.catch(() => {});
-  return run;
+/** Resolve when it is this caller's turn to start a page load; each turn is reserved `gapMs` (+ a little jitter) after the last. */
+export async function paced(gapMs = 5000) {
+  const now = Date.now();
+  const at = Math.max(now, nextSlot);
+  nextSlot = at + gapMs + (gapMs ? Math.random() * 400 : 0);
+  if (at > now) await sleep(at - now);
 }
 
 // ── browser helpers ─────────────────────────────────────────────────────────────────────
@@ -182,6 +245,7 @@ async function readPage(page, platform) {
       imgs,
       time: document.querySelector('time[datetime]')?.getAttribute('datetime') || meta('article:published_time') || '',
       hrefs: [...document.querySelectorAll('a[href]')].map((a) => a.href),
+      anchors: [...document.querySelectorAll('a[href]')].map((a) => ({ href: a.href, text: (a.getAttribute('aria-label') || a.textContent || '').trim().slice(0, 60) })),
     };
   });
   const caption = (r.msg || captionFromOg(r.ogDesc, platform) || r.articleText || '').trim();
@@ -275,14 +339,44 @@ const wallError = (platform, status, hadAccount) => {
   return `${n} is still asking for login after signing in — the session may have been flagged; try Test login in Social accounts`;
 };
 
+// ── bounded, parallel post collection ───────────────────────────────────────────────────
+// One link can be a whole Facebook page. It must answer within the time a proxy / browser will wait (~60 s), so the work is
+// bounded: a handful of the NEWEST posts, a few at a time, each sent to Claude as soon as it is read, posts outside the
+// chosen dates skipped before any Claude call, and a hard time budget after which what was found so far is returned.
+const envInt = (name, fallback, min, max) => Math.min(max, Math.max(min, parseInt(process.env[name] || '', 10) || fallback));
+export const socialLimits = () => ({
+  maxPosts: envInt('SOCIAL_MAX_POSTS', 8, 1, 30),
+  maxSeconds: envInt('SOCIAL_MAX_SECONDS', 50, 10, 240),
+  concurrency: envInt('SOCIAL_CONCURRENCY', 3, 1, 5),
+});
+
+/** Run `fn` over `items` with at most `n` in flight; results keep the order of `items`. Errors are returned, not thrown. */
+export async function mapPool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try { out[i] = { ok: true, value: await fn(items[i], i) }; } catch (error) { out[i] = { ok: false, error }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return out;
+}
+
 /**
  * Collect post rows from a Facebook/Instagram link (one post, or a page/profile).
- * Returns { rows: [{ d, sourceUrl, docLinks, imgs }], errors: [{ url, error }] } — the shape
+ * Returns { rows: [{ d, sourceUrl, docLinks, imgs }], errors: [{ url, error }], note? } — the shape
  * extract-url.mjs already post-processes (junk filter, dedupe, date window).
- * deps: { newContext(url, storageState), llmExtract(text, url), imageBlocks(images) -> [{block, src}], log }
+ * deps: { newContext(url, storageState), llmExtract(text, url, blocks), imageBlocks(images), outsideWindow?(time),
+ *         cancelled?(), log }
  */
 export async function collectSocial(url, platform, deps) {
   const { log } = deps;
+  const limits = { ...socialLimits(), ...deps.limits }; // deps.limits lets tests run in milliseconds
+  const started = Date.now();
+  const deadline = started + limits.maxSeconds * 1000;
+  const stopNow = () => Date.now() > deadline || !!deps.cancelled?.();
   let acct = loadAccount(platform);
   let loggedInNow = false;
   for (;;) {
@@ -290,10 +384,9 @@ export async function collectSocial(url, platform, deps) {
     let wallStatus = null;
     try {
       const page = await ctx.newPage();
-      await throttled(async () => {
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await page.waitForTimeout(3000);
-      });
+      await paced(limits.pageGapMs ?? 3000);
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForTimeout(2500);
       let read = await readPage(page, platform);
       const walled = () => isLoginWall({ url: page.url(), title: read.title, bodyText: read.bodyText, hasPostContent: read.hasContent });
       if (walled()) {
@@ -305,32 +398,65 @@ export async function collectSocial(url, platform, deps) {
         if (!ok) wallStatus = 'wall';
       }
       if (!wallStatus) {
-        const posts = [];
+        // a single post: read it directly
         if (isPostUrl(page.url()) || isPostUrl(url)) {
-          posts.push({ permalink: page.url(), read });
-        } else {
-          for (let i = 0; i < 4; i++) { await page.mouse.wheel(0, 2200); await page.waitForTimeout(1200 + Math.random() * 600); }
-          read = await readPage(page, platform);
-          const links = pickPostLinks(read.hrefs, platform);
-          log?.('INFO', `profile/page → ${links.length} post link(s)`);
-          if (!links.length && read.hasContent) posts.push({ permalink: page.url(), read }); // nothing post-shaped: treat the page itself as the post
-          for (const link of links) {
-            try {
-              const pg = await ctx.newPage();
-              await throttled(async () => {
-                await pg.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
-                await pg.waitForTimeout(2500);
-              }, 4000);
-              const r = await readPage(pg, platform);
-              if (isLoginWall({ url: pg.url(), title: r.title, bodyText: r.bodyText, hasPostContent: r.hasContent })) {
-                await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent; }, log);
-              }
-              if (r.hasContent) posts.push({ permalink: pg.url(), read: r });
-              await pg.close();
-            } catch (err) { log?.('WARN', `post ${link} skipped: ${String(err?.message || err).split('\n')[0]}`); }
-          }
+          return { rows: await rowsFromPost({ permalink: page.url(), read }, deps), errors: [], loggedInNow };
         }
-        return { ...(await extractPosts(posts, deps)), loggedInNow };
+        // a page / profile: scroll a little, then read its newest posts a few at a time
+        for (let i = 0; i < 3 && !stopNow(); i++) { await page.mouse.wheel(0, 2200); await page.waitForTimeout(900 + Math.random() * 500); }
+        read = await readPage(page, platform);
+        const infos = pickPostAnchors(read.anchors || (read.hrefs || []).map((href) => ({ href, text: '' })), platform, limits.maxPosts);
+        const links = infos.map((i) => i.href);
+        log?.('INFO', `profile/page → ${links.length} post link(s) (reading ${limits.concurrency} at a time, ${limits.maxSeconds}s budget)`);
+        if (!links.length) {
+          // nothing post-shaped to open: treat the page itself as the post
+          return { rows: read.hasContent ? await rowsFromPost({ permalink: page.url(), read }, deps) : [], errors: [], loggedInNow };
+        }
+        let skippedForTime = 0;
+        let outside = 0; // published AFTER the end date
+        let older = 0; // published BEFORE the start date (opened or not)
+        let notOpened = 0; // of those, how many were skipped without being opened
+        let sawInWindow = false;
+        // The feed is newest-first, so once it has clearly gone past the start date the rest is older still.
+        // (A pinned old post can sit at the top, so a single old post is not enough to stop.)
+        const feedPastStart = () => (older >= 2 && sawInWindow) || older >= 4;
+        const results = await mapPool(infos, limits.concurrency, async (info, idx) => {
+          const link = info.href;
+          if (stopNow()) { skippedForTime++; return []; }
+          if (deps.beforeWindow) {
+            if (feedPastStart()) { older++; notOpened++; return []; }
+            // the feed shows each post's age next to its link: a post that is clearly older than the start date is not even opened
+            const age = postAgeDays(info.text);
+            if (age != null && deps.beforeWindow(latestPostDay(age))) { older++; notOpened++; return []; }
+          }
+          const pg = await ctx.newPage();
+          try {
+            await paced(limits.postGapMs ?? 900);
+            await pg.goto(link, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            await pg.waitForTimeout(1800);
+            const r = await readPage(pg, platform);
+            if (isLoginWall({ url: pg.url(), title: r.title, bodyText: r.bodyText, hasPostContent: r.hasContent })) {
+              await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent; }, log);
+            }
+            if (!r.hasContent) return [];
+            if (deps.beforeWindow?.(r.time)) { older++; return []; } // published before the start date — not read
+            if (deps.outsideWindow?.(r.time)) { outside++; return []; } // published after the end date — not read
+            sawInWindow = true;
+            return await rowsFromPost({ permalink: pg.url(), read: r }, deps);
+          } finally {
+            await pg.close().catch(() => {});
+          }
+        });
+        const rows = [];
+        results.forEach((r, i) => {
+          if (r.ok) rows.push(...r.value);
+          else log?.('WARN', `post ${links[i]} skipped: ${String(r.error?.message || r.error).split('\n')[0]}`);
+        });
+        log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s — ${older} older than the start date (${notOpened} never opened), ${outside} newer than the end date, ${rows.length} row(s)`);
+        const note = skippedForTime
+          ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit — run this link again to read the rest.`
+          : undefined;
+        return { rows, errors: [], note, stats: { posts: links.length - skippedForTime - notOpened, outside, older, notOpened }, loggedInNow };
       }
     } finally {
       await ctx.close().catch(() => {});
@@ -351,22 +477,22 @@ export async function collectSocial(url, platform, deps) {
   }
 }
 
-async function extractPosts(posts, deps) {
+/** Tender rows from ONE post: its caption first, then (picture-only post / no tender in the text) its images. */
+async function rowsFromPost({ permalink, read }, deps) {
   const { log } = deps;
   const rows = [];
-  for (const { permalink, read } of posts) {
-    const stamp = (read.time || '').slice(0, 10);
-    const tag = (found, imgs = []) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
-    let found = [];
-    if (read.caption.length >= 40) found = await deps.llmExtract(read.caption, permalink, []);
-    if (found.length) { tag(found, read.images.slice(0, 1).map((i) => i.src)); continue; }
-    // No usable caption (or no tender in it): a picture-only post — read the images themselves.
-    const blocks = await deps.imageBlocks(read.images.slice(0, 4));
-    for (const { block, src } of blocks) {
-      const got = await deps.llmExtract(read.caption, permalink, [block]);
-      log?.('INFO', `post image ${src.slice(0, 80)} → ${got.length} row(s)`);
-      tag(got, [src]);
-    }
+  const stamp = (read.time || '').slice(0, 10);
+  const tag = (found, imgs = []) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
+  let found = [];
+  if (read.caption.length >= 40) found = await deps.llmExtract(read.caption, permalink, []);
+  if (found.length) { tag(found, read.images.slice(0, 1).map((i) => i.src)); return rows; }
+  // No usable caption (or no tender in it): a picture-only post — read the images themselves.
+  const blocks = await deps.imageBlocks(read.images.slice(0, 3));
+  for (const { block, src } of blocks) {
+    if (deps.cancelled?.()) break;
+    const got = await deps.llmExtract(read.caption, permalink, [block]);
+    log?.('INFO', `post image ${src.slice(0, 80)} → ${got.length} row(s)`);
+    tag(got, [src]);
   }
-  return { rows, errors: [] };
+  return rows;
 }
