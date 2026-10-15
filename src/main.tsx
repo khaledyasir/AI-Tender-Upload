@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ArrowUp,
   RotateCcw,
   ArrowUpDown,
   House,
@@ -418,6 +419,18 @@ function App() {
 
   const [uploadError, setUploadError] = useState("");
   const [fullScreenImage, setFullScreenImage] = useState<string | null>(null);
+  // "Back to top" arrow: appears once the page has been scrolled down a screenful.
+  const [showTop, setShowTop] = useState(false);
+  useEffect(() => {
+    const onScroll = () => setShowTop(window.scrollY > 480);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+  const scrollToTop = () => {
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: 0, behavior: calm ? "auto" : "smooth" });
+  };
   const [rowOpen, setRowOpen] = useState(false); // the selected tender's row is expanded inline
   const [previewTender, setPreviewTender] = useState<Tender | null>(null); // image/PDF preview overlay
   const [showFilter, setShowFilter] = useState(false);
@@ -2934,6 +2947,17 @@ function App() {
           }}
         />
       )}
+      <button
+        type="button"
+        className={`to-top${showTop ? " show" : ""}`}
+        onClick={scrollToTop}
+        tabIndex={showTop ? 0 : -1}
+        aria-hidden={!showTop}
+        aria-label={text(language, "Back to top", "العودة إلى الأعلى")}
+        title={text(language, "Back to top", "العودة إلى الأعلى")}
+      >
+        <ArrowUp size={20} />
+      </button>
       {errTip && (
         <div className="bm-tip" style={{ left: Math.min(errTip.x, window.innerWidth - 16), top: errTip.y + 6 }}>{errTip.text}</div>
       )}

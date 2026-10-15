@@ -2247,3 +2247,11 @@ html, body { overflow-x: hidden; }
 .url-center .bm-error span { font-size: 12px; color: #a8481f; line-height: 1.45; }
 .url-center .bm-error > button { display: grid; place-items: center; width: 22px; height: 22px; border: 0; border-radius: 50%; background: rgba(168, 72, 31, .12); color: #a8481f; cursor: pointer; }
 .url-center .bm-error > button:hover { background: rgba(168, 72, 31, .22); }
+
+/* Back-to-top arrow (bottom corner of the reading direction; sits above the phone tab bar) */
+.to-top { position: fixed; inset-inline-end: 20px; bottom: 24px; z-index: 4; display: grid; place-items: center; width: 46px; height: 46px; padding: 0; border: 0; border-radius: 50%; background: linear-gradient(160deg, #248c95, #14565d); color: #fff; box-shadow: 0 8px 22px rgba(20, 86, 93, .35); cursor: pointer; opacity: 0; transform: translateY(12px) scale(.9); pointer-events: none; transition: opacity .2s, transform .2s, box-shadow .15s; }
+.to-top.show { opacity: 1; transform: none; pointer-events: auto; }
+.to-top:hover { box-shadow: 0 10px 26px rgba(20, 86, 93, .5); }
+.to-top:focus-visible { outline: 3px solid #ff7627; outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .to-top { transition: none; } }
+@media (max-width: 760px) { .to-top { inset-inline-end: 14px; bottom: calc(78px + env(safe-area-inset-bottom)); width: 44px; height: 44px; } }
