@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { extractTenderFromUrl, testSocialLogin } from './extract-url.mjs';
 import { inspectFile } from './lib/links-from-file.mjs';
+import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
 import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
@@ -537,7 +538,8 @@ app.get('/api/bookmark-queue', async (req, res) => {
       .query('SELECT items_json FROM bookmark_queue WHERE country_code = @c');
     let items = [];
     try { items = JSON.parse(r.recordset[0]?.items_json || '[]'); } catch { items = []; }
-    res.json({ items: Array.isArray(items) ? items : [] });
+    // a link saved as "running" (the page was closed / restarted mid-run) is not running any more — it is waiting again
+    res.json({ items: Array.isArray(items) ? items.map((it) => (it?.status === 'running' ? { ...it, status: 'pending' } : it)) : [] });
   } catch (err) {
     console.error('Error loading bookmark queue', err);
     res.status(500).json({ error: 'Failed to load saved bookmarks' });
@@ -547,7 +549,7 @@ app.get('/api/bookmark-queue', async (req, res) => {
 app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
   const country = String(req.body?.country || '').toUpperCase();
   if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
-  const items = Array.isArray(req.body?.items) ? req.body.items : null;
+  const items = Array.isArray(req.body?.items) ? req.body.items.map((it) => (it?.status === 'running' ? { ...it, status: 'pending' } : it)) : null;
   if (!items) return res.status(400).json({ error: 'expected { items: [...] }' });
   if (items.length > 300) return res.status(400).json({ error: 'at most 300 items' });
   try {
@@ -694,8 +696,14 @@ app.delete('/api/social/:platform', requireRole('admin'), (req, res) => {
   res.json(socialStatus());
 });
 
+// Stop: cancel a link by the id the page gave it (works even when a proxy hides the closed connection).
+app.post('/api/extract-tender-url/cancel', requireRole('editor'), (req, res) => {
+  res.json({ ok: true, cancelled: cancelJob(req.body?.jobId) });
+});
+
 app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   const { url, country, sourceId, sinceDate, untilDate, runId } = req.body || {};
+  const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.slice(0, 80) : '';
   const dayOk = (d) => (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined);
   if (!url || !/^https?:\/\//i.test(url))
     return res.status(400).json({ error: 'A valid http(s) tender URL is required' });
@@ -705,7 +713,8 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   const t0 = Date.now();
   // Stop pressed / tab closed: the response socket closes before we have answered — cancel the browser and Claude work.
   const cancel = new AbortController();
-  res.on('close', () => { if (!res.writableFinished) cancel.abort(); });
+  res.on('close', () => { if (!res.writableFinished) cancel.abort(); finishJob(jobId); });
+  registerJob(jobId, cancel);
   try {
     const conn = await getConnection();
     const priorHash = await getPriorHash(conn, url);

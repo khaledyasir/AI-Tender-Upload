@@ -375,6 +375,7 @@ function App() {
   const [queueRunning, setQueueRunning] = useState(false);
   const queueStopRef = useRef(false); // set by the Stop button; also checked between links
   const abortRef = useRef<AbortController | null>(null); // cancels the link being checked right now
+  const jobRef = useRef(""); // id of the link being checked, so Stop can cancel it on the server by name
   const [stopping, setStopping] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const followRef = useRef(true); // the list scrolls along with the running link until the user scrolls it themselves
@@ -395,7 +396,8 @@ function App() {
     fetch(`/api/bookmark-queue?country=${countryCode}`)
       .then((r) => r.json())
       .then((d: { items?: QueueItem[] }) => {
-        setQueue(Array.isArray(d.items) ? d.items : []);
+        // nothing is running when the page loads, so a link saved as "running" is simply waiting again
+        setQueue(Array.isArray(d.items) ? d.items.map((it) => (it.status === "running" ? { ...it, status: "pending" as const } : it)) : []);
         queueLoadedForRef.current = countryCode;
       })
       .catch(() => { queueLoadedForRef.current = countryCode; });
@@ -407,7 +409,7 @@ function App() {
       fetch("/api/bookmark-queue", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ country: countryCode, items: queue }),
+        body: JSON.stringify({ country: countryCode, items: queue.map((it) => (it.status === "running" ? { ...it, status: "pending" } : it)) }),
       }).catch(() => {});
     }, 800);
     return () => clearTimeout(t);
@@ -794,13 +796,14 @@ function App() {
     url: string,
     runId?: string, // groups every link of one batch into a single server-side log file
     signal?: AbortSignal, // Stop cancels the request; the server then closes the browser it opened for this link
+    jobId?: string, // lets Stop also tell the server directly which link to cancel
   ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string; aborted?: boolean }> => {
     try {
       const res = await fetch("/api/extract-tender-url", {
         method: "POST",
         signal,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, country: countryCode, sourceId: urlSourceId, sinceDate: sinceDate || undefined, untilDate: untilDate || undefined, runId }),
+        body: JSON.stringify({ url, country: countryCode, sourceId: urlSourceId, sinceDate: sinceDate || undefined, untilDate: untilDate || undefined, runId, jobId }),
       });
       const data = (await res.json().catch(() => null)) as {
         tenders?: Partial<Tender>[];
@@ -1058,9 +1061,12 @@ function App() {
       setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running" } : it)));
       const ac = new AbortController();
       abortRef.current = ac;
+      const jobId = (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      jobRef.current = jobId;
       if (queueStopRef.current) ac.abort(); // Stop landed between the check above and now
-      const out = await extractOneUrl(item.url, runId, ac.signal);
+      const out = await extractOneUrl(item.url, runId, ac.signal, jobId);
       abortRef.current = null;
+      jobRef.current = "";
       const durationMs = Date.now() - itemStart;
       if (out.aborted) {
         // Stopped mid-link: put it back in the list exactly as it was so it can simply be run again.
@@ -1164,6 +1170,10 @@ function App() {
     queueStopRef.current = true;
     setStopping(true);
     abortRef.current?.abort();
+    // Belt and braces: a proxy in front of the server may not pass on the closed connection, so say it out loud too.
+    if (jobRef.current) {
+      fetch("/api/extract-tender-url/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobId: jobRef.current }), keepalive: true }).catch(() => {});
+    }
   };
 
   // Put the ticked failed links back to pending (keeping their last error until the

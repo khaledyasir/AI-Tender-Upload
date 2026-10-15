@@ -168,7 +168,7 @@ async function probeUrl(u) {
 //   2. links on the site's home page (menus),
 //   3. common paths (/tenders, /ar/tenders, …) that actually answer.
 // Cap of 5 candidates — each one costs a render and a Claude call.
-async function discoverCandidates(url, pageAnchors, log) {
+async function discoverCandidates(url, pageAnchors, log, signal) {
   const cands = [];
   const seen = new Set([bare(url)]);
   const add = (list, via) => {
@@ -180,13 +180,13 @@ async function discoverCandidates(url, pageAnchors, log) {
   if (bare(origin) !== bare(url)) {
     try {
       await assertFetchableUrl(origin);
-      const home = await renderPage(origin, { sort: false, scroll: false, log });
+      const home = await renderPage(origin, { sort: false, scroll: false, log, signal });
       add(rankTenderLinks(home.anchors, { exclude: [url, origin], base: url }).slice(0, 3), 'a link on the home page');
     } catch (err) { log?.('WARN', `home page unreadable: ${categorizeError(err)}`); }
   }
   if (cands.length < 5) {
     for (const p of COMMON_TENDER_PATHS) {
-      if (cands.length >= 5) break;
+      if (cands.length >= 5 || signal?.aborted) break;
       const u = origin + p;
       if (seen.has(bare(u))) continue;
       seen.add(bare(u));
@@ -968,7 +968,7 @@ export async function extractTenderFromUrl(
   const runFallback = async (why, pageAnchors) => {
     if (isFallback || cancelled()) return null;
     log('INFO', `${why} — looking for the site's tender section`);
-    const cands = await discoverCandidates(url, pageAnchors, log);
+    const cands = await discoverCandidates(url, pageAnchors, log, signal);
     log('INFO', `candidates: ${cands.length ? cands.map((c) => `${c.href} (${c.via})`).join(' | ') : 'none found'}`);
     let tried = 0;
     for (const c of cands) {
@@ -1195,7 +1195,7 @@ export async function extractTenderFromUrl(
     const undated = tenders.filter((t) => pubMs(t.publishDate) == null && (t.attachmentUrls || []).length);
     if (undated.length) {
       log('INFO', `${undated.length} tender(s) have no publish date — reading their documents to find it`);
-      await pool(undated, 4, (t) => enrichTender(t));
+      await pool(undated, 4, (t) => (cancelled() ? null : enrichTender(t)));
     }
   }
 
