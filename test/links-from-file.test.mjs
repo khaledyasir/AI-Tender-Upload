@@ -134,3 +134,38 @@ test('zip bomb: total decompression is capped across entries, and unread entries
   const big = makeZip({ 'xl/sharedStrings.xml': Buffer.alloc(30 * MB, 0x20) });
   assert.deepEqual(linksFromBuffer(big, 'big.xlsx').links, []);
 });
+
+test('cap bypass: entries whose header lies about their size are still charged to the budget', () => {
+  const MB = 1024 * 1024;
+  const comp = zlib.deflateRawSync(Buffer.alloc(30 * MB, 0x20)); // inflates to 30 MB, over the 25 MB per-entry cap
+  const name = Buffer.from('xl/worksheets/s.xml');
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  const N = 300;
+  for (let i = 0; i < N; i++) {
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(8, 8); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(10, 22); lh.writeUInt16LE(name.length, 26);
+    locals.push(lh, name, comp);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(8, 10); ch.writeUInt32LE(comp.length, 20); ch.writeUInt32LE(10, 24); // declared size: 10 bytes (a lie)
+    ch.writeUInt16LE(name.length, 28); ch.writeUInt32LE(offset, 42);
+    central.push(ch, name);
+    offset += 30 + name.length + comp.length;
+  }
+  const cd = Buffer.concat(central);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(N, 8); eocd.writeUInt16LE(N, 10); eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16);
+  const zip = Buffer.concat([...locals, cd, eocd]);
+  const t0 = Date.now();
+  assert.deepEqual(linksFromBuffer(zip, 'liar.xlsx').links, []);
+  // 64 MB budget / 25 MB per failed entry => ~3 attempts, not 300 (which would take tens of seconds)
+  assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0} ms`);
+});
+
+test('cpu: millions of repeated links do not buy unlimited work', () => {
+  const t0 = Date.now();
+  const r = linksInText('http://a.example.com/x '.repeat(2_000_000));
+  assert.deepEqual(r, ['http://a.example.com/x']);
+  assert.ok(Date.now() - t0 < 2500, `took ${Date.now() - t0} ms`);
+});

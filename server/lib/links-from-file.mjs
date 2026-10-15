@@ -14,6 +14,8 @@ const MAX_LINKS = 5000;
 const MAX_ENTRY_BYTES = 25 * 1024 * 1024; // one decompressed ZIP entry / PDF stream
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024; // ALL decompression for one file — a per-entry cap alone lets 400 entries add up to 10 GB
 const MAX_ENTRIES = 400;
+const MAX_MATCHES = 100_000; // URL-looking strings examined per text, duplicates included — repeats must not buy unlimited CPU
+const MAX_PDF_STREAMS = 3000;
 const budgetOf = () => ({ left: MAX_TOTAL_BYTES });
 
 // Namespace / schema URLs that appear inside every Office file and are never links the user means.
@@ -44,10 +46,11 @@ function clean(raw) {
 /** Every distinct link in a string, in order of first appearance. */
 export function linksInText(text) {
   const out = new Set();
+  let seen = 0;
   for (const m of text.matchAll(URL_RE)) {
     const u = clean(m[0]);
     if (u) out.add(u);
-    if (out.size >= MAX_LINKS) break;
+    if (out.size >= MAX_LINKS || ++seen >= MAX_MATCHES) break;
   }
   return [...out];
 }
@@ -88,13 +91,20 @@ export function* zipEntries(buf, { want = () => true, names = false, budget = bu
     if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) continue;
     const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const raw = buf.subarray(start, start + compSize);
+    const limit = Math.min(MAX_ENTRY_BYTES, budget.left);
+    let data = null;
     try {
-      const limit = Math.min(MAX_ENTRY_BYTES, budget.left);
-      const data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: limit }) : null;
-      if (!data || data.length > limit) continue;
-      budget.left -= data.length;
-      yield { name, data };
-    } catch { /* corrupt / oversized entry — skip it */ }
+      data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: limit }) : null;
+    } catch {
+      // Corrupt, or it inflated past `limit` despite a small declared size. Either way up to `limit` bytes of work
+      // were done, so they are charged — otherwise 400 lying entries would each cost 25 MB for free.
+      budget.left -= limit;
+      continue;
+    }
+    if (!data) continue;
+    budget.left -= Math.min(data.length, limit);
+    if (data.length > limit) continue; // a stored entry bigger than what is left
+    yield { name, data };
   }
 }
 
@@ -114,14 +124,19 @@ function linksFromPdf(buf) {
   const re = /stream\r?\n/g;
   const budget = budgetOf();
   let m;
-  while ((m = re.exec(s)) && out.size < MAX_LINKS && budget.left > 0) {
+  let streams = 0;
+  while ((m = re.exec(s)) && out.size < MAX_LINKS && budget.left > 0 && streams++ < MAX_PDF_STREAMS) {
     const end = s.indexOf('endstream', re.lastIndex);
     if (end < 0) break;
+    const limit = Math.min(MAX_ENTRY_BYTES, budget.left);
     try {
-      const inflated = zlib.inflateSync(buf.subarray(re.lastIndex, end), { maxOutputLength: Math.min(MAX_ENTRY_BYTES, budget.left) });
+      const inflated = zlib.inflateSync(buf.subarray(re.lastIndex, end), { maxOutputLength: limit });
       budget.left -= inflated.length;
       for (const u of linksInText(inflated.toString('latin1'))) out.add(u);
-    } catch { /* not a Flate stream (image, font…) */ }
+    } catch (err) {
+      // an over-limit stream did `limit` bytes of work; a plain "not Flate" failure (image, font…) is cheap and free
+      if (err?.code === 'ERR_BUFFER_TOO_LARGE') budget.left -= limit;
+    }
     re.lastIndex = end + 9;
   }
   return [...out];
