@@ -48,8 +48,10 @@ const BAD_PASSWORD_RE = /(password (that )?you.?ve entered is incorrect|incorrec
 /** What happened after submitting the login form → 'connected' | 'needs_verification' | 'bad_credentials' | 'error'. */
 export function classifyLoginOutcome({ url = '', text = '', cookieNames = [], platform }) {
   const need = PLATFORMS[platform]?.sessionCookie;
-  if (CHALLENGE_RE.test(url) || CHALLENGE_RE.test(text.slice(0, 2500))) return 'needs_verification';
+  // The URL is the reliable signal; the page text is not (a normal feed can mention "suspicious"), so a session cookie beats it.
+  if (CHALLENGE_RE.test(url)) return 'needs_verification';
   if (need && cookieNames.includes(need)) return 'connected';
+  if (CHALLENGE_RE.test(text.slice(0, 2500))) return 'needs_verification';
   if (BAD_PASSWORD_RE.test(text)) return 'bad_credentials';
   return 'error';
 }
@@ -293,8 +295,9 @@ export async function ensureSession(platform, deps, { force = false } = {}) {
     for (const sel of ['[data-cookiebanner="accept_button"]', 'text=/^(Allow all cookies|Accept all|Allow essential and optional cookies|السماح بكل ملفات تعريف الارتباط)$/i']) {
       await page.locator(sel).first().click({ timeout: 1500 }).catch(() => {});
     }
-    const userSel = platform === 'facebook' ? 'input[name="email"]' : 'input[name="username"]';
-    const passSel = platform === 'facebook' ? 'input[name="pass"]' : 'input[name="password"]';
+    // Instagram's form has used both name pairs (username/password, then email/pass)
+    const userSel = platform === 'facebook' ? 'input[name="email"]' : 'input[name="username"], input[name="email"]';
+    const passSel = platform === 'facebook' ? 'input[name="pass"]' : 'input[name="password"], input[name="pass"]';
     await page.fill(userSel, acct.username, { timeout: 8000 });
     await page.waitForTimeout(400 + Math.random() * 600);
     await page.fill(passSel, acct.password, { timeout: 8000 });
@@ -313,10 +316,11 @@ export async function ensureSession(platform, deps, { force = false } = {}) {
     if (status === 'connected') {
       patchAccount(platform, { storageState: await ctx.storageState(), status, lastLoginAt: new Date().toISOString(), lastError: '', failedAt: 0 });
     } else {
+      const where = (() => { try { const u = new URL(page.url()); return ` [${u.host}${u.pathname}]`; } catch { return ''; } })();
       const msg = {
-        needs_verification: `${cfg.name} asked for verification (checkpoint / 2FA / suspicious-login check). Complete it once in a normal browser with this account, then press Test login.`,
+        needs_verification: `${cfg.name} asked for verification (checkpoint / 2FA / suspicious-login check). Complete it once in a normal browser with this account, then press Test login.${where}`,
         bad_credentials: `${cfg.name} rejected the saved username or password.`,
-        error: `${cfg.name} login did not complete (unknown page after submitting).`,
+        error: `${cfg.name} login did not complete (unknown page after submitting).${where}`,
       }[status];
       patchAccount(platform, { storageState: null, status, lastError: msg, failedAt: Date.now() });
     }
