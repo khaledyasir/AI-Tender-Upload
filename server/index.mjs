@@ -515,7 +515,7 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
 // so a re-loaded bookmarks queue can show that and let the user pick a
 // starting point instead of blindly re-walking links they already did.
 app.post('/api/url-state/check', async (req, res) => {
-  const urls = Array.isArray(req.body?.urls) ? req.body.urls.filter((u) => typeof u === 'string') : [];
+  const urls = Array.isArray(req.body?.urls) ? req.body.urls.filter((u) => typeof u === 'string').slice(0, 20000) : [];
   if (!urls.length) return res.json({});
   try {
     const conn = await getConnection();
