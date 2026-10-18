@@ -605,6 +605,8 @@ app.post(
 );
 
 // Recent bookmark files — the last RECENT_FILES uploads PER COUNTRY (name + links), shared by every user.
+// The country rides in the stored name ("JO::file.csv") so no table change is needed — an existing
+// database (or a DB account that may not ALTER tables) works as-is. Rows without the prefix predate this.
 const RECENT_FILES = 10;
 const countryParam = (v) => { const c = String(v || '').toUpperCase(); return /^[A-Z]{2}$/.test(c) ? c : ''; };
 app.get('/api/bookmark-files', async (req, res) => {
@@ -612,13 +614,13 @@ app.get('/api/bookmark-files', async (req, res) => {
   if (!country) return res.status(400).json({ error: 'country must be a 2-letter code' });
   try {
     const conn = await getConnection();
-    const r = await conn.request().input('c', sql.NVarChar(10), country).query(
-      `SELECT TOP (${RECENT_FILES}) id, name, links_json, created_at FROM bookmark_files WHERE country_code = @c ORDER BY id DESC`);
+    const r = await conn.request().input('p', sql.NVarChar(20), `${country}::%`).query(
+      `SELECT TOP (${RECENT_FILES}) id, name, links_json, created_at FROM bookmark_files WHERE name LIKE @p ORDER BY id DESC`);
     res.json({
       files: r.recordset.map((f) => {
         let links = [];
         try { links = JSON.parse(f.links_json); } catch { /* corrupt row → empty */ }
-        return { id: f.id, name: f.name, createdAt: f.created_at, links: Array.isArray(links) ? links : [] };
+        return { id: f.id, name: f.name.slice(country.length + 2), createdAt: f.created_at, links: Array.isArray(links) ? links : [] };
       }),
     });
   } catch (err) {
@@ -636,12 +638,12 @@ app.post('/api/bookmark-files', requireRole('editor'), async (req, res) => {
   if (!name || !country || !links.length) return res.status(400).json({ error: 'expected { name, country, links: [...] }' });
   try {
     const conn = await getConnection();
-    const rq = conn.request().input('n', sql.NVarChar(200), name).input('c', sql.NVarChar(10), country).input('j', sql.NVarChar(sql.MAX), JSON.stringify(links));
+    const rq = conn.request().input('n', sql.NVarChar(200), `${country}::${name.slice(0, 190)}`).input('p', sql.NVarChar(20), `${country}::%`).input('j', sql.NVarChar(sql.MAX), JSON.stringify(links));
     // Same name replaces the old copy (re-uploading a re-exported file), then trim this country's list to the newest N.
     await rq.query(`
-      DELETE FROM bookmark_files WHERE name = @n AND country_code = @c;
-      INSERT INTO bookmark_files (name, links_json, country_code) VALUES (@n, @j, @c);
-      DELETE FROM bookmark_files WHERE country_code = @c AND id NOT IN (SELECT TOP (${RECENT_FILES}) id FROM bookmark_files WHERE country_code = @c ORDER BY id DESC);`);
+      DELETE FROM bookmark_files WHERE name = @n;
+      INSERT INTO bookmark_files (name, links_json) VALUES (@n, @j);
+      DELETE FROM bookmark_files WHERE name LIKE @p AND id NOT IN (SELECT TOP (${RECENT_FILES}) id FROM bookmark_files WHERE name LIKE @p ORDER BY id DESC);`);
     res.json({ ok: true });
   } catch (err) {
     console.error('Error saving bookmark file', err);

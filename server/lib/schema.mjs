@@ -160,17 +160,6 @@ export const SCHEMA_SQL = `
     );
 
   -- ── additive column migrations (one guarded line each) ──────────────────
-  -- EXEC: on a database without bookmark_files yet, the CREATE above runs in this same batch, and
-  -- a plain ALTER would be rejected at compile time (the table doesn't exist yet) — breaking every login.
-  -- Non-fatal: if the service's DB account may not alter this table, only "Recent files" is affected —
-  -- sign-in and everything else must keep working (schema runs on every connection).
-  IF COL_LENGTH('bookmark_files','country_code') IS NULL
-  BEGIN TRY
-    EXEC('ALTER TABLE bookmark_files ADD country_code NVARCHAR(10) NOT NULL DEFAULT ''''');
-  END TRY
-  BEGIN CATCH
-    PRINT 'bookmark_files.country_code not added: ' + ERROR_MESSAGE();
-  END CATCH
   IF COL_LENGTH('tenders','source_url') IS NULL
     ALTER TABLE tenders ADD source_url NVARCHAR(1000) NOT NULL DEFAULT '';
   IF COL_LENGTH('scrape_runs','links_total') IS NULL
