@@ -36,8 +36,11 @@ const WALL_URL_RE = /(\/login\/?(\?|$|\.php)|\/login\.php|\/accounts\/login|chec
 const WALL_TEXT_RE = /(log in to (continue|see|view|facebook)|log into facebook|you must log in|see more on facebook|sign up to see|login to see|log in or sign up|سجّ?ل الدخول|تسجيل الدخول|إنشاء حساب جديد|انضم إلى فيسبوك|see photos and videos from)/i;
 
 /** True when the page is a login wall rather than readable post content. */
+// Only the PATH says where we are: a link like /page/?checkpoint_src=any is a normal page that merely has "checkpoint" in its query.
+const pathOf = (url) => { try { return new URL(url).pathname; } catch { return String(url).split(/[?#]/)[0]; } };
+
 export function isLoginWall({ url = '', title = '', bodyText = '', hasPostContent = false }) {
-  if (WALL_URL_RE.test(url)) return true;
+  if (WALL_URL_RE.test(pathOf(url))) return true;
   if (hasPostContent) return false;
   return WALL_TEXT_RE.test(title) || WALL_TEXT_RE.test(bodyText.slice(0, 1500));
 }
@@ -49,7 +52,7 @@ const BAD_PASSWORD_RE = /(password (that )?you.?ve entered is incorrect|incorrec
 export function classifyLoginOutcome({ url = '', text = '', cookieNames = [], platform }) {
   const need = PLATFORMS[platform]?.sessionCookie;
   // The URL is the reliable signal; the page text is not (a normal feed can mention "suspicious"), so a session cookie beats it.
-  if (CHALLENGE_RE.test(url)) return 'needs_verification';
+  if (CHALLENGE_RE.test(pathOf(url))) return 'needs_verification';
   if (need && cookieNames.includes(need)) return 'connected';
   if (CHALLENGE_RE.test(text.slice(0, 2500))) return 'needs_verification';
   if (BAD_PASSWORD_RE.test(text)) return 'bad_credentials';

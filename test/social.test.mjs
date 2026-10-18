@@ -388,3 +388,8 @@ test('a single old pinned post at the top does not stop the page being read', as
   assert.equal(b.state.visited.length, 3);
 });
 
+
+test('isLoginWall: "checkpoint" in a link\'s query string is not a wall, in the path it is', () => {
+  assert.equal(isLoginWall({ url: 'https://www.facebook.com/page/?checkpoint_src=any', hasPostContent: true }), false);
+  assert.equal(isLoginWall({ url: 'https://www.facebook.com/checkpoint/123/' }), true);
+});
