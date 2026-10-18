@@ -825,6 +825,10 @@ export function toTender(d, { sourceUrl, docLinks, fallbackCountry }) {
   };
 }
 
+/** Rows with no number, no dates: a landing page's menu cards mistaken for tenders. */
+export const isHollowResult = (tenders) =>
+  tenders.length > 0 && tenders.every((t) => !t.tenderNumber && !t.publishDate && !t.deadline && !t.openingDate);
+
 /** True for a row that is clearly not a procurement notice (job ad, news, promo...). */
 export function isJunkRow(d) {
   const k = Number(d.kindConfidence) || 0;
@@ -1257,8 +1261,12 @@ export async function extractTenderFromUrl(
     }
   }
 
-  if (!tenders.length) {
-    const fb = await runFallback('Link loaded but had no tenders on it', root.anchors);
+  // A portal's front door ("Defence Procurement — Enter the service") can yield a
+  // row or two that are really just its menu cards. Those carry no number or date,
+  // so look for the real tender section instead of settling for them.
+  const hollow = isHollowResult(tenders);
+  if (!tenders.length || hollow) {
+    const fb = await runFallback(hollow ? 'Page only listed entry points, not tenders' : 'Link loaded but had no tenders on it', root.anchors);
     if (fb) return fb;
     if (!errors.length) errors.push({ url, error: 'Page loaded but no tender could be extracted (login wall or unusual layout?).' });
   }

@@ -106,3 +106,11 @@ test('sameHost', () => {
   assert.ok(!sameHost('https://x.example', 'https://y.example'));
   assert.ok(!sameHost('not a url', 'https://x.example'));
 });
+
+test('isHollowResult: menu-card rows with no number/dates are hollow, real tenders are not', async () => {
+  const { isHollowResult } = await import('../server/extract-url.mjs');
+  assert.equal(isHollowResult([]), false);
+  assert.equal(isHollowResult([{ tndrNameAr: 'عطاءات مديرية المشتريات الدفاعية' }]), true);
+  assert.equal(isHollowResult([{ tndrNameAr: 'x' }, { tenderNumber: '12/2026' }]), false);
+  assert.equal(isHollowResult([{ deadline: '2026-11-01' }]), false);
+});

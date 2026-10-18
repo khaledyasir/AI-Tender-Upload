@@ -366,13 +366,13 @@ function App() {
   const [sinceDate, setSinceDate] = useState(""); // only import tenders published on/after this
   const [untilDate, setUntilDate] = useState(""); // ...and on/before this
   const [queue, setQueue] = useState<QueueItem[]>([]); // bookmark-file batch
-  // Raw text of the "Batch size" input — kept separate from the clamped number
-  // below so the field can be freely cleared/retyped (a controlled <input
-  // type="number"> that clamps on every keystroke fights backspace: deleting
-  // the last digit makes the DOM value "", Number("") is 0, so a naive
-  // `onChange` snaps it straight back to 1 before the user can type a new one).
-  const [queueLimitText, setQueueLimitText] = useState("10");
-  const queueLimit = Math.max(1, Math.min(MAX_QUEUE, parseInt(queueLimitText, 10) || 1)); // batch size: how many PENDING links "Run"/"Continue" processes per click
+  // The link list has ONE rule: ticked links are the ones that get checked. A link
+  // that finishes (done / no new) un-ticks itself, so the button always means "what is left".
+  const [queueFilter, setQueueFilter] = useState<"all" | "pending" | "done" | "skipped" | "failed">("all");
+  const [queueSearch, setQueueSearch] = useState("");
+  const [pickN, setPickN] = useState("50"); // "tick only the first N shown"
+  const [rangeFrom, setRangeFrom] = useState("");
+  const [rangeTo, setRangeTo] = useState("");
   const [queueRunning, setQueueRunning] = useState(false);
   const queueStopRef = useRef(false); // set by the Stop button; also checked between links
   const abortRef = useRef<AbortController | null>(null); // cancels the link being checked right now
@@ -394,14 +394,22 @@ function App() {
   const queueLoadedForRef = useRef<string | null>(null); // which country's queue is currently in `queue`
   useEffect(() => {
     queueLoadedForRef.current = null;
+    setQueue([]); // never show (or save under the new country) the previous country's list
+    let stale = false; // a slow reply for the country we just left must not overwrite this one
     fetch(`/api/bookmark-queue?country=${countryCode}`)
       .then((r) => r.json())
       .then((d: { items?: QueueItem[] }) => {
+        if (stale) return;
         // nothing is running when the page loads, so a link saved as "running" is simply waiting again
-        setQueue(Array.isArray(d.items) ? d.items.map((it) => (it.status === "running" ? { ...it, status: "pending" as const } : it)) : []);
+        setQueue(Array.isArray(d.items) ? d.items.map((it) => {
+          const base = it.status === "running" ? { ...it, status: "pending" as const } : it;
+          // lists saved before "finished links un-tick themselves": don't re-run what is already done
+          return base.selected === undefined && (base.status === "done" || base.status === "skipped") ? { ...base, selected: false } : base;
+        }) : []);
         queueLoadedForRef.current = countryCode;
       })
-      .catch(() => { queueLoadedForRef.current = countryCode; });
+      .catch(() => { if (!stale) queueLoadedForRef.current = countryCode; });
+    return () => { stale = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [countryCode]);
   useEffect(() => {
@@ -892,7 +900,7 @@ function App() {
   const [recentError, setRecentError] = useState("");
   const [recentFiles, setRecentFiles] = useState<{ id: number; name: string; createdAt: string; links: string[] }[]>([]);
   const refreshRecentFiles = () =>
-    fetch("/api/bookmark-files")
+    fetch(`/api/bookmark-files?country=${countryCode}`)
       .then(async (r) => {
         const d = (await r.json().catch(() => ({}))) as { files?: typeof recentFiles; error?: string };
         if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
@@ -900,7 +908,7 @@ function App() {
         setRecentFiles(Array.isArray(d.files) ? d.files : []);
       })
       .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
-  useEffect(() => { refreshRecentFiles(); }, []);
+  useEffect(() => { setRecentFiles([]); refreshRecentFiles(); }, [countryCode]);
 
   // Plain-language reason for a file that could not be imported (codes come from /api/extract-links).
   const fileProblem = (code: string): { title: string; hint?: string } => {
@@ -969,7 +977,7 @@ function App() {
       fetch("/api/bookmark-files", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: file.name, links: found }),
+        body: JSON.stringify({ name: file.name, country: countryCode, links: found }),
       }).then(refreshRecentFiles).catch(() => {});
     }
     addLinksToQueue(found);
@@ -977,15 +985,20 @@ function App() {
 
   // Append links to the queue (dedupe'd, capped). Used by the bookmarks file,
   // the "Recent files" picker, the paste box and the single-link "Add to list".
-  const addLinksToQueue = (found: string[]) => {
+  // `replace` swaps the whole list for these links (picking a recent file) instead of appending.
+  const addLinksToQueue = (found: string[], replace = false) => {
     setUrlError("");
     setUrlNotice("");
     if (!found.length) {
       setUrlError(text(language, "No web links found.", "لم يتم العثور على روابط."));
       return;
     }
-    const existing = new Set(queue.map((it) => it.url));
-    const roomLeft = Math.max(0, MAX_QUEUE - queue.length);
+    if (replace) {
+      if (queueRunning) { setUrlNotice(text(language, "Stop the current run before switching lists.", "أوقف التشغيل الحالي قبل تبديل القائمة.")); return; }
+      setQueue([]);
+    }
+    const existing = new Set((replace ? [] : queue).map((it) => it.url));
+    const roomLeft = Math.max(0, MAX_QUEUE - (replace ? 0 : queue.length));
     let added = found.filter((u) => !existing.has(u));
     const truncated = added.length > roomLeft;
     added = added.slice(0, roomLeft);
@@ -997,10 +1010,8 @@ function App() {
       );
       return;
     }
-    setQueue((q) => [...q, ...added.map((url) => ({ url, status: "pending" as const, found: 0 }))]);
-    // queueLimit is a batch size (how many per click), not tied to queue length,
-    // so newly added links just join the pending pool — they're picked up by
-    // this run's next batch if it's still going, or by the next "Continue".
+    setQueue((q) => [...(replace ? [] : q), ...added.map((url) => ({ url, status: "pending" as const, found: 0 }))]);
+    // new links arrive ticked, so the button's count simply grows.
     if (truncated) {
       setUrlNotice(
         text(language, `Added ${added.length} — the rest would exceed the ${MAX_QUEUE}-link cap.`, `أُضيف ${added.length} — البقية تتجاوز الحد الأقصى ${MAX_QUEUE} رابط.`),
@@ -1025,30 +1036,22 @@ function App() {
       .catch(() => {});
   };
 
-  // Mark every PENDING link before this one as manually skipped, so the next
-  // Run/Continue starts exactly here instead of at the top of the list.
-  const startFromHere = (idx: number) => {
-    setQueue((q) =>
-      q.map((it, i) =>
-        i < idx && it.status === "pending"
-          ? { ...it, status: "skipped", found: 0, note: text(language, "Skipped — you chose to start from a later link", "تم التخطي — اخترت البدء من رابط لاحق") }
-          : it,
-      ),
-    );
+  // Check just this one link, whatever its state — the quick way to test a single portal.
+  const runOnly = (idx: number) => {
+    if (queueRunning) return;
+    const next = queue.map((it, i) => (i === idx ? { ...it, status: "pending" as const, selected: true } : it));
+    setQueue(next);
+    runQueue(next, [idx]);
   };
 
-  // Work through up to `queueLimit` PENDING links (not a fixed index range —
-  // "Continue" re-runs this on whatever's still pending, so it never re-does
-  // links that already finished). Each link is saved to the DB as soon as it's
-  // extracted, not batched up for one save at the very end — so Stop, a crash,
-  // or a reload can lose at most the ONE link that was mid-flight, never the
-  // links already done in this run.
-  // `q`/`only` let "Re-run failed" run an updated snapshot of just those links;
-  // a plain run takes the next batch of ticked PENDING links.
+  // Work through every TICKED link. Each is saved to the DB as soon as it's
+  // extracted, so Stop, a crash or a reload loses at most the one link that was
+  // mid-flight. Finished links un-tick themselves, so running again continues
+  // with what is left. `q`/`only` let "Check only this" / "Re-run failed" run an
+  // updated snapshot of just those links.
   const runQueue = async (q: QueueItem[] = queue, only?: number[]) => {
-    if (!urlSourceId || queueRunning) return;
-    const pending = q.map((it, i) => (it.status === "pending" && it.selected !== false ? i : -1)).filter((i) => i >= 0);
-    const batch = only ?? pending.slice(0, Math.max(1, queueLimit));
+    if (queueRunning) return;
+    const batch = only ?? q.map((it, i) => (it.selected !== false && it.status !== "running" ? i : -1)).filter((i) => i >= 0);
     if (!batch.length) return;
 
     setQueueRunning(true);
@@ -1093,7 +1096,7 @@ function App() {
       // yields gets saved as its own row.
       if (out.skipped) {
         noNew++;
-        next = { ...item, status: "skipped", found: 0, note: out.skipped, durationMs };
+        next = { ...item, status: "skipped", found: 0, note: out.skipped, durationMs, selected: false };
       } else if (out.error) {
         failed++;
         next = { ...item, status: "failed", found: 0, note: out.error, durationMs };
@@ -1103,9 +1106,9 @@ function App() {
         dupCount += dupes;
         tendersSaved = savedRows.length;
         savedRows.forEach((r) => savedIds.push(r.id));
-        next = { ...item, status: "done", found: out.tenders.length, durationMs, note: out.note };
+        next = { ...item, status: "done", found: out.tenders.length, durationMs, note: out.note, selected: false };
       } else {
-        next = { ...item, status: "done", found: 0, durationMs };
+        next = { ...item, status: "done", found: 0, durationMs, selected: false };
       }
       setQueue((q) => q.map((it, j) => (j === idx ? next : it)));
       setRunProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
@@ -1192,15 +1195,15 @@ function App() {
   // Put the ticked failed links back to pending (keeping their last error until the
   // new result replaces it) and run just those.
   const rerunFailed = () => {
-    const idx = queue.map((it, i) => (it.status === "failed" && it.selected !== false ? i : -1)).filter((i) => i >= 0);
+    const idx = queue.map((it, i) => (it.status === "failed" ? i : -1)).filter((i) => i >= 0);
     if (!idx.length) return;
-    const next = queue.map((it, i) => (idx.includes(i) ? { ...it, status: "pending" as const } : it));
+    const next = queue.map((it, i) => (idx.includes(i) ? { ...it, status: "pending" as const, selected: true } : it));
     setQueue(next);
     runQueue(next, idx);
   };
-  const setQueueSelection = (pick: (it: QueueItem) => boolean) =>
-    setQueue((q) => q.map((it) => ({ ...it, selected: pick(it) })));
-  const removeSelectedLinks = () => setQueue((q) => q.filter((it) => it.status === "running" || it.selected === false));
+  // Tick / un-tick exactly the given rows (the ones currently shown by the filter).
+  const setTicked = (rows: number[], on: boolean) =>
+    setQueue((q) => q.map((it, i) => (rows.includes(i) ? { ...it, selected: on } : it)));
   const [errTip, setErrTip] = useState<{ text: string; x: number; y: number } | null>(null);
 
   // This queue runs in the browser tab, not on the server — a reload or closed
@@ -2061,8 +2064,8 @@ function App() {
                             key={f.id}
                             type="button"
                             className="bm-file"
-                            title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")}`}
-                            onClick={() => addLinksToQueue(f.links)}
+                            title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")} — ${text(language, "click to switch the list to this file", "انقر لتبديل القائمة إلى هذا الملف")}`}
+                            onClick={() => addLinksToQueue(f.links, true)}
                           >
                             <FileText size={16} />
                             <span className="bm-file-name">{f.name}</span>
@@ -2123,9 +2126,8 @@ function App() {
                         label: sourceLabel(Number(urlSourcePick) || 0),
                         region: countryCode,
                         chosen: (id) => setUrlSourcePick(id ? String(id) : ""),
-                        invalid: !urlSourcePick,
                       })}
-                      <small className="step-hint">{text(language, "No “Search Engine” source exists for this country yet — pick one.", "لا يوجد مصدر «محركات البحث» لهذه الدولة بعد — اختر مصدراً.")}</small>
+                      <small className="step-hint">{text(language, "Optional — no “Search Engine” source exists for this country. You can set the source later in Review.", "اختياري — لا يوجد مصدر «محركات البحث» لهذه الدولة. يمكنك تحديد المصدر لاحقاً في المراجعة.")}</small>
                     </div>
                   )}
                 </div>
@@ -2146,29 +2148,32 @@ function App() {
                     </div>
                   )}
                   {queue.length > 0 && (() => {
-                    const pendingCount = queue.filter((it) => it.status === "pending" && it.selected !== false).length;
-                    const selectedCount = queue.filter((it) => it.selected !== false).length;
-                    const failedSelected = queue.filter((it) => it.status === "failed" && it.selected !== false).length;
-                    const doneCount = queue.filter((it) => it.status === "done").length;
-                    const failedCount = queue.filter((it) => it.status === "failed").length;
-                    const skippedCount = queue.filter((it) => it.status === "skipped").length;
-                    const nextBatchSize = Math.min(pendingCount, Math.max(1, queueLimit));
-                    let pendingSeen = 0;
+                    const tickedIdx = queue.map((it, i) => (it.selected !== false && it.status !== "running" ? i : -1)).filter((i) => i >= 0);
+                    const count = (f: (it: QueueItem) => boolean) => queue.filter(f).length;
+                    const failedCount = count((it) => it.status === "failed");
+                    const filters: { key: typeof queueFilter; en: string; ar: string; n: number }[] = [
+                      { key: "all", en: "All", ar: "الكل", n: queue.length },
+                      { key: "pending", en: "Not checked", ar: "لم تُفحص", n: count((it) => it.status === "pending" || it.status === "running") },
+                      { key: "done", en: "Found", ar: "تم", n: count((it) => it.status === "done") },
+                      { key: "skipped", en: "Nothing new", ar: "بلا جديد", n: count((it) => it.status === "skipped") },
+                      { key: "failed", en: "Failed", ar: "فشل", n: failedCount },
+                    ];
+                    const needle = queueSearch.trim().toLowerCase();
+                    const shown = queue
+                      .map((_, i) => i)
+                      .filter((i) => {
+                        const it = queue[i];
+                        const st = it.status === "running" ? "pending" : it.status;
+                        return (queueFilter === "all" || st === queueFilter) && (!needle || it.url.toLowerCase().includes(needle));
+                      });
+                    const shownTicked = shown.filter((i) => queue[i].selected !== false).length;
+                    const splitUrl = (u: string) => {
+                      try { const x = new URL(u); return { host: x.host.replace(/^www\./, ""), rest: (x.pathname + x.search + x.hash).replace(/^\/$/, "") }; }
+                      catch { return { host: u.replace(/^https?:\/\//, ""), rest: "" }; }
+                    };
                     return (
                       <>
                         <div className="bm-actions">
-                          <label className="bm-limit">
-                            {text(language, "Batch size", "حجم الدفعة")}
-                            <input
-                              type="number"
-                              min={1}
-                              max={MAX_QUEUE}
-                              value={queueLimitText}
-                              disabled={queueRunning}
-                              onChange={(e) => setQueueLimitText(e.target.value)}
-                              onBlur={() => setQueueLimitText(String(queueLimit))}
-                            />
-                          </label>
                           {queueRunning ? (
                             <button className="danger-button" onClick={stopQueue} disabled={stopping}>
                               {stopping ? <Loader size={15} className="spin" /> : <X size={15} />} {stopping ? text(language, "Stopping…", "جارٍ الإيقاف…") : text(language, "Stop", "إيقاف")}
@@ -2176,64 +2181,117 @@ function App() {
                           ) : (
                             <button
                               className="primary-button"
-                              disabled={!urlSourceId || !pendingCount || !canWrite}
+                              disabled={!tickedIdx.length || !canWrite}
                               title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
                               onClick={() => runQueue()}
                             >
                               <Globe2 size={15} />
-                              {doneCount + failedCount + skippedCount > 0
-                                ? text(language, `Continue — ${nextBatchSize} more`, `متابعة — ${nextBatchSize} أخرى`)
-                                : text(language, `Run ${nextBatchSize} link${nextBatchSize === 1 ? "" : "s"}`, `تشغيل ${nextBatchSize} رابط`)}
+                              {tickedIdx.length
+                                ? text(language, `Check ${tickedIdx.length} ticked link${tickedIdx.length === 1 ? "" : "s"}`, `فحص ${tickedIdx.length} رابط محدد`)
+                                : text(language, "Tick a link to check it", "حدد رابطاً لفحصه")}
                             </button>
                           )}
-                          {!queueRunning && failedCount > 0 && (
-                            <button
-                              className="primary-button bm-rerun"
-                              disabled={!urlSourceId || !failedSelected || !canWrite}
-                              title={text(language, "Check the ticked failed links again", "إعادة فحص الروابط الفاشلة المحددة")}
-                              onClick={rerunFailed}
-                            >
-                              <RotateCcw size={15} /> {text(language, `Re-run failed (${failedSelected})`, `إعادة تشغيل الفاشلة (${failedSelected})`)}
-                            </button>
-                          )}
+                          <span className="bm-hint">
+                            {text(language, "Only ticked links are checked. Press ▶ on a row to test just that one.", "تُفحص الروابط المحددة فقط. اضغط ▶ في الصف لاختبار رابط واحد.")}
+                          </span>
                           {!queueRunning && (
                             <button className="url-since-clear" onClick={() => setQueue([])}>
                               {text(language, "Clear list", "مسح القائمة")}
                             </button>
                           )}
                         </div>
+                        <div className="bm-filters" role="tablist">
+                          {filters.map((f) => (
+                            <button
+                              key={f.key}
+                              type="button"
+                              role="tab"
+                              aria-selected={queueFilter === f.key}
+                              className={`bm-chip${queueFilter === f.key ? " on" : ""}${f.key === "failed" && f.n ? " bad" : ""}`}
+                              disabled={f.key !== "all" && !f.n}
+                              onClick={() => setQueueFilter(f.key)}
+                            >
+                              {text(language, f.en, f.ar)} <b>{f.n}</b>
+                            </button>
+                          ))}
+                          <input
+                            className="bm-search"
+                            type="search"
+                            dir="ltr"
+                            value={queueSearch}
+                            onChange={(e) => setQueueSearch(e.target.value)}
+                            placeholder={text(language, "Find a link…", "ابحث عن رابط…")}
+                          />
+                        </div>
                         <div className="bm-select-bar">
-                          <span>{text(language, `${selectedCount} of ${queue.length} selected`, `${selectedCount} من ${queue.length} محدد`)}</span>
-                          <button type="button" onClick={() => setQueueSelection(() => true)}>{text(language, "All", "الكل")}</button>
-                          <button type="button" onClick={() => setQueueSelection((it) => it.status === "failed")} disabled={!failedCount}>
-                            {text(language, "Failed only", "الفاشلة فقط")}
-                          </button>
-                          <button type="button" onClick={() => setQueueSelection(() => false)}>{text(language, "None", "لا شيء")}</button>
-                          {!queueRunning && selectedCount > 0 && (
-                            <button type="button" className="bm-select-remove" onClick={removeSelectedLinks}>
-                              <Trash2 size={11} /> {text(language, "Remove selected", "حذف المحدد")}
+                          <label className="bm-tickall">
+                            <input
+                              type="checkbox"
+                              className="bm-check"
+                              disabled={!shown.length}
+                              checked={shown.length > 0 && shownTicked === shown.length}
+                              ref={(el) => { if (el) el.indeterminate = shownTicked > 0 && shownTicked < shown.length; }}
+                              onChange={(e) => setTicked(shown, e.target.checked)}
+                            />
+                            {queueFilter === "all" && !needle
+                              ? text(language, "Tick / untick all", "تحديد / إلغاء تحديد الكل")
+                              : text(language, `Tick / untick the ${shown.length} shown`, `تحديد / إلغاء تحديد الـ ${shown.length} المعروضة`)}
+                          </label>
+                          <span className="bm-pick">
+                            {text(language, "Only the first", "فقط أول")}
+                            <input type="number" min={1} value={pickN} onChange={(e) => setPickN(e.target.value)} />
+                            <button type="button" disabled={!shown.length} onClick={() => { const n = Math.max(1, parseInt(pickN, 10) || 1); setQueue((q) => q.map((it, i) => (shown.includes(i) ? { ...it, selected: shown.indexOf(i) < n } : it))); }}>
+                              {text(language, "shown", "المعروضة")}
+                            </button>
+                          </span>
+                          <span>{text(language, `${tickedIdx.length} of ${queue.length} ticked`, `${tickedIdx.length} من ${queue.length} محدد`)}</span>
+                          {!queueRunning && shownTicked > 0 && (
+                            <button type="button" className="bm-select-remove" onClick={() => setQueue((q) => q.filter((it, i) => !(shown.includes(i) && it.selected !== false)))}>
+                              <Trash2 size={11} /> {text(language, `Remove ${shownTicked} ticked`, `حذف ${shownTicked} محدد`)}
                             </button>
                           )}
                         </div>
+                        {queue.length > 1 && !queueRunning && (() => {
+                          const from = Math.max(1, parseInt(rangeFrom, 10) || 0);
+                          const to = Math.min(queue.length, parseInt(rangeTo, 10) || 0);
+                          const ok = from >= 1 && to >= from;
+                          const inRange = (i: number) => i + 1 >= from && i + 1 <= to;
+                          // "Only these" replaces the selection, so it works even when everything is already ticked
+                          const onlyRange = () => setQueue((q) => q.map((it, i) => (it.status === "running" ? it : { ...it, selected: inRange(i) })));
+                          const untickRange = () => setTicked(queue.map((_, i) => i).filter(inRange), false);
+                          return (
+                            <div className="bm-range">
+                              {text(language, "Links", "الروابط")}
+                              <input type="number" min={1} max={queue.length} value={rangeFrom} onChange={(e) => setRangeFrom(e.target.value)} placeholder="1" />
+                              {text(language, "to", "إلى")}
+                              <input type="number" min={1} max={queue.length} value={rangeTo} onChange={(e) => setRangeTo(e.target.value)} placeholder={String(queue.length)} />
+                              <button type="button" disabled={!ok} onClick={onlyRange}>{text(language, "Tick only these", "حدد هذه فقط")}</button>
+                              <button type="button" disabled={!ok} onClick={untickRange}>{text(language, "Untick these", "إلغاء تحديد هذه")}</button>
+                              <small>{text(language, "use the numbers on the left of each row", "استخدم الأرقام الظاهرة بجانب كل صف")}</small>
+                            </div>
+                          );
+                        })()}
                         <ul className="bm-list" ref={listRef} onWheel={() => { followRef.current = false; }} onTouchMove={() => { followRef.current = false; }}>
-                          {queue.map((it, i) => {
-                            const inNextBatch = it.status === "pending" && pendingSeen < nextBatchSize;
-                            if (it.status === "pending") pendingSeen++;
-                            // A re-queued failed link keeps its last error until a new result replaces it.
-                            const reason =
-                              it.status === "failed" || it.status === "skipped" || it.status === "pending" || it.status === "running" ? it.note || "" : "";
+                          {!shown.length && <li className="bm-none">{text(language, "No links match.", "لا توجد روابط مطابقة.")}</li>}
+                          {shown.map((i) => {
+                            const it = queue[i];
+                            const ticked = it.selected !== false;
+                            const reason = it.status === "failed" || it.status === "skipped" || it.status === "pending" || it.status === "running" ? it.note || "" : "";
+                            const { host, rest } = splitUrl(it.url);
                             return (
                               <li
                                 key={it.url + i}
-                                className={`bm-item bm-${it.status}${it.status === "pending" && !inNextBatch ? " bm-out" : ""}`}
+                                className={`bm-item bm-${it.status}${ticked ? " bm-ticked" : ""}`}
+                                onClick={() => { if (it.status !== "running") setTicked([i], !ticked); }}
                               >
                                 <input
                                   type="checkbox"
                                   className="bm-check"
-                                  checked={it.selected !== false}
-                                  disabled={queueRunning && it.status === "running"}
-                                  onChange={(e) => setQueue((q) => q.map((x, j) => (j === i ? { ...x, selected: e.target.checked } : x)))}
-                                  aria-label={text(language, "Select this link", "تحديد هذا الرابط")}
+                                  checked={ticked}
+                                  disabled={it.status === "running"}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => setTicked([i], e.target.checked)}
+                                  aria-label={text(language, "Tick this link", "تحديد هذا الرابط")}
                                 />
                                 <span className="bm-num">{i + 1}</span>
                                 <span className="bm-status">
@@ -2257,7 +2315,7 @@ function App() {
                                   onClick={(e) => e.stopPropagation()}
                                   title={[reason, it.lastSeenAt && `${text(language, "Last checked", "آخر فحص")}: ${new Date(it.lastSeenAt).toLocaleString()}`, it.url].filter(Boolean).join(" — ")}
                                 >
-                                  {it.url.replace(/^https?:\/\//, "")}
+                                  <b>{host}</b><span>{rest}</span>
                                 </a>
                                 {it.status === "pending" && it.lastSeenAt && (
                                   <span className="bm-lastseen">
@@ -2284,38 +2342,47 @@ function App() {
                                           ? text(language, "failed", "فشل")
                                           : ""}
                                 </span>
-                                {it.status === "pending" && i > 0 && (
+                                <button
+                                  type="button"
+                                  className="bm-starthere"
+                                  disabled={queueRunning || !canWrite || it.status === "running"}
+                                  title={text(language, "Check only this link", "افحص هذا الرابط فقط")}
+                                  onClick={(e) => { e.stopPropagation(); runOnly(i); }}
+                                >
+                                  <PlayCircle size={15} />
+                                </button>
+                                {!queueRunning && (
                                   <button
                                     type="button"
-                                    className="bm-starthere"
-                                    title={text(language, "Start the queue here — skip everything above", "ابدأ القائمة من هنا — تخطَّ كل ما فوق")}
-                                    onClick={() => startFromHere(i)}
+                                    className="bm-starthere bm-rm"
+                                    title={text(language, "Remove from the list", "إزالة من القائمة")}
+                                    onClick={(e) => { e.stopPropagation(); setQueue((q) => q.filter((_, j) => j !== i)); }}
                                   >
-                                    <PlayCircle size={13} />
+                                    <X size={13} />
                                   </button>
                                 )}
                               </li>
                             );
                           })}
                         </ul>
-                        <p className="bm-summary">
-                          {text(
-                            language,
-                            `${doneCount} done · ${pendingCount} pending · ${skippedCount} no-new · ${failedCount} failed`,
-                            `${doneCount} منجز · ${pendingCount} قيد الانتظار · ${skippedCount} بلا جديد · ${failedCount} فشل`,
-                          )}
-                          {lastRun && (
-                            <>
-                              {" · "}
-                              <Timer size={11} className="bm-summary-icon" />
-                              {text(language, `last run took ${(lastRun.totalMs / 1000).toFixed(1)}s`, `استغرق آخر تشغيل ${(lastRun.totalMs / 1000).toFixed(1)} ث`)}
-                              {" · "}
-                              <button type="button" className="bm-log-link" onClick={downloadRunLog}>
-                                <Download size={11} /> {text(language, "Download log", "تنزيل السجل")}
-                              </button>
-                            </>
-                          )}
-                        </p>
+                        {lastRun && (
+                          <p className="bm-summary">
+                            <Timer size={11} className="bm-summary-icon" />
+                            {text(language, `last run took ${(lastRun.totalMs / 1000).toFixed(1)}s`, `استغرق آخر تشغيل ${(lastRun.totalMs / 1000).toFixed(1)} ث`)}
+                            {" · "}
+                            <button type="button" className="bm-log-link" onClick={downloadRunLog}>
+                              <Download size={11} /> {text(language, "Download log", "تنزيل السجل")}
+                            </button>
+                            {failedCount > 0 && !queueRunning && (
+                              <>
+                                {" · "}
+                                <button type="button" className="bm-log-link" onClick={rerunFailed} disabled={!canWrite}>
+                                  <RotateCcw size={11} /> {text(language, `Re-run ${failedCount} failed`, `إعادة فحص ${failedCount} فاشلة`)}
+                                </button>
+                              </>
+                            )}
+                          </p>
+                        )}
                       </>
                     );
                   })()}
@@ -2989,7 +3056,15 @@ function Field({ label, value, wide }: { label: string; value: string; wide?: bo
 
 function Root() {
   const [authed, setAuthed] = useState(() => !!getToken());
-  return authed ? <App /> : <Login onAuth={() => setAuthed(true)} />;
+  // A saved token can be stale (the API forgets sessions on restart): ask the server before showing the app.
+  // A 401 here is handled by the fetch interceptor in auth.ts (clears the token, reloads to the login screen).
+  const [checked, setChecked] = useState(() => !getToken());
+  useEffect(() => {
+    if (checked) return;
+    fetch("/api/me").catch(() => {}).finally(() => setChecked(true));
+  }, [checked]);
+  if (!authed) return <Login onAuth={() => { setAuthed(true); setChecked(true); }} />;
+  return checked ? <App /> : null;
 }
 
 createRoot(document.getElementById("root")!).render(<Root />);

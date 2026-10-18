@@ -160,6 +160,8 @@ export const SCHEMA_SQL = `
     );
 
   -- ── additive column migrations (one guarded line each) ──────────────────
+  IF COL_LENGTH('bookmark_files','country_code') IS NULL
+    ALTER TABLE bookmark_files ADD country_code NVARCHAR(10) NOT NULL DEFAULT '';
   IF COL_LENGTH('tenders','source_url') IS NULL
     ALTER TABLE tenders ADD source_url NVARCHAR(1000) NOT NULL DEFAULT '';
   IF COL_LENGTH('scrape_runs','links_total') IS NULL
