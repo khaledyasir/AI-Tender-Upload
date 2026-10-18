@@ -336,6 +336,7 @@ const wallError = (platform, status, hadAccount) => {
   if (!hadAccount) return `${n} requires login — add a ${n} account in Profile → Social accounts, or upload a screenshot of the post`;
   if (status === 'needs_verification') return `${n} needs manual verification (checkpoint / 2FA) — complete it in a normal browser, then press Test login in Social accounts`;
   if (status === 'bad_credentials') return `${n} rejected the saved password — update it in Social accounts`;
+  if (status === 'connected') return `${n} won't show this page even when signed in (private, members-only or restricted) — open it manually`;
   return `${n} is still asking for login after signing in — the session may have been flagged; try Test login in Social accounts`;
 };
 
@@ -465,7 +466,10 @@ export async function collectSocial(url, platform, deps) {
     acct = loadAccount(platform);
     if (acct && !loggedInNow) {
       const cooling = acct.failedAt && Date.now() - acct.failedAt < COOLDOWN_MS && acct.status !== 'connected';
-      if (!cooling) {
+      // A session signed in recently is not expired, so this wall is specific to the link (private page, members-only group…).
+      // Re-logging in for every such link is what makes Facebook raise a checkpoint and wipe the good session.
+      const freshSession = acct.status === 'connected' && acct.storageState && Date.now() - Date.parse(acct.lastLoginAt || 0) < COOLDOWN_MS;
+      if (!cooling && !freshSession) {
         log?.('INFO', `${PLATFORMS[platform].name} login required — signing in with the saved account`);
         const status = await ensureSession(platform, deps, { force: true });
         loggedInNow = true;

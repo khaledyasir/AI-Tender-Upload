@@ -965,7 +965,8 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
     const why = stats
       ? `Read ${stats.posts} post(s)${stats.older ? `; ${stats.older} older than the start date were not read${stats.notOpened ? ` (${stats.notOpened} not even opened)` : ''}` : ''}${stats.outside ? `; ${stats.outside} newer than the end date were not read` : ''} — no tender in the rest.`
       : 'No tender found in this post (it may not be a tender, or the images were unreadable).';
-    return { tenders: [], errors: [{ url, error: [why, collectNote].filter(Boolean).join(' ') }] };
+    // the page WAS read — there is simply nothing to save, so it counts as "nothing new", not a failure (Re-run failed skips it)
+    return { tenders: [], errors: [], skipped: true, message: [why, collectNote].filter(Boolean).join(' ') };
   }
   log('OK', `social result: ${tenders.length} tender(s)${note ? ` — ${note}` : ''}`);
   return { tenders, errors: [], note };
