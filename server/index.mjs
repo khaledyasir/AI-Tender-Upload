@@ -7,10 +7,10 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { extractTenderFromUrl, testSocialLogin } from './extract-url.mjs';
+import { extractTenderFromUrl, testSocialLogin, submitSocialCode } from './extract-url.mjs';
 import { inspectFile } from './lib/links-from-file.mjs';
 import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
-import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured } from './lib/social.mjs';
+import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection } from './lib/db.mjs';
 import { logUsage } from './lib/usage.mjs';
@@ -693,6 +693,26 @@ app.post('/api/social/:platform/test', requireRole('admin'), async (req, res) =>
   } catch (err) {
     console.error('[social] test login failed:', err);
     res.status(500).json({ error: 'Login test failed — see the server log.' });
+  }
+});
+app.post('/api/social/:platform/cookies', requireRole('admin'), (req, res) => {
+  const p = socialPlatformOr404(req, res);
+  if (!p) return;
+  try {
+    importSessionCookies(p, req.body?.cookies);
+    res.json(socialStatus());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+app.post('/api/social/:platform/code', requireRole('admin'), async (req, res) => {
+  const p = socialPlatformOr404(req, res);
+  if (!p) return;
+  try {
+    const status = await submitSocialCode(p, req.body?.code, (lvl, msg) => console.log(`[social:${p}] ${lvl} ${msg}`));
+    res.json({ status, ...socialStatus() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
   }
 });
 app.delete('/api/social/:platform', requireRole('admin'), (req, res) => {

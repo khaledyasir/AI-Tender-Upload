@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { assertFetchableUrl, safeGet, startEgressProxy, isInsecureHost } from './lib/safe-net.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { promptLists } from './lib/matching.mjs';
-import { socialPlatform, collectSocial, ensureSession } from './lib/social.mjs';
+import { socialPlatform, collectSocial, ensureSession, submitLoginCode } from './lib/social.mjs';
 
 // SSRF defences live in lib/safe-net.mjs (DNS-pinned lookups + the browser's egress proxy).
 export { assertFetchableUrl };
@@ -976,6 +976,9 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
 export async function testSocialLogin(platform, log = () => {}) {
   return ensureSession(platform, { log, newContext }, { force: true });
 }
+
+/** Admin: finish a login that is waiting for the code the platform sent. */
+export const submitSocialCode = (platform, code, log = () => {}) => submitLoginCode(platform, code, { log });
 
 /**
  * Extract every tender reachable from `url`.

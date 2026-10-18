@@ -9,7 +9,7 @@ type PlatformStatus = {
   name: string;
   configured: boolean;
   username: string;
-  status: "none" | "unknown" | "connected" | "needs_verification" | "bad_credentials" | "error";
+  status: "none" | "unknown" | "connected" | "needs_verification" | "code_needed" | "bad_credentials" | "error";
   lastLoginAt: string;
   lastError: string;
 };
@@ -18,6 +18,8 @@ type Status = { keyConfigured: boolean; platforms: Record<string, PlatformStatus
 export function SocialAccounts({ language }: { language: "en" | "ar" }) {
   const [data, setData] = useState<Status | null>(null);
   const [form, setForm] = useState<Record<string, { username: string; password: string }>>({});
+  const [codes, setCodes] = useState<Record<string, string>>({});
+  const [cookieText, setCookieText] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
 
@@ -57,6 +59,7 @@ export function SocialAccounts({ language }: { language: "en" | "ar" }) {
       unknown: ["Saved — not tested", "محفوظ — لم يُختبر", "neutral"],
       connected: ["Connected", "متصل", "ok"],
       needs_verification: ["Needs verification", "يحتاج تحققاً", "warn"],
+      code_needed: ["Waiting for code", "بانتظار الرمز", "warn"],
       bad_credentials: ["Wrong password", "كلمة مرور خاطئة", "bad"],
       error: ["Login failed", "فشل الدخول", "bad"],
     };
@@ -94,6 +97,58 @@ export function SocialAccounts({ language }: { language: "en" | "ar" }) {
               {st.lastLoginAt && <small>{text(language, "Last login", "آخر دخول")}: {new Date(st.lastLoginAt).toLocaleString()}</small>}
             </div>
             {st.lastError && st.status !== "connected" && <p className="soc-err"><AlertCircle size={13} /> {st.lastError}</p>}
+            {st.configured && st.status !== "connected" && (
+              <details className="soc-cookies">
+                <summary>{text(language, "Easiest: use cookies from your normal browser (no login, no code)", "الأسهل: استخدم كوكيز متصفحك العادي (بدون دخول أو رمز)")}</summary>
+                <ol className="profile-note">
+                  <li>{text(language, `Log in to ${st.name} in your normal browser (Chrome/Edge).`, `سجّل الدخول إلى ${st.name} في متصفحك العادي.`)}</li>
+                  <li>{text(language, "Install the “Cookie-Editor” extension, open it on the site, press Export → JSON.", "ثبّت إضافة Cookie-Editor وافتحها في الموقع ثم Export ← JSON.")}</li>
+                  <li>{text(language, "Paste it here and press Use cookies.", "الصقه هنا ثم اضغط استخدام الكوكيز.")}</li>
+                </ol>
+                <textarea
+                  dir="ltr"
+                  rows={3}
+                  placeholder='[{"name":"c_user", ...}]'
+                  value={cookieText[p] ?? ""}
+                  onChange={(e) => setCookieText({ ...cookieText, [p]: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={!!busy || !cookieText[p]?.trim()}
+                  onClick={async () => {
+                    const ok = await call(`ck-${p}`, `/api/social/${p}/cookies`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cookies: cookieText[p] }) });
+                    if (ok) setCookieText({ ...cookieText, [p]: "" });
+                  }}
+                >
+                  {busy === `ck-${p}` ? <Loader size={14} className="spin" /> : <KeyRound size={14} />} {text(language, "Use cookies", "استخدام الكوكيز")}
+                </button>
+              </details>
+            )}
+            {st.status === "code_needed" && (
+              <div className="soc-form">
+                <input
+                  dir="ltr"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder={text(language, "Code sent by " + st.name, "الرمز المرسل من " + st.name)}
+                  value={codes[p] ?? ""}
+                  onChange={(e) => setCodes({ ...codes, [p]: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={!!busy || !codes[p]?.trim()}
+                  onClick={async () => {
+                    const ok = await call(`code-${p}`, `/api/social/${p}/code`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: codes[p] }) });
+                    if (ok) setCodes({ ...codes, [p]: "" });
+                    else load();
+                  }}
+                >
+                  {busy === `code-${p}` ? <Loader size={14} className="spin" /> : <CheckCircle2 size={14} />} {text(language, "Submit code", "إرسال الرمز")}
+                </button>
+              </div>
+            )}
             <div className="soc-form">
               <input
                 dir="ltr"
