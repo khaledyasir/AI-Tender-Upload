@@ -16,6 +16,11 @@ npm run build || { echo "[update] BUILD FAILED - the old build is still being se
 if command -v pm2 >/dev/null 2>&1 && pm2 describe tenderjo >/dev/null 2>&1; then
   echo "[update] restarting pm2 app 'tenderjo'"
   pm2 restart tenderjo
+elif sc.exe query "${TENDERJO_SERVICE:-TenderJoIntelligence}" >/dev/null 2>&1; then
+  # Windows service (NSSM). Needs an elevated (Administrator) prompt, or net stop is refused.
+  svc="${TENDERJO_SERVICE:-TenderJoIntelligence}"
+  echo "[update] restarting Windows service '$svc'"
+  net stop "$svc" && net start "$svc" || echo "[update] could not restart '$svc' - run this from an Administrator prompt, or: net stop $svc && net start $svc"
 else
-  echo "[update] done - restart the server (not running under PM2 as 'tenderjo')"
+  echo "[update] done - restart the server (no PM2 app 'tenderjo' or Windows service 'TenderJoIntelligence' found)"
 fi
