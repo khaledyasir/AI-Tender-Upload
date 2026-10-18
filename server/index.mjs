@@ -515,7 +515,7 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
 // so a re-loaded bookmarks queue can show that and let the user pick a
 // starting point instead of blindly re-walking links they already did.
 app.post('/api/url-state/check', async (req, res) => {
-  const urls = Array.isArray(req.body?.urls) ? req.body.urls.filter((u) => typeof u === 'string').slice(0, 300) : [];
+  const urls = Array.isArray(req.body?.urls) ? req.body.urls.filter((u) => typeof u === 'string') : [];
   if (!urls.length) return res.json({});
   try {
     const conn = await getConnection();
@@ -527,8 +527,7 @@ app.post('/api/url-state/check', async (req, res) => {
 });
 
 // Bookmark-batch queue (URL tab) — saved per country so it survives a reload.
-// Bounded defensively: the queue UI itself caps at 250 links, this just
-// refuses to persist anything wildly larger than that.
+// No link cap in the UI; this only refuses to persist something absurdly large.
 app.get('/api/bookmark-queue', async (req, res) => {
   const country = String(req.query.country || '').toUpperCase();
   if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
@@ -551,7 +550,7 @@ app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
   if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
   const items = Array.isArray(req.body?.items) ? req.body.items.map((it) => (it?.status === 'running' ? { ...it, status: 'pending' } : it)) : null;
   if (!items) return res.status(400).json({ error: 'expected { items: [...] }' });
-  if (items.length > 300) return res.status(400).json({ error: 'at most 300 items' });
+  if (items.length > 20000) return res.status(400).json({ error: 'at most 20000 items' });
   try {
     const conn = await getConnection();
     await conn.request()
@@ -614,13 +613,18 @@ app.get('/api/bookmark-files', async (req, res) => {
   if (!country) return res.status(400).json({ error: 'country must be a 2-letter code' });
   try {
     const conn = await getConnection();
-    const r = await conn.request().input('p', sql.NVarChar(20), `${country}::%`).query(
-      `SELECT TOP (${RECENT_FILES}) id, name, links_json, created_at FROM bookmark_files WHERE name LIKE @p ORDER BY id DESC`);
+    // Pinned files (name starts with "*", a character no file name can contain) are always listed, first, and never trimmed.
+    const r = await conn.request().input('p', sql.NVarChar(20), `${country}::%`).input('pin', sql.NVarChar(20), `${country}::*%`).query(
+      `SELECT id, name, links_json, created_at FROM bookmark_files
+        WHERE name LIKE @p AND (name LIKE @pin OR id IN (SELECT TOP (${RECENT_FILES}) id FROM bookmark_files WHERE name LIKE @p AND name NOT LIKE @pin ORDER BY id DESC))
+        ORDER BY CASE WHEN name LIKE @pin THEN 0 ELSE 1 END, id DESC`);
     res.json({
       files: r.recordset.map((f) => {
         let links = [];
         try { links = JSON.parse(f.links_json); } catch { /* corrupt row → empty */ }
-        return { id: f.id, name: f.name.slice(country.length + 2), createdAt: f.created_at, links: Array.isArray(links) ? links : [] };
+        const rest = f.name.slice(country.length + 2);
+        const pinned = rest.startsWith('*');
+        return { id: f.id, name: pinned ? rest.slice(1) : rest, pinned, createdAt: f.created_at, links: Array.isArray(links) ? links : [] };
       }),
     });
   } catch (err) {
@@ -633,21 +637,44 @@ app.post('/api/bookmark-files', requireRole('editor'), async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 200);
   const country = countryParam(req.body?.country);
   const links = Array.isArray(req.body?.links)
-    ? req.body.links.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 300)
+    ? req.body.links.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 20000)
     : [];
   if (!name || !country || !links.length) return res.status(400).json({ error: 'expected { name, country, links: [...] }' });
   try {
     const conn = await getConnection();
-    const rq = conn.request().input('n', sql.NVarChar(200), `${country}::${name.slice(0, 190)}`).input('p', sql.NVarChar(20), `${country}::%`).input('j', sql.NVarChar(sql.MAX), JSON.stringify(links));
-    // Same name replaces the old copy (re-uploading a re-exported file), then trim this country's list to the newest N.
+    const plain = `${country}::${name.slice(0, 190)}`;
+    const rq = conn.request().input('n', sql.NVarChar(200), plain).input('pn', sql.NVarChar(200), `${country}::*${name.slice(0, 190)}`).input('p', sql.NVarChar(20), `${country}::%`).input('pin', sql.NVarChar(20), `${country}::*%`).input('j', sql.NVarChar(sql.MAX), JSON.stringify(links));
+    // Same name replaces the old copy (re-uploading a re-exported file) and stays pinned if it was; then trim the
+    // UNPINNED files of this country to the newest N.
     await rq.query(`
-      DELETE FROM bookmark_files WHERE name = @n;
-      INSERT INTO bookmark_files (name, links_json) VALUES (@n, @j);
-      DELETE FROM bookmark_files WHERE name LIKE @p AND id NOT IN (SELECT TOP (${RECENT_FILES}) id FROM bookmark_files WHERE name LIKE @p ORDER BY id DESC);`);
+      DECLARE @was_pinned INT = (SELECT COUNT(*) FROM bookmark_files WHERE name = @pn);
+      DELETE FROM bookmark_files WHERE name IN (@n, @pn);
+      INSERT INTO bookmark_files (name, links_json) VALUES (CASE WHEN @was_pinned > 0 THEN @pn ELSE @n END, @j);
+      DELETE FROM bookmark_files WHERE name LIKE @p AND name NOT LIKE @pin AND id NOT IN (SELECT TOP (${RECENT_FILES}) id FROM bookmark_files WHERE name LIKE @p AND name NOT LIKE @pin ORDER BY id DESC);`);
     res.json({ ok: true });
   } catch (err) {
     console.error('Error saving bookmark file', err);
     res.status(500).json({ error: 'Failed to save recent file' });
+  }
+});
+
+// Pin / unpin a recent file: pinned files stay in the list instead of being pushed out by newer uploads.
+app.patch('/api/bookmark-files/:id/pin', requireRole('editor'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  try {
+    const conn = await getConnection();
+    const row = (await conn.request().input('id', sql.Int, id).query('SELECT name FROM bookmark_files WHERE id = @id')).recordset[0];
+    if (!row) return res.status(404).json({ error: 'No such file' });
+    const m = /^([A-Z]{2})::(\*?)(.*)$/s.exec(row.name);
+    if (!m) return res.status(400).json({ error: 'This older file has no region and cannot be pinned — load it again first.' });
+    const next = `${m[1]}::${req.body?.pinned ? '*' : ''}${m[3]}`;
+    await conn.request().input('id', sql.Int, id).input('n', sql.NVarChar(200), next).query(
+      'DELETE FROM bookmark_files WHERE name = @n AND id <> @id; UPDATE bookmark_files SET name = @n WHERE id = @id;');
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error pinning bookmark file', err);
+    res.status(500).json({ error: 'Failed to pin the file' });
   }
 });
 

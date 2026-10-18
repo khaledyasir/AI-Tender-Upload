@@ -2288,3 +2288,14 @@ html, body { overflow-x: hidden; }
 .bm-range button { padding: 3px 10px; border: 1px solid #cbdede; border-radius: 12px; background: #fff; color: var(--teal); font-size: 10.5px; font-weight: 600; cursor: pointer; }
 .bm-range button:disabled { opacity: .4; cursor: default; }
 .bm-range small { color: #8aa0a1; font-weight: 400; }
+
+/* Pin button next to a recent file */
+.bm-file-wrap { display: flex; align-items: stretch; flex: 0 0 auto; }
+.bm-file-wrap .bm-file { border-start-end-radius: 0; border-end-end-radius: 0; }
+.bm-pin { display: inline-flex; align-items: center; padding: 0 7px; border: 1px solid #cfe2df; border-inline-start: 0; border-radius: 0 8px 8px 0; background: #f6fbfa; color: #8aa0a1; cursor: pointer; }
+[dir="rtl"] .bm-pin { border-radius: 8px 0 0 8px; }
+.bm-pin:hover:not(:disabled) { color: var(--teal); background: #fff; }
+.bm-pin:disabled { cursor: default; opacity: .5; }
+.bm-file-wrap.pinned .bm-file, .bm-file-wrap.pinned .bm-pin { border-color: var(--teal); }
+.bm-file-wrap.pinned .bm-pin { color: var(--teal); }
+.bm-file-wrap.pinned .bm-pin svg { fill: currentColor; }

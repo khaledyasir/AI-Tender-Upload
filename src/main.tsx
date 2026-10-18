@@ -41,6 +41,7 @@ import {
   Lock,
   Paperclip,
   History,
+  Pin,
   PlayCircle,
   Clock,
   Timer,
@@ -96,7 +97,6 @@ import {
 } from "./lib";
 import pkg from "../package.json";
 
-const MAX_QUEUE = 250; // bookmark-batch queue cap
 
 // ISO dates compare as strings. A bound is only active when set; a tender with no
 // readable date can't be placed in a range, so it's hidden while one is active.
@@ -898,7 +898,12 @@ function App() {
   const [bmReading, setBmReading] = useState(false);
   const [bmError, setBmError] = useState<{ title: string; hint?: string } | null>(null); // why the last file could not be imported
   const [recentError, setRecentError] = useState("");
-  const [recentFiles, setRecentFiles] = useState<{ id: number; name: string; createdAt: string; links: string[] }[]>([]);
+  const [recentFiles, setRecentFiles] = useState<{ id: number; name: string; pinned?: boolean; createdAt: string; links: string[] }[]>([]);
+  const togglePin = (f: { id: number; pinned?: boolean }) =>
+    fetch(`/api/bookmark-files/${f.id}/pin`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pinned: !f.pinned }) })
+      .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${r.status}`); })
+      .then(refreshRecentFiles)
+      .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
   const refreshRecentFiles = () =>
     fetch(`/api/bookmark-files?country=${countryCode}`)
       .then(async (r) => {
@@ -983,7 +988,7 @@ function App() {
     addLinksToQueue(found);
   };
 
-  // Append links to the queue (dedupe'd, capped). Used by the bookmarks file,
+  // Append links to the queue (dedupe'd). Used by the bookmarks file,
   // the "Recent files" picker, the paste box and the single-link "Add to list".
   // `replace` swaps the whole list for these links (picking a recent file) instead of appending.
   const addLinksToQueue = (found: string[], replace = false) => {
@@ -998,25 +1003,13 @@ function App() {
       setQueue([]);
     }
     const existing = new Set((replace ? [] : queue).map((it) => it.url));
-    const roomLeft = Math.max(0, MAX_QUEUE - (replace ? 0 : queue.length));
-    let added = found.filter((u) => !existing.has(u));
-    const truncated = added.length > roomLeft;
-    added = added.slice(0, roomLeft);
+    const added = found.filter((u) => !existing.has(u));
     if (!added.length) {
-      setUrlNotice(
-        truncated
-          ? text(language, `Queue is already at the ${MAX_QUEUE}-link cap.`, `القائمة وصلت إلى الحد الأقصى ${MAX_QUEUE} رابط.`)
-          : text(language, "Those links are already in the queue.", "هذه الروابط موجودة بالفعل في القائمة."),
-      );
+      setUrlNotice(text(language, "Those links are already in the queue.", "هذه الروابط موجودة بالفعل في القائمة."));
       return;
     }
     setQueue((q) => [...(replace ? [] : q), ...added.map((url) => ({ url, status: "pending" as const, found: 0 }))]);
     // new links arrive ticked, so the button's count simply grows.
-    if (truncated) {
-      setUrlNotice(
-        text(language, `Added ${added.length} — the rest would exceed the ${MAX_QUEUE}-link cap.`, `أُضيف ${added.length} — البقية تتجاوز الحد الأقصى ${MAX_QUEUE} رابط.`),
-      );
-    }
     // Look up which of these were already checked before (any earlier run —
     // this session or not), so the list shows it and "Start from here" has
     // something to go on. Best-effort: a failed lookup just leaves items
@@ -2060,19 +2053,30 @@ function App() {
                     ) : (
                       <div className="bm-recent-list">
                         {recentFiles.map((f) => (
-                          <button
-                            key={f.id}
-                            type="button"
-                            className="bm-file"
-                            title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")} — ${text(language, "click to switch the list to this file", "انقر لتبديل القائمة إلى هذا الملف")}`}
-                            onClick={() => addLinksToQueue(f.links, true)}
-                          >
-                            <FileText size={16} />
-                            <span className="bm-file-name">{f.name}</span>
-                            <span className="bm-file-meta">
-                              {f.links.length} {text(language, "links", "روابط")} · {new Date(f.createdAt).toLocaleDateString()}
-                            </span>
-                          </button>
+                          <div key={f.id} className={`bm-file-wrap${f.pinned ? " pinned" : ""}`}>
+                            <button
+                              type="button"
+                              className="bm-file"
+                              title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")} — ${text(language, "click to switch the list to this file", "انقر لتبديل القائمة إلى هذا الملف")}`}
+                              onClick={() => addLinksToQueue(f.links, true)}
+                            >
+                              <FileText size={16} />
+                              <span className="bm-file-name">{f.name}</span>
+                              <span className="bm-file-meta">
+                                {f.links.length} {text(language, "links", "روابط")} · {new Date(f.createdAt).toLocaleDateString()}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="bm-pin"
+                              disabled={!canWrite}
+                              aria-pressed={!!f.pinned}
+                              title={f.pinned ? text(language, "Unpin — it can be pushed out by newer files", "إلغاء التثبيت — قد تحل محله ملفات أحدث") : text(language, "Pin — keep this file here", "تثبيت — إبقاء هذا الملف هنا")}
+                              onClick={() => togglePin(f)}
+                            >
+                              <Pin size={13} />
+                            </button>
+                          </div>
                         ))}
                       </div>
                     )}

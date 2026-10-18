@@ -34,16 +34,19 @@ export async function saveUrlState(pool, url, contentHash, status) {
 // instead of re-checking links they know are already done.
 export async function getUrlStates(pool, urls) {
   if (!urls.length) return {};
-  const request = pool.request();
   const hashes = urls.map(urlHash);
-  const placeholders = hashes.map((h, i) => {
-    request.input(`h${i}`, sql.NVarChar(64), h);
-    return `@h${i}`;
-  });
-  const r = await request.query(
-    `SELECT url_hash, last_seen_at, last_status FROM scrape_url_state WHERE url_hash IN (${placeholders.join(',')})`,
-  );
-  const byHash = new Map(r.recordset.map((row) => [row.url_hash, row]));
+  const byHash = new Map();
+  for (let at = 0; at < hashes.length; at += 1000) { // SQL Server allows ~2100 parameters per query
+    const request = pool.request();
+    const placeholders = hashes.slice(at, at + 1000).map((h, i) => {
+      request.input(`h${i}`, sql.NVarChar(64), h);
+      return `@h${i}`;
+    });
+    const r = await request.query(
+      `SELECT url_hash, last_seen_at, last_status FROM scrape_url_state WHERE url_hash IN (${placeholders.join(',')})`,
+    );
+    r.recordset.forEach((row) => byHash.set(row.url_hash, row));
+  }
   const out = {};
   urls.forEach((u, i) => {
     const row = byHash.get(hashes[i]);
