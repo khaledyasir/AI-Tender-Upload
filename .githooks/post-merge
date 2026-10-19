@@ -8,6 +8,9 @@ cd "$(git rev-parse --show-toplevel)" || exit 0
 if git diff --name-only ORIG_HEAD HEAD 2>/dev/null | grep -qE '^package(-lock)?\.json$'; then
   echo "[update] dependencies changed - npm install"
   npm install
+  # npm rewrites the lockfile on install; a dirty lockfile makes the NEXT `git pull` abort
+  # ("local changes would be overwritten"), so put the committed copy back.
+  git checkout -- package-lock.json 2>/dev/null
 fi
 
 echo "[update] building the UI"
