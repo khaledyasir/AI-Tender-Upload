@@ -56,3 +56,17 @@ export function requireRole(minRole) {
     next();
   };
 }
+
+// ── Per-user country access ────────────────────────────────────────────────
+// Stored as 'JO,PS'. An empty list means "every country". Admins are never restricted.
+export const parseCountries = (v) =>
+  [...new Set(String(v || '').split(',').map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c)))];
+export const cleanCountries = (v) =>
+  parseCountries(Array.isArray(v) ? v.join(',') : v);
+
+/** The countries a signed-in user is limited to ([] = no limit). */
+export const allowedCountries = (user) => (user?.role === 'admin' ? [] : user?.countries || []);
+export const mayUseCountry = (user, code) => {
+  const list = allowedCountries(user);
+  return !list.length || list.includes(String(code || '').toUpperCase());
+};

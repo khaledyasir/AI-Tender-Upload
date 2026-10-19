@@ -142,3 +142,14 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   return res;
 };
+
+// Countries this account is limited to ([] = all). Set at sign-in and from /api/me before the app shows;
+// the server enforces it too, this only hides what would be refused.
+let allowedCountries: string[] = [];
+export const setAllowedCountries = (c: unknown) => {
+  allowedCountries = Array.isArray(c) ? c.filter((x): x is string => typeof x === "string") : [];
+};
+export const onlyAllowed = <T extends { code: string }>(list: T[]) => {
+  const shown = allowedCountries.length ? list.filter((c) => allowedCountries.includes(c.code)) : list;
+  return shown.length ? shown : list;
+};

@@ -240,6 +240,21 @@ const completeCategories = (t: Partial<Tender>) => {
   return { categoryIds, categoryId: categoryIds[0] || 0 };
 };
 
+// The site opens in Arabic; the choice of English is remembered on this device.
+export const getLang = (): "en" | "ar" => {
+  try { return localStorage.getItem("tj.lang") === "en" ? "en" : "ar"; } catch { return "ar"; }
+};
+export const saveLang = (l: "en" | "ar") => { try { localStorage.setItem("tj.lang", l); } catch { /* storage blocked */ } };
+
+// A tender with no deadline gets one a week after its publish date ("" if the publish date is unreadable).
+export const weekAfter = (publishDate?: string) => {
+  const iso = toISODate(publishDate);
+  if (!iso) return "";
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 7);
+  return d.toISOString().slice(0, 10);
+};
+
 export const completeTender = (tender: Partial<Tender>): Tender => ({
   ...emptyTender,
   ...tender,
@@ -258,6 +273,7 @@ export const completeTender = (tender: Partial<Tender>): Tender => ({
   sourceName: tender.sourceName || "",
   // Keep the real extracted/stored date; "" renders as "-" rather than a fake today.
   publishDate: (tender.publishDate || "").trim(),
+  deadline: (tender.deadline || "").trim() || weekAfter(tender.publishDate),
   uploadedAt: tender.uploadedAt || new Date().toISOString(),
 });
 

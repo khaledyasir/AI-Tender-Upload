@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Globe2 } from "lucide-react";
 import { Country, countries, text } from "./lib";
+import { onlyAllowed } from "./auth";
 
 const flagSrc = (code: string) => (code === "WW" ? "/flags/global.svg" : `/flags/${code.toLowerCase()}.svg`);
 
@@ -64,7 +65,7 @@ export function CountryPicker({
             </div>
           </div>
           <div className="country-picker-list">
-            {countries.map((country) => (
+            {onlyAllowed(countries).map((country) => (
               <button
                 key={country.code}
                 className={country.code === selected.code ? "selected" : ""}

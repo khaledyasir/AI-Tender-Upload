@@ -24,7 +24,7 @@ import { loadRefs, applyRefs, searchRows, invalidateRefs } from './lib/matching.
 import { approvalProblems, toExportPayload } from './lib/export.mjs';
 import { addPendingSource, importSources } from './lib/sources.mjs';
 import { parseCsv } from './lib/csv.mjs';
-import { ROLES, hashPassword, verifyPassword, requireRole } from './lib/user-auth.mjs';
+import { ROLES, hashPassword, verifyPassword, requireRole, parseCountries, cleanCountries, allowedCountries, mayUseCountry } from './lib/user-auth.mjs';
 import {
   todayISO,
   extractionPrompt,
@@ -119,6 +119,40 @@ app.use('/api', (req, res, next) => {
 
 app.use(express.json({ limit: '50mb' }));
 
+// Country access: a user limited to some countries (Users page) gets a 403 for any other country,
+// in the query string or the JSON body. Multipart uploads are checked inside their routes.
+app.use('/api', (req, res, next) => {
+  if (!allowedCountries(req.user).length) return next();
+  const fields = [
+    req.query?.country, req.query?.countryCode,
+    req.body?.country, req.body?.countryCode, req.body?.region,
+    ...(Array.isArray(req.body?.tenders) ? req.body.tenders.map((t) => t?.country) : []),
+  ];
+  // Fail closed: ?country[]=SA or {"country":["SA"]} must not slip past as "not a string" and then be read as SA by a route.
+  if (fields.some((c) => c != null && typeof c !== 'string'))
+    return res.status(400).json({ error: 'Please choose a country first' });
+  const asked = fields.filter((c) => typeof c === 'string' && c.trim());
+  if (asked.some((c) => !mayUseCountry(req.user, c)))
+    return res.status(403).json({ error: 'Your account does not have access to that country. Ask an administrator to add it.' });
+  next();
+});
+
+// For routes that address a row by id: is that row in a country this user may use? (table/column are fixed strings.)
+const NO_COUNTRY_ACCESS = { error: 'Your account does not have access to that country. Ask an administrator to add it.' };
+async function rowCountryOk(req, conn, table, column, id) {
+  if (!allowedCountries(req.user).length || !Number.isInteger(Number(id)) || !Number(id)) return true;
+  const r = await conn.request().input('id', sql.Int, Number(id)).query(`SELECT ${column} AS c FROM ${table} WHERE id = @id`);
+  return !r.recordset.length || mayUseCountry(req.user, r.recordset[0].c);
+}
+
+// SQL fragment limiting a list to the user's countries when no single country was asked for.
+function countryScope(req, request, column) {
+  const list = allowedCountries(req.user);
+  if (!list.length) return '';
+  const ph = list.map((c, i) => { request.input(`sc${i}`, sql.NVarChar(10), c); return `@sc${i}`; });
+  return `${column} IN (${ph.join(',')})`;
+}
+
 app.post('/api/login', async (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) return res.status(401).json({ error: 'Invalid username or password' });
@@ -127,7 +161,7 @@ app.post('/api/login', async (req, res) => {
   try {
     const conn = await getConnection();
     const r = await conn.request().input('u', sql.NVarChar(50), String(username).trim())
-      .query('SELECT id, username, password_hash, password_salt, role, active FROM users WHERE username = @u');
+      .query('SELECT id, username, password_hash, password_salt, role, active, countries FROM users WHERE username = @u');
     const row = r.recordset[0];
     // Run the same scrypt-cost check either way, if a missing user short-
     // circuited before ever hashing, response time would leak which
@@ -141,8 +175,9 @@ app.post('/api/login', async (req, res) => {
     }
     clearLoginFailures(username);
     const token = crypto.randomUUID();
-    sessions.set(token, { id: row.id, username: row.username, role: row.role, createdAt: Date.now() });
-    res.json({ token, user: row.username, role: row.role });
+    const countries = row.role === 'admin' ? [] : parseCountries(row.countries);
+    sessions.set(token, { id: row.id, username: row.username, role: row.role, countries, createdAt: Date.now() });
+    res.json({ token, user: row.username, role: row.role, countries });
   } catch (err) {
     console.error('Error logging in', err);
     res.status(500).json({ error: 'Login failed' });
@@ -158,7 +193,7 @@ app.post('/api/logout', (req, res) => {
 // an admin changes this user's permissions, the NEXT request will 403 and the
 // UI can re-fetch this to explain why, instead of just failing silently.
 app.get('/api/me', (req, res) => {
-  res.json({ username: req.user.username, role: req.user.role });
+  res.json({ username: req.user.username, role: req.user.role, countries: allowedCountries(req.user) });
 });
 
 // Any signed-in user changes their OWN password. Needs the current one (so a stolen
@@ -205,9 +240,9 @@ app.get('/api/users', requireRole('admin'), async (req, res) => {
   try {
     const conn = await getConnection();
     const r = await conn.request().query(
-      'SELECT id, username, role, active, created_at, created_by FROM users ORDER BY id',
+      'SELECT id, username, role, active, created_at, created_by, countries FROM users ORDER BY id',
     );
-    res.json(r.recordset);
+    res.json(r.recordset.map((u) => ({ ...u, countries: parseCountries(u.countries) })));
   } catch (err) {
     console.error('Error listing users', err);
     res.status(500).json({ error: 'Failed to list users' });
@@ -236,9 +271,10 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
       .input('s', sql.NVarChar(64), salt)
       .input('r', sql.NVarChar(20), role)
       .input('cb', sql.NVarChar(50), req.user.username)
+      .input('c', sql.NVarChar(500), cleanCountries(req.body?.countries).join(','))
       .query(
-        `INSERT INTO users (username, password_hash, password_salt, role, created_by) ` +
-        `OUTPUT INSERTED.id VALUES (@u, @h, @s, @r, @cb)`,
+        `INSERT INTO users (username, password_hash, password_salt, role, created_by, countries) ` +
+        `OUTPUT INSERTED.id VALUES (@u, @h, @s, @r, @cb, @c)`,
       );
     res.status(201).json({ id: ins.recordset[0].id, username, role });
   } catch (err) {
@@ -275,6 +311,7 @@ app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
     const rq = conn.request().input('id', sql.Int, id);
     if (role != null) { sets.push('role = @r'); rq.input('r', sql.NVarChar(20), role); }
     if (active != null) { sets.push('active = @a'); rq.input('a', sql.Bit, active ? 1 : 0); }
+    if (req.body?.countries != null) { sets.push('countries = @c'); rq.input('c', sql.NVarChar(500), cleanCountries(req.body.countries).join(',')); }
     if (password != null) {
       const { salt, hash } = hashPassword(password);
       sets.push('password_hash = @h', 'password_salt = @s');
@@ -441,6 +478,8 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
   const countryCode = (request.body.country || 'JO').toUpperCase();
   if (!/^[A-Z]{2}$/.test(countryCode))
     return response.status(400).json({ error: 'Please choose a country first' });
+  if (!mayUseCountry(request.user, countryCode))
+    return response.status(403).json({ error: 'Your account does not have access to that country. Ask an administrator to add it.' });
   const sourceId = request.body.sourceId ? parseInt(request.body.sourceId, 10) : null;
   const currentDate = todayISO();
   const many = request.files.length > 1;
@@ -951,6 +990,9 @@ app.get('/api/watchlists', async (req, res) => {
     if (/^[A-Za-z]{2}$/.test(req.query.country || '')) {
       q += ' WHERE country_code = @c';
       rq.input('c', sql.NVarChar(10), String(req.query.country).toUpperCase());
+    } else {
+      const scope = countryScope(req, rq, 'country_code');
+      if (scope) q += ` WHERE ${scope}`;
     }
     const r = await rq.query(q + ' ORDER BY id');
     res.json(r.recordset.map(mapWatchlistRow));
@@ -1081,6 +1123,7 @@ app.put('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'That item could not be found. Refresh the page and try again' });
     const conn = await getConnection();
+    if (!(await rowCountryOk(req, conn, 'watchlists', 'country_code', id))) return res.status(403).json(NO_COUNTRY_ACCESS);
     const rq = conn.request().input('id', sql.Int, id);
     const sets = [];
     if (req.body?.name != null) { sets.push('name = @name'); rq.input('name', sql.NVarChar(200), String(req.body.name).trim()); }
@@ -1103,6 +1146,7 @@ app.put('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
 app.delete('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
   try {
     const conn = await getConnection();
+    if (!(await rowCountryOk(req, conn, 'watchlists', 'country_code', parseInt(req.params.id, 10)))) return res.status(403).json(NO_COUNTRY_ACCESS);
     await conn.request().input('id', sql.Int, parseInt(req.params.id, 10))
       .query('DELETE FROM watchlists WHERE id = @id');
     res.json({ ok: true });
@@ -1198,6 +1242,9 @@ app.get('/api/scrape-runs', async (req, res) => {
     if (/^[A-Za-z]{2}$/.test(req.query.country || '')) {
       where = ' WHERE country_code = @c';
       rq.input('c', sql.NVarChar(10), String(req.query.country).toUpperCase());
+    } else {
+      const scope = countryScope(req, rq, 'country_code');
+      if (scope) where = ` WHERE ${scope}`;
     }
     const r = await rq.query(`SELECT TOP (@n) * FROM scrape_runs${where} ORDER BY id DESC`);
     res.json(r.recordset.map((row) => {
@@ -1239,6 +1286,9 @@ app.get('/api/tenders', async (req, res) => {
     if (country && /^[A-Za-z]{2}$/.test(country)) {
       where.push('t.country_code = @country');
       request.input('country', sql.NVarChar(10), String(country).toUpperCase());
+    } else {
+      const scope = countryScope(req, request, 't.country_code');
+      if (scope) where.push(scope);
     }
     if (kind === 'url') where.push("t.source_url <> ''");
     else if (kind === 'images') where.push("t.source_url = ''");
@@ -1316,6 +1366,8 @@ app.post('/api/upload-attachment', requireRole('editor'), upload.single('file'),
   const countryCode = (req.body.country || 'JO').toUpperCase();
   if (!/^[A-Z]{2}$/.test(countryCode))
     return res.status(400).json({ error: 'Please choose a country first' });
+  if (!mayUseCountry(req.user, countryCode))
+    return res.status(403).json({ error: 'Your account does not have access to that country. Ask an administrator to add it.' });
   const dir = path.join(dataBaseDir, countryCode, 'attachments');
   fs.mkdirSync(dir, { recursive: true });
   const ext = EXT_BY_TYPE[req.file.mimetype] || 'bin';
@@ -1328,6 +1380,7 @@ app.post('/api/tenders', requireRole('editor'), async (req, res) => {
   try {
     const t = req.body;
     const conn = await getConnection();
+    if (!(await rowCountryOk(req, conn, 'tenders', 'country_code', t?.id))) return res.status(403).json(NO_COUNTRY_ACCESS);
 
     // Validate/complete the live-id fields (ad type, 1-10 categories, publisher link).
     applyRefs(await loadRefs(conn), t);
@@ -1448,6 +1501,10 @@ app.get('/api/export/tenders', requireRole('editor'), async (req, res) => {
     if (req.query.all !== '1') where.push("(t.exported_at < '1901-01-01' OR t.exported_at < t.updated_at)");
     const country = String(req.query.country || '').toUpperCase();
     if (/^[A-Z]{2}$/.test(country)) where.push('t.country_code = @country');
+    else {
+      const list = allowedCountries(req.user);
+      if (list.length) where.push(`t.country_code IN (${list.map((c) => `'${c}'`).join(',')})`); // codes are validated A-Z pairs
+    }
     const since = req.query.since ? new Date(String(req.query.since)) : null;
     const sinceOk = since && !Number.isNaN(since.getTime());
     if (sinceOk) where.push('t.approved_at >= @since');

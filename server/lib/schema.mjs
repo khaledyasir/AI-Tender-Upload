@@ -160,6 +160,9 @@ export const SCHEMA_SQL = `
     );
 
   -- ── additive column migrations (one guarded line each) ──────────────────
+  -- which countries a (non-admin) user may see; '' = all of them, otherwise a list like 'JO,PS'
+  IF COL_LENGTH('users','countries') IS NULL
+    ALTER TABLE users ADD countries NVARCHAR(500) NOT NULL DEFAULT '';
   IF COL_LENGTH('tenders','source_url') IS NULL
     ALTER TABLE tenders ADD source_url NVARCHAR(1000) NOT NULL DEFAULT '';
   IF COL_LENGTH('scrape_runs','links_total') IS NULL

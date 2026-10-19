@@ -224,6 +224,7 @@ export function applyRefs(refs, t) {
   const list = [...new Set(ids(wanted))].filter((c) => cats.has(c) && !isMiscCategory(c)).slice(0, 10);
   t.categoryIds = list;
   t.categoryId = list[0] || 0;
+  fillDeadline(t);
   return t;
 }
 
@@ -242,4 +243,25 @@ export async function resolveEntity(conn, name, region) {
     .query('INSERT INTO entities (name_en, name_ar, region) OUTPUT INSERTED.id VALUES (@en, @ar, @region)');
   invalidateRefs();
   return Number(ins.recordset[0].id);
+}
+
+// A date in ISO, y/m/d, day-first d/m/y (Arabic digits too) -> 'YYYY-MM-DD', or '' when unreadable.
+const isoOf = (v) => {
+  const n = String(v || '').trim().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  const p = (x) => x.padStart(2, '0');
+  let m = n.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (m) return `${m[1]}-${p(m[2])}-${p(m[3])}`;
+  m = n.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  return m ? `${m[3]}-${p(m[2])}-${p(m[1])}` : '';
+};
+
+/** No deadline on the notice: use a week after the publish date. Leaves anything the notice did say alone. */
+export function fillDeadline(t) {
+  if (String(t.deadline || '').trim()) return t;
+  const pub = isoOf(t.publishDate);
+  if (!pub) return t;
+  const d = new Date(`${pub}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 7);
+  t.deadline = d.toISOString().slice(0, 10);
+  return t;
 }

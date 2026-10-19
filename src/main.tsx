@@ -62,7 +62,7 @@ import { SearchSelect, SearchItem } from "./SearchSelect";
 import { DatePicker } from "./DatePicker";
 import { installTooltips } from "./tooltips";
 import { ReviewCard } from "./ReviewCard";
-import { clearToken, getToken, getUser, getAvatar, setAvatar, getRole, hasRole } from "./auth";
+import { onlyAllowed, setAllowedCountries, clearToken, getToken, getUser, getAvatar, setAvatar, getRole, hasRole } from "./auth";
 import { loadDraft, saveDraft, clearDraft } from "./drafts";
 import { CountryPicker } from "./CountryPicker";
 import { DateRangePicker, describeRange } from "./DateRangePicker";
@@ -103,6 +103,9 @@ import {
   isImageSrc,
   REQUIRED_FIELDS,
   reviewMissing,
+  getLang,
+  saveLang,
+  weekAfter,
   problemText,
   friendlyError,
   formatUploadDate,
@@ -122,47 +125,6 @@ const dayISO = (n: number) => {
   return d.toLocaleDateString("sv-SE");
 };
 
-// One date-range group in the Filter panel: from -> to inputs plus one-click presets.
-function DateRangeCard({ icon, title, from, to, onChange, language }: {
-  icon: React.ReactNode; title: string; from: string; to: string;
-  onChange: (from: string, to: string) => void; language: "en" | "ar";
-}) {
-  const presets: [string, string, number, number][] = [
-    ["Today", "اليوم", 0, 0],
-    ["Yesterday", "أمس", -1, -1],
-    ["Last 7 days", "آخر ٧ أيام", -6, 0],
-    ["Last 30 days", "آخر ٣٠ يوماً", -29, 0],
-  ];
-  return (
-    <div className={`date-card${from || to ? " date-card--on" : ""}`}>
-      <div className="date-card-head">
-        {icon}
-        <strong>{title}</strong>
-        {(from || to) && (
-          <button type="button" className="date-card-clear" onClick={() => onChange("", "")} title={text(language, "Clear", "مسح")}>
-            <X size={13} />
-          </button>
-        )}
-      </div>
-      <div className="date-card-range">
-        <input type="date" value={from} max={to || undefined} onChange={(e) => onChange(e.target.value, to)} aria-label={text(language, "From", "من")} />
-        <ArrowRight size={14} className="date-card-arrow" />
-        <input type="date" value={to} min={from || undefined} onChange={(e) => onChange(from, e.target.value)} aria-label={text(language, "To", "إلى")} />
-      </div>
-      <div className="date-card-presets">
-        {presets.map(([en, ar, a, b]) => {
-          const active = from === dayISO(a) && to === dayISO(b);
-          return (
-            <button key={en} type="button" className={active ? "on" : ""} onClick={() => onChange(dayISO(a), dayISO(b))}>
-              {text(language, en, ar)}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 type RunLogEntry = {
   url: string;
   status: QueueItem["status"];
@@ -173,8 +135,10 @@ type RunLogEntry = {
 };
 
 function App() {
-  const [countryCode, setCountryCode] = useState("JO");
-  const [language, setLanguage] = useState<"en" | "ar">("en");
+  const visibleCountries = onlyAllowed(countries); // only the countries this account may use
+  const [countryCode, setCountryCode] = useState(() => (visibleCountries.some((c) => c.code === "JO") ? "JO" : visibleCountries[0].code));
+  const [language, setLanguageState] = useState<"en" | "ar">(getLang); // Arabic unless the user switched to English
+  const setLanguage = (l: "en" | "ar") => { setLanguageState(l); saveLang(l); };
   const [tenders, setTenders] = useState<Tender[]>([]);
   const [loadingTenders, setLoadingTenders] = useState(true);
   const [sources, setSources] = useState<SourceRow[]>([]);
@@ -198,8 +162,9 @@ function App() {
   // Review cards are always editable and autosave shortly after a change; a refresh must not
   // overwrite a tender whose edit has not reached the server yet.
   const dirtyRef = useRef(new Set<number>());
+  const localEditRef = useRef(new Set<number>()); // approved tenders being edited: kept on screen, not saved until re-approved
   const keepDirty = (fresh: Tender[]) => (prev: Tender[]) =>
-    fresh.map((t) => (dirtyRef.current.has(t.id) ? prev.find((x) => x.id === t.id) ?? t : t));
+    fresh.map((t) => (dirtyRef.current.has(t.id) || localEditRef.current.has(t.id) ? prev.find((x) => x.id === t.id) ?? t : t));
   const refreshTenders = async () => {
     try {
       const data = await (await fetch(tendersUrl)).json();
@@ -537,7 +502,7 @@ function App() {
     setFocusFieldKey(null);
   }, [focusFieldKey, editingTenderId]);
   const activeCountry =
-    countries.find((country) => country.code === countryCode) ?? countries[0];
+    visibleCountries.find((country) => country.code === countryCode) ?? visibleCountries[0];
   const brandName = activeCountry.code === "JO"
     ? "TenderJo"
     : `Tender${activeCountry.code}`;
@@ -604,25 +569,35 @@ function App() {
   const toggleSelectAll = () => {
     setSelectedIds(allSelected ? new Set() : new Set(tabTenders.map((t) => t.id)));
   };
+  // Delete tenders in batches of 500 (the server's limit per request). Returns "" when all went through,
+  // otherwise a plain explanation of what stopped it, and how many were already deleted.
+  const bulkDelete = async (ids: number[]): Promise<string> => {
+    let done = 0;
+    try {
+      for (let i = 0; i < ids.length; i += 500) {
+        const res = await fetch("/api/tenders/bulk-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: ids.slice(i, i + 500) }) });
+        if (!res.ok) {
+          const d = (await res.json().catch(() => ({}))) as { error?: string };
+          const why = problemText(res.status, d.error, language);
+          return done ? `${text(language, `${done} were deleted before it stopped.`, `تم حذف ${done} قبل أن يتوقف.`)} ${why}` : why;
+        }
+        done += Math.min(500, ids.length - i);
+      }
+      return "";
+    } catch (err) {
+      return friendlyError(err, language);
+    }
+  };
   const deleteSelected = async () => {
     if (!selectedIds.size) return;
     if (!(await askConfirm(text(language, `Delete ${selectedIds.size} selected tender(s)? This can't be undone.`, `حذف ${selectedIds.size} عطاء محدد؟ لا يمكن التراجع.`)))) return;
     setDeletingSelected(true);
-    try {
-      const res = await fetch("/api/tenders/bulk-delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: Array.from(selectedIds) }),
-      });
-      if (!res.ok) throw new Error(problemText(res.status, undefined, language));
-      setSelectedIds(new Set());
-      await refreshTenders();
-    } catch (err) {
-      console.error("Failed to delete selected tenders:", err);
-      void askAlert(text(language, "Failed to delete the selected tenders.", "فشل حذف العطاءات المحددة."));
-    } finally {
-      setDeletingSelected(false);
-    }
+    const ids = Array.from(selectedIds);
+    const problem = await bulkDelete(ids);
+    if (!problem) setSelectedIds(new Set());
+    await refreshTenders();
+    setDeletingSelected(false);
+    if (problem) void askAlert(`${text(language, "The tenders could not be deleted.", "تعذر حذف العطاءات.")} ${problem}`);
   };
   // Nav badge, a stable country-wide count, unaffected by the category/search
   // filters (those only apply to whichever list is currently on screen).
@@ -744,11 +719,28 @@ function App() {
       };
       const extracted = result.tenders ?? [];
       const failedImages = result.errors ?? [];
-      if (!extracted.length)
-        throw new Error(
-          failedImages.map((f) => `image ${f.image}: ${f.error}`).join("; ") ||
-            "The API returned no tender records.",
-        );
+      // a local copy of each image/PDF, so a failed one can be opened from the report afterwards
+      const viewOf = (file: File) =>
+        file.type.startsWith("image/") ? { viewUrl: URL.createObjectURL(file), viewKind: "image" as const }
+        : file.type === "application/pdf" ? { viewUrl: URL.createObjectURL(file), viewKind: "pdf" as const }
+        : {};
+      if (!extracted.length) {
+        // nothing could be read: show every file as failed (with its picture) instead of one raw error line
+        const why = new Map(failedImages.map((f) => [f.image - 1, f.error]));
+        const entries: RunReportEntry[] = files.map((file, i) => ({
+          label: file.name,
+          status: "failed",
+          reason: why.get(i) || text(language, "No tender was found in this image.", "لم يتم العثور على عطاء في هذه الصورة."),
+          found: 0,
+          saved: 0,
+          durationMs: 0,
+          ...viewOf(file),
+        }));
+        setProgress(100);
+        setReport({ via: "image", added: 0, checked: files.length, noNew: 0, failed: entries.length, duplicates: 0, durationMs: 0, ids: [], entries });
+        setTimeout(() => setProgress(0), 400);
+        return; // the files stay in the upload list so they can be fixed and tried again
+      }
 
       const completeExtracted = extracted.map((tender) =>
         completeTender({
@@ -799,6 +791,7 @@ function App() {
           found: idxs.length,
           saved,
           durationMs: 0,
+          ...viewOf(file),
         };
       });
       const savedIds = completeExtracted.filter((t, j) => t.id && !results[j]?.duplicate).map((t) => t.id);
@@ -1376,7 +1369,7 @@ function App() {
   const patchReview = (id: number, patch: Partial<Tender>) => {
     setTenders((cur) => cur.map((t) => (t.id === id ? { ...t, ...patch } : t)));
     // an approved tender being edited stays local until it is sent for approval again
-    if (tendersRef.current.find((t) => t.id === id)?.reviewState === "Approved") return;
+    if (tendersRef.current.find((t) => t.id === id)?.reviewState === "Approved") { localEditRef.current.add(id); return; }
     dirtyRef.current.add(id);
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(saveDirty, 800);
@@ -1387,6 +1380,8 @@ function App() {
     const patch: Record<string, unknown> = { [field]: v };
     if (field === "sourceId") patch.sourceName = sourceLabel(v as number);
     if (field === "adTypeId") patch.noticeType = adTypes.find((a) => a.id === v)?.name_ar ?? "";
+    // no deadline yet: a week after the publish date
+    if (field === "publishDate" && !String(tendersRef.current.find((t) => t.id === id)?.deadline || "").trim()) patch.deadline = weekAfter(String(v));
     patchReview(id, patch as Partial<Tender>);
   };
   const NO_PRICE = "999999999"; // stored when a tender is published without a price
@@ -1411,6 +1406,7 @@ function App() {
     setPublishingIds((s) => new Set(s).add(id));
     try {
       dirtyRef.current.delete(id);
+      localEditRef.current.delete(id);
       const approved: Tender = { ...t, reviewState: "Approved", tenderPrice: t.tenderPrice.trim() ? t.tenderPrice : NO_PRICE };
       const res = await fetch("/api/tenders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(approved) });
       if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error || problemText(res.status, undefined, language));
@@ -1456,15 +1452,13 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
 اكتب DELETE للتأكيد.`), "DELETE");
       if (!ok) return;
     }
-    try {
-      const res = await fetch("/api/tenders/bulk-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }) });
-      if (!res.ok) throw new Error(problemText(res.status, undefined, language));
+    const problem = await bulkDelete(ids);
+    if (!problem) {
       ids.forEach((id) => dirtyRef.current.delete(id));
       setSelectedIds((s) => { const n = new Set(s); ids.forEach((id) => n.delete(id)); return n; });
-      await refreshTenders();
-    } catch {
-      void askAlert(text(language, "Failed to delete.", "فشل الحذف."));
     }
+    await refreshTenders(); // also shows what was deleted if it stopped part-way
+    if (problem) void askAlert(`${text(language, "The tenders could not be deleted.", "تعذر حذف العطاءات.")} ${problem}`);
   };
   // Same tender number + entity, or the same title, as another tender on file.
   const dupIds = useMemo(() => {
@@ -1679,347 +1673,6 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
     if (!items.length && !t.sourceUrl) return;
     setPreviewTender(t);
     setViewActiveIndex(Math.max(0, url ? items.findIndex((x) => x.url === url) : 0));
-  };
-  const toggleRow = (tender: Tender) => {
-    if (rowOpen && selected.id === tender.id) {
-      setRowOpen(false);
-      return;
-    }
-    setSelected(tender);
-    if (canWrite) setEditingTenderId(tender.id); // viewers get the read-only Field view instead
-    setRowOpen(true);
-  };
-
-  // The expanded editor shown inline under the clicked tender row. Always edits `selected`.
-  const renderExpanded = () => {
-    const editing = editingTenderId === selected.id;
-    const viewItems = buildViewItems(selected);
-    return (
-      <div className="tender-expand" onClick={(e) => e.stopPropagation()}>
-        <div className={`tx-cols${editing ? " tx-cols--edit" : " tx-cols--view"}`}>
-          {editing ? (
-              <>
-              <div className="tx-col">
-                <div className="modal-fields">
-                    <div className={`edit-field edit-field-wide${!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Tender name (English)", "اسم العطاء (إنجليزي)")}
-                        {!selected.tndrNameEn?.trim() && !selected.tndrNameAr?.trim() && (
-                          <>
-                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
-                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "tndrNameEn", "N/A")}>
-                              {text(language, "Mark N/A", "غير مطلوب")}
-                            </button>
-                          </>
-                        )}
-                      </label>
-                      <textarea className="edit-title" rows={2} data-field="tndrNameEn" value={selected.tndrNameEn} onChange={(e) => updateTender(selected.id, "tndrNameEn", e.target.value)} />
-                    </div>
-                    <div className="edit-field edit-field-wide" dir="rtl">
-                      <label>اسم العطاء (عربي)</label>
-                      <textarea className="edit-title" rows={2} data-field="tndrNameAr" value={selected.tndrNameAr} onChange={(e) => updateTender(selected.id, "tndrNameAr", e.target.value)} />
-                    </div>
-                    <div className={`edit-field edit-field-wide${!selected.entityName?.trim() ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Issuing entity", "الجهة المصدرة")}
-                        {!selected.entityName?.trim() && (
-                          <>
-                            <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>
-                            <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
-                              {text(language, "Mark N/A", "غير مطلوب")}
-                            </button>
-                          </>
-                        )}
-                      </label>
-                      <SearchSelect
-                        dataField="entityName"
-                        value={selected.entityId}
-                        label={selected.entityName}
-                        initialQuery={selected.entityId ? "" : selected.entityName === "N/A" ? "" : selected.entityName}
-                        placeholder={text(language, "Search the publisher list…", "ابحث في قائمة الجهات…")}
-                        language={language}
-                        search={searchEntities(selected.country)}
-                        onPick={(it) => {
-                          const r = it.data as EntityRow;
-                          patchTender(selected.id, {
-                            entityId: r.id,
-                            entityName: r.name_ar || r.name_en,
-                            entityLiveId: r.live_id || 0,
-                          });
-                        }}
-                        onNew={(q) => patchTender(selected.id, { entityId: 0, entityName: q, entityLiveId: 0 })}
-                      />
-                      {selected.entityName?.trim() && selected.entityName !== "N/A" && (
-                        <div className={`ss-status ${selected.entityId && selected.entityLiveId ? "ss-status--ok" : "ss-status--new"}`}>
-                          {selected.entityId && selected.entityLiveId ? (
-                            <><CheckCircle2 size={12} /> {text(language, `Matched to TenderJo publisher #${selected.entityLiveId}`, `مطابقة لجهة تندرجو رقم ${selected.entityLiveId}`)}</>
-                          ) : (
-                            <><AlertCircle size={12} /> {text(language, "Not matched to the TenderJo list, pick one above, or it is saved as pending", "غير مطابقة لقائمة تندرجو، اختر جهة من الأعلى وإلا ستُحفظ كمعلّقة")}</>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    <div className={`edit-field${!selected.adTypeId ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Notice type", "نوع العطاء")}
-                        {!selected.adTypeId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
-                      </label>
-                      <Select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
-                        <option value="0">{text(language, "Pick a notice type", "اختر نوع العطاء")}</option>
-                        {adTypes.map((n) => (
-                          <option key={n.id} value={String(n.id)}>
-                            {language === "ar" ? `${n.name_ar}, ${n.name_en}` : `${n.name_en}, ${n.name_ar}`}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                    <div className="edit-field">
-                      <label>{text(language, "Tender status", "حالة العطاء")}</label>
-                      <Select value={selected.tenderStatus} onChange={(e) => updateTender(selected.id, "tenderStatus", e.target.value)}>
-                        {TENDER_STATUSES.map((s) => (
-                          <option key={s.value} value={s.value}>
-                            {language === "ar" ? `${s.ar}, ${s.en}` : `${s.en}, ${s.ar}`}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                    <div className="edit-field">
-                      <label>{text(language, "Tender number", "رقم العطاء")}</label>
-                      <input data-field="tenderNumber" type="text" value={selected.tenderNumber} onChange={(e) => updateTender(selected.id, "tenderNumber", e.target.value)} />
-                    </div>
-                    <div className="edit-field"><label>{text(language, "Country", "الدولة")}</label><input type="text" value={selected.country} onChange={(e) => updateTender(selected.id, "country", e.target.value)} /></div>
-                </div>
-              </div>
-              <div className="tx-col">
-                <div className="modal-fields">
-                    <div className={`edit-field edit-field-wide${!selected.categoryIds.length ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Categories (1–10, first = primary)", "الفئات (١–١٠، الأولى = الأساسية)")}
-                        {!selected.categoryIds.length && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
-                      </label>
-                      <div data-field="categoryIds" tabIndex={-1}>
-                        <CategoryMultiSelect
-                          ids={selected.categoryIds}
-                          onChange={(ids) => setCategoryIds(selected.id, ids)}
-                          language={language}
-                        />
-                      </div>
-                    </div>
-                    <div className={`edit-field edit-field-wide${!selected.sourceId ? " edit-field-warn" : ""}`}>
-                      <label>
-                        {text(language, "Source", "المصدر")}
-                        {!selected.sourceId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
-                      </label>
-                      {sourceField({
-                        dataField: "sourceId",
-                        value: selected.sourceId,
-                        label: selected.sourceName || sourceLabel(selected.sourceId),
-                        region: selected.country || countryCode,
-                        chosen: (id) => updateTender(selected.id, "sourceId", String(id)),
-                      })}
-                    </div>
-                    <div className="edit-field"><label>{text(language, "Publish date", "تاريخ النشر")}</label><input type="text" value={selected.publishDate} onChange={(e) => updateTender(selected.id, "publishDate", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Deadline", "الموعد النهائي")}</label><input data-field="deadline" type="text" value={selected.deadline} onChange={(e) => updateTender(selected.id, "deadline", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Tender price", "سعر العطاء")}</label><input data-field="tenderPrice" type="text" value={selected.tenderPrice} onChange={(e) => updateTender(selected.id, "tenderPrice", e.target.value)} /></div>
-                    <div className="edit-field"><label>{text(language, "Bid bond", "كفالة العطاء")}</label><input type="text" value={selected.bidBond ?? ""} onChange={(e) => updateTender(selected.id, "bidBond", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide"><label>{text(language, "Submission location", "مكان التقديم")}</label><input type="text" value={selected.submissionLocation ?? ""} onChange={(e) => updateTender(selected.id, "submissionLocation", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide">
-                      <label>{text(language, "Notes", "ملاحظات")}</label>
-                      <textarea
-                        placeholder={text(language, "Internal notes, status, follow-ups, anything worth flagging for the next person reviewing this tender.", "ملاحظات داخلية، الحالة، المتابعات، أي شيء يستحق الإشارة إليه للمراجع التالي.")}
-                        value={selected.notes ?? ""}
-                        onChange={(e) => updateTender(selected.id, "notes", e.target.value)}
-                      />
-                    </div>
-                </div>
-              </div>
-              </>
-          ) : (
-            <div className="tx-col">
-              <div className="modal-fields">
-                    <Field label="tender_id" value={selected.id ? `#${selected.id}` : "-"} />
-                    <Field label="tender_number" value={selected.tenderNumber || "-"} />
-                    <Field wide label="tndr_name_en" value={selected.tndrNameEn || "-"} />
-                    <Field wide label="tndr_name_ar" value={selected.tndrNameAr || "-"} />
-                    {(() => {
-                      const entityMissing = !selected.entityName?.trim();
-                      return (
-                        <div className={`detail-wide${entityMissing ? " detail-field-missing" : ""}`}>
-                          <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                            {columnLabel("issuing_entity")}
-                            {entityMissing && (
-                              <>
-                                <span className="field-warn-badge" style={{ marginLeft: 6 }}><AlertCircle size={10} /> {text(language, "Missing", "مفقود")}</span>
-                                <button type="button" className="field-waive" onClick={() => updateTender(selected.id, "entityName", "N/A")}>
-                                  {text(language, "Mark N/A", "غير مطلوب")}
-                                </button>
-                              </>
-                            )}
-                          </span>
-                          <strong style={{ color: entityMissing ? "#c0723a" : undefined }}>{entityMissing ? "-" : selected.entityName}</strong>
-                        </div>
-                      );
-                    })()}
-                    <Field label="tender_status" value={tenderStatusText(language, selected.tenderStatus)} />
-                    <Field label="notice_type" value={noticeTypeText(language, selected.noticeType, selected.adTypeId)} />
-                    <Field label="publish_date" value={selected.publishDate || "-"} />
-                    <Field label="deadline" value={selected.deadline || "-"} />
-                    <Field label="tender_price" value={selected.tenderPrice || "-"} />
-                    <Field
-                      wide
-                      label="category_id"
-                      value={
-                        selected.categoryIds.length
-                          ? selected.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
-                          : "-"
-                      }
-                    />
-                    <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "-"} />
-                    {selected.sourceUrl && /^https?:\/\//i.test(selected.sourceUrl) && (
-                      <div className="detail-wide">
-                        <span>{columnLabel("source_url")}</span>
-                        <strong>
-                          <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="field-link">
-                            {selected.sourceUrl.replace(/^https?:\/\//, "")}
-                          </a>
-                        </strong>
-                      </div>
-                    )}
-                    <Field label="country" value={selected.country || "-"} />
-                    <Field label="review_state" value={reviewStateText(language, selected.reviewState)} />
-                    <Field label="bid_bond" value={selected.bidBond || "-"} />
-                    <Field wide label="qualifications" value={selected.qualifications || "-"} />
-                    <Field wide label="submission_location" value={selected.submissionLocation || "-"} />
-                    <Field wide label="description_en" value={selected.descriptionEn || "-"} />
-                    <Field wide label="description_ar" value={selected.descriptionAr || "-"} />
-                    <Field wide label="notes" value={selected.notes || "-"} />
-                    <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
-              </div>
-            </div>
-          )}
-          <div className="tx-col tx-col--files">
-              {editing && (
-                <div className="modal-fields tx-desc">
-                    <div className="edit-field edit-field-wide"><label>{text(language, "Description (English)", "الوصف (إنجليزي)")}</label><textarea data-field="descriptionEn" value={selected.descriptionEn ?? ""} onChange={(e) => updateTender(selected.id, "descriptionEn", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide" dir="rtl"><label>الوصف (عربي)</label><textarea data-field="descriptionAr" value={selected.descriptionAr ?? ""} onChange={(e) => updateTender(selected.id, "descriptionAr", e.target.value)} /></div>
-                    <div className="edit-field edit-field-wide"><label>{text(language, "Qualifications", "المؤهلات المطلوبة")}</label><textarea value={selected.qualifications ?? ""} onChange={(e) => updateTender(selected.id, "qualifications", e.target.value)} /></div>
-                </div>
-              )}
-              <div
-                className={`attach-zone${attachDrag ? " attach-zone--over" : ""}`}
-                onDragOver={canWrite ? (e) => { e.preventDefault(); setAttachDrag(true); } : undefined}
-                onDragLeave={canWrite ? () => setAttachDrag(false) : undefined}
-                onDrop={canWrite ? (e) => {
-                  e.preventDefault();
-                  setAttachDrag(false);
-                  if (e.dataTransfer.files.length) uploadAttachments(e.dataTransfer.files);
-                } : undefined}
-              >
-                <div className="attach-zone-head">
-                  <Paperclip size={13} />
-                  <span>{text(language, "Attachments", "المرفقات")}</span>
-                  {canWrite && (
-                    <button type="button" className="attach-add" onClick={() => attachInputRef.current?.click()} disabled={attachBusy}>
-                      {attachBusy ? <Loader size={12} className="spin" /> : <FilePlus2 size={12} />}
-                      {text(language, "Add file", "إضافة ملف")}
-                    </button>
-                  )}
-                  <input
-                    ref={attachInputRef}
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
-                    multiple
-                    hidden
-                    onChange={(e) => { if (e.target.files?.length) uploadAttachments(e.target.files); e.target.value = ""; }}
-                  />
-                </div>
-                {viewItems.length > 0 ? (
-                  <ul className="attach-chips">
-                    {viewItems.map((it) => (
-                      <li key={it.url} className="attach-chip">
-                        {it.kind === "image" ? <ImageIcon size={12} /> : <FileText size={12} />}
-                        <a href={it.url} target="_blank" rel="noreferrer" dir="ltr" title={it.label}>{it.label}</a>
-                        <button
-                          type="button"
-                          className="attach-eye"
-                          onClick={() => openPreview(selected, it.url)}
-                          title={text(language, "Preview", "معاينة")}
-                        >
-                          <Eye size={11} />
-                        </button>
-                        {canWrite && (selected.attachmentUrls ?? []).includes(it.url) && (
-                          <button type="button" onClick={() => removeAttachment(it.url)} title={text(language, "Remove", "إزالة")}>
-                            <X size={11} />
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="attach-hint">
-                    {canWrite
-                      ? text(language, "Drop PDF/PNG/JPG files here, or press Ctrl+U", "أفلت ملفات PDF أو PNG أو JPG هنا، أو اضغط Ctrl+U")
-                      : text(language, "No attachments.", "لا مرفقات.")}
-                  </p>
-                )}
-                {attachError && <p className="attach-error">{attachError}</p>}
-              </div>
-              {selected.confidence > 0 && (
-                <div className="confidence">
-                  <span>AI Extraction Confidence</span>
-                  <strong>{selected.confidence}%</strong>
-                </div>
-              )}
-          </div>
-        </div>
-              <div className="modal-action-bar">
-                {editingTenderId === selected.id && (
-                  <button
-                    className="save-compact"
-                    onClick={() => saveTenderEdits(selected.id)}
-                    title={text(language, "Save changes", "حفظ التغييرات")}
-                  >
-                    <Save size={14} /> {text(language, "Save", "حفظ")}
-                  </button>
-                )}
-                {editingTenderId === selected.id &&
-                  !selected.tndrNameAr?.trim() &&
-                  selected.tndrNameEn?.trim() && (
-                    <button
-                      className="save-compact"
-                      onClick={translateToArabic}
-                      disabled={translating}
-                      title={text(language, "Fill Arabic fields from the English text", "تعبئة الحقول العربية من النص الإنجليزي")}
-                    >
-                      <Globe2 size={14} />{" "}
-                      {translating
-                        ? text(language, "Translating…", "جارٍ الترجمة…")
-                        : text(language, "Translate → عربي", "ترجمة ← عربي")}
-                    </button>
-                  )}
-                {canWrite && (() => {
-                  const missing = missingFieldsFor(selected);
-                  const incomplete = missing.length > 0;
-                  return (
-                    <button
-                      className={`publish-button${incomplete ? " publish-button--warn" : ""}`}
-                      onClick={() => (incomplete ? setPublishWarn(true) : approveTender())}
-                      title={
-                        incomplete
-                          ? `${text(language, "Some fields are still empty:", "بعض الحقول فارغة:")} ${missing
-                              .map((f) => text(language, f.en, f.ar))
-                              .join(", ")}`
-                          : text(language, "Publish tender", "نشر العطاء")
-                      }
-                    >
-                      <Send size={15} />
-                      {language === "ar" ? "نشر" : "Publish"}
-                    </button>
-                  );
-                })()}
-              </div>
-      </div>
-    );
   };
 
   return (
@@ -2954,7 +2607,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                         onCategories={(ids) => patchReview(t.id, { categoryIds: ids, categoryId: ids[0] || 0 })}
                         onPreview={(url) => openPreview(t, url)}
                         onPublish={() => publishCard(t.id)}
-                        onCancel={refreshTenders}
+                        onCancel={() => { localEditRef.current.delete(t.id); refreshTenders(); }}
                         selected={selectedIds.has(t.id)}
                         onSelect={() => toggleSelectOne(t.id)}
                         onDelete={() => deleteTenders([t.id])}
@@ -3243,7 +2896,7 @@ function Root() {
   const [checked, setChecked] = useState(() => !getToken());
   useEffect(() => {
     if (checked) return;
-    fetch("/api/me").catch(() => {}).finally(() => setChecked(true));
+    fetch("/api/me").then((r) => r.json()).then((d) => setAllowedCountries(d?.countries)).catch(() => {}).finally(() => setChecked(true));
   }, [checked]);
   if (!authed) return <Login onAuth={() => { setAuthed(true); setChecked(true); }} />;
   return checked ? <App /> : null;

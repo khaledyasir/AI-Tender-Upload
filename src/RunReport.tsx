@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  AlertCircle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Clock, Copy, FileText, Globe2, Image as ImageIcon, RotateCcw, X,
+  AlertCircle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Clock, Copy, Eye, FileText, Globe2, Image as ImageIcon, RotateCcw, X,
 } from "lucide-react";
 import { text } from "./lib";
 
@@ -11,6 +11,8 @@ export type RunReportEntry = {
   found: number;
   saved: number;
   durationMs: number;
+  viewUrl?: string; // image runs: a local copy of the file so a failed one can be looked at
+  viewKind?: "image" | "pdf";
 };
 
 export type RunReportData = {
@@ -36,6 +38,7 @@ export function RunReport({ report, language, onClose, onRerunFailed }: {
   onRerunFailed?: () => void;
 }) {
   const [showAll, setShowAll] = useState(false);
+  const [viewing, setViewing] = useState<string | null>(null); // key of the row whose file is open
   const isImage = report.via === "image";
   const failed = report.entries.filter((e) => e.status === "failed");
   const rest = report.entries.filter((e) => e.status !== "failed");
@@ -73,6 +76,18 @@ export function RunReport({ report, language, onClose, onRerunFailed }: {
       </div>
       <span className="rr-num">{e.status === "done" ? `+${e.saved}` : e.status === "skipped" ? text(language, "no new", "لا جديد") : text(language, "failed", "فشل")}</span>
       {e.durationMs > 0 && <span className="rr-time"><Clock size={10} /> {fmtTime(e.durationMs)}</span>}
+      {e.viewUrl && (
+        <button type="button" className="rr-view" aria-expanded={viewing === e.label + i} onClick={() => setViewing(viewing === e.label + i ? null : e.label + i)}>
+          <Eye size={13} /> {viewing === e.label + i ? text(language, "Hide", "إخفاء") : e.viewKind === "pdf" ? text(language, "View file", "عرض الملف") : text(language, "View image", "عرض الصورة")}
+        </button>
+      )}
+      {e.viewUrl && viewing === e.label + i && (
+        <div className="rr-preview">
+          {e.viewKind === "pdf"
+            ? <iframe src={e.viewUrl} title={e.label} />
+            : <a href={e.viewUrl} target="_blank" rel="noreferrer" title={text(language, "Open full size in a new tab", "فتح بالحجم الكامل في تبويب جديد")}><img src={e.viewUrl} alt={e.label} /></a>}
+        </div>
+      )}
     </li>
   );
 

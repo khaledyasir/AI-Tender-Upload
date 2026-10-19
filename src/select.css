@@ -30,3 +30,11 @@
 .sel-opt.chosen svg { color: #258b95; flex: 0 0 auto; }
 .sel-opt.off { opacity: .45; cursor: default; }
 .drp-range-text { flex: 1; min-width: 0; color: #31575c; font-size: 12px; font-weight: 700; }
+
+/* country access picker (Users page) */
+.ca-trigger.sel.sel { min-width: 170px; }
+.ca-panel .ca-all { border-bottom: 1px solid #e3eded; border-radius: 7px 7px 0 0; margin-bottom: 3px; }
+.ca-panel .ca-all small { color: #7b9596; font-weight: 600; }
+.ca-row { justify-content: flex-start; }
+.ca-row input { width: 16px; height: 16px; accent-color: #258b95; cursor: pointer; }
+.ca-row:hover { background: #eaf6f5; }

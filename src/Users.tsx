@@ -1,6 +1,7 @@
 import { FormEvent, Fragment, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, KeyRound, Loader, Plus, ShieldCheck, ShieldAlert, Eye, UserX, UserCheck, Trash2 } from "lucide-react";
 import { Select } from "./Select";
+import { CountryAccess } from "./CountryAccess";
 import { askConfirm } from "./dialogs";
 import { text, problemText, friendlyError } from "./lib";
 import { getUser } from "./auth";
@@ -15,6 +16,7 @@ interface UserRow {
   active: boolean;
   created_at: string;
   created_by: string;
+  countries?: string[]; // [] = every country
 }
 
 // Short label for dropdowns/badges, plus what each role can and can't
@@ -46,6 +48,7 @@ export function Users({ language }: { language: Lang }) {
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newRole, setNewRole] = useState<Role>("viewer");
+  const [newCountries, setNewCountries] = useState<string[]>([]); // [] = every country
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
   const me = getUser();
@@ -73,13 +76,14 @@ export function Users({ language }: { language: Lang }) {
       const res = await fetch("/api/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: newUsername.trim(), password: newPassword, role: newRole }),
+        body: JSON.stringify({ username: newUsername.trim(), password: newPassword, role: newRole, countries: newRole === "admin" ? [] : newCountries }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       setNewUsername("");
       setNewPassword("");
       setNewRole("viewer");
+      setNewCountries([]);
       setFormOpen(false);
       load();
     } catch (err) {
@@ -89,7 +93,7 @@ export function Users({ language }: { language: Lang }) {
     }
   };
 
-  const patchUser = async (id: number, body: { role?: Role; active?: boolean; password?: string }) => {
+  const patchUser = async (id: number, body: { role?: Role; active?: boolean; password?: string; countries?: string[] }) => {
     setError("");
     try {
       const res = await fetch(`/api/users/${id}`, {
@@ -191,6 +195,12 @@ export function Users({ language }: { language: Lang }) {
                 ))}
               </Select>
             </label>
+            <label>
+              {text(language, "Countries this user can see", "الدول التي يمكن للمستخدم رؤيتها")}
+              {newRole === "admin"
+                ? <small className="ca-note">{text(language, "Admins always see every country.", "المسؤولون يرون كل الدول دائماً.")}</small>
+                : <CountryAccess value={newCountries} onChange={setNewCountries} language={language} />}
+            </label>
             <button className="primary-button" disabled={busy || newUsername.trim().length < 3 || newPassword.length < 8}>
               {busy ? text(language, "Creating…", "جارٍ الإنشاء…") : text(language, "Create user", "إنشاء المستخدم")}
             </button>
@@ -221,6 +231,7 @@ export function Users({ language }: { language: Lang }) {
               <tr>
                 <th>{text(language, "Username", "اسم المستخدم")}</th>
                 <th>{text(language, "Role", "الصلاحية")}</th>
+                <th>{text(language, "Countries", "الدول")}</th>
                 <th>{text(language, "Status", "الحالة")}</th>
                 <th>{text(language, "Created", "أُنشئ")}</th>
                 <th></th>
@@ -245,6 +256,11 @@ export function Users({ language }: { language: Lang }) {
                         ))}
                       </Select>
                       <RoleIcon size={12} className="user-role-icon" />
+                    </td>
+                    <td>
+                      {u.role === "admin"
+                        ? <small className="ca-note">{text(language, "All countries", "كل الدول")}</small>
+                        : <CountryAccess value={u.countries ?? []} onChange={(codes) => patchUser(u.id, { countries: codes })} language={language} />}
                     </td>
                     <td>{u.active ? text(language, "Active", "نشط") : text(language, "Deactivated", "معطّل")}</td>
                     <td>{new Date(u.created_at).toLocaleDateString()}</td>
@@ -278,7 +294,7 @@ export function Users({ language }: { language: Lang }) {
                   </tr>
                   {resetId === u.id && (
                     <tr className="user-reset-row">
-                      <td colSpan={5}>
+                      <td colSpan={6}>
                         <form className="user-reset" onSubmit={(e) => { e.preventDefault(); submitReset(u); }}>
                           <KeyRound size={14} />
                           <span>{text(language, `New password for ${u.username}`, `كلمة مرور جديدة لـ ${u.username}`)}</span>
