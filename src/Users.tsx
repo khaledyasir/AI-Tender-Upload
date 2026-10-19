@@ -1,5 +1,7 @@
 import { FormEvent, Fragment, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, KeyRound, Loader, Plus, ShieldCheck, ShieldAlert, Eye, UserX, UserCheck, Trash2 } from "lucide-react";
+import { Select } from "./Select";
+import { askConfirm } from "./dialogs";
 import { text } from "./lib";
 import { getUser } from "./auth";
 
@@ -115,7 +117,7 @@ export function Users({ language }: { language: Lang }) {
   };
 
   const deleteUser = async (id: number, username: string) => {
-    if (!confirm(text(language, `Delete user "${username}"? This can't be undone.`, `حذف المستخدم "${username}"؟ لا يمكن التراجع.`))) return;
+    if (!(await askConfirm(text(language, `Delete user "${username}"? This can't be undone.`, `حذف المستخدم "${username}"؟ لا يمكن التراجع.`), true))) return;
     setError("");
     try {
       const res = await fetch(`/api/users/${id}`, { method: "DELETE" });
@@ -183,11 +185,11 @@ export function Users({ language }: { language: Lang }) {
             </label>
             <label>
               {text(language, "Role", "الصلاحية")}
-              <select value={newRole} onChange={(e) => setNewRole(e.target.value as Role)}>
+              <Select value={newRole} onChange={(e) => setNewRole(e.target.value as Role)}>
                 {(Object.keys(ROLE_LABEL) as Role[]).map((r) => (
                   <option key={r} value={r}>{text(language, ROLE_LABEL[r].en, ROLE_LABEL[r].ar)}</option>
                 ))}
-              </select>
+              </Select>
             </label>
             <button className="primary-button" disabled={busy || newUsername.trim().length < 3 || newPassword.length < 8}>
               {busy ? text(language, "Creating…", "جارٍ الإنشاء…") : text(language, "Create user", "إنشاء المستخدم")}
@@ -233,7 +235,7 @@ export function Users({ language }: { language: Lang }) {
                   <tr className={!u.active ? "user-row-inactive" : ""}>
                     <td dir="ltr"><strong>{u.username}</strong>{isSelf && <span className="user-you"> ({text(language, "you", "أنت")})</span>}</td>
                     <td>
-                      <select
+                      <Select
                         value={u.role}
                         disabled={isSelf}
                         onChange={(e) => patchUser(u.id, { role: e.target.value as Role })}
@@ -241,7 +243,7 @@ export function Users({ language }: { language: Lang }) {
                         {(Object.keys(ROLE_LABEL) as Role[]).map((r) => (
                           <option key={r} value={r}>{text(language, ROLE_LABEL[r].en, ROLE_LABEL[r].ar)}</option>
                         ))}
-                      </select>
+                      </Select>
                       <RoleIcon size={12} className="user-role-icon" />
                     </td>
                     <td>{u.active ? text(language, "Active", "نشط") : text(language, "Deactivated", "معطّل")}</td>

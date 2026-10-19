@@ -1,0 +1,244 @@
+import { useRef, useState, type ReactNode } from "react";
+import { AlertCircle, CheckCircle2, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
+import { Select } from "./Select";
+import { DatePicker } from "./DatePicker";
+import { SearchSelect, type SearchItem } from "./SearchSelect";
+import { CategoryMultiSelect, getCategoryLabel, getParentId } from "./CategoryTreeSelect";
+import { HARD_FIELDS, TENDER_STATUSES, text, type AdType, type EntityRow, type Tender } from "./lib";
+
+export type ViewItem = { url: string; kind: "image" | "pdf" | "other"; label: string };
+
+type Props = {
+  t: Tender;
+  language: "en" | "ar";
+  canWrite: boolean;
+  isAdmin: boolean;
+  dup: boolean;
+  adTypes: AdType[];
+  missing: { key: keyof Tender; en: string; ar: string }[];
+  items: ViewItem[];
+  sourceNode: ReactNode;
+  searchEntities: (q: string) => Promise<SearchItem[]>;
+  onEdit: (field: string, value: string | string[]) => void;
+  onPatch: (patch: Partial<Tender>) => void;
+  onCategories: (ids: number[]) => void;
+  onPreview: (url: string) => void;
+  onPublish: () => Promise<boolean>;
+  onCancel: () => void;
+  onDelete: () => void;
+  publishing: boolean;
+  approved?: boolean;
+  selected: boolean;
+  onSelect: () => void;
+};
+
+/** One pending tender, always editable. Layout: info | fields | dates | attachments, publish rail on the far side. */
+export function ReviewCard(p: Props) {
+  const { t, language, canWrite, missing } = p;
+  const ready = missing.length === 0;
+  const approved = !!p.approved;
+  const [editing, setEditing] = useState(false); // approved cards are locked until Edit is pressed
+  const [warnOpen, setWarnOpen] = useState(false);
+  const [drag, setDrag] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const root = useRef<HTMLElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const tr = (en: string, ar: string) => text(language, en, ar);
+  const set = (field: string) => (e: { target: { value: string } }) => p.onEdit(field, e.target.value);
+
+  const upload = async (list: FileList | File[]) => {
+    const ok = Array.from(list).filter((f) => /^image\/(jpeg|png|webp|gif)$/.test(f.type) || f.type === "application/pdf");
+    if (!ok.length) { setErr(tr("Use an image (JPG/PNG/WEBP) or PDF", "استخدم صورة (JPG/PNG/WEBP) أو PDF")); return; }
+    setBusy(true); setErr("");
+    try {
+      const urls: string[] = [];
+      for (const file of ok) {
+        const body = new FormData();
+        body.append("file", file);
+        body.append("country", t.country);
+        const res = await fetch("/api/upload-attachment", { method: "POST", body });
+        const d = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+        if (!res.ok || !d.url) throw new Error(d.error || `HTTP ${res.status}`);
+        urls.push(d.url);
+      }
+      p.onEdit("attachmentUrls", [...(t.attachmentUrls ?? []), ...urls]);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : tr("Upload failed", "فشل الرفع"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const jump = (key: string) => {
+    setWarnOpen(false);
+    const el = root.current?.querySelector<HTMLElement>(`[data-field="${key}"]`);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    el?.focus();
+  };
+
+  const descField = t.descriptionAr?.trim() || !t.descriptionEn?.trim() ? "descriptionAr" : "descriptionEn";
+  const sectors = Array.from(new Set(t.categoryIds.map(getParentId)));
+  const editable = canWrite && (!approved || editing);
+  const disabled = !editable;
+
+  return (
+    <article ref={root} className={`rv-card${p.selected ? " rv-card--picked" : ""}${approved ? (editing ? "" : " rv-card--ready") : ready ? " rv-card--ready" : ""}`}>
+      <div className="rv-side">
+        {canWrite && <input type="checkbox" className="rv-pick" checked={p.selected} onChange={p.onSelect} aria-label={tr("Select this tender", "تحديد هذا العطاء")} />}
+        {p.dup && <span className="rv-dup" title={tr("Looks like another tender already on file", "يبدو مطابقاً لعطاء آخر موجود")}>{tr("Duplicate", "مكرر")}</span>}
+        {!ready && !approved && (
+          <button type="button" className="rv-warn" onClick={() => setWarnOpen((o) => !o)} title={tr("Fields still empty", "حقول فارغة")} aria-expanded={warnOpen}>
+            <AlertCircle size={16} />
+          </button>
+        )}
+        {warnOpen && (
+          <div className="rv-warn-pop">
+            <strong>{tr("Still empty", "حقول فارغة")}</strong>
+            <ul>
+              {missing.map((f) => (
+                <li key={String(f.key)}>
+                  <button type="button" onClick={() => jump(String(f.key === "descriptionAr" ? "description" : f.key))}>{text(language, f.en, f.ar)}</button>
+                  {!HARD_FIELDS.has(String(f.key)) && editable && (
+                    <button type="button" className="field-waive" onClick={() => p.onEdit(String(f.key), "N/A")}>{tr("N/A", "غير مطلوب")}</button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {p.isAdmin && (
+          <button type="button" className="rv-trash" onClick={p.onDelete} title={tr("Delete this tender", "حذف هذا العطاء")}>
+            <Trash2 size={15} />
+          </button>
+        )}
+      </div>
+
+      <div className="rv-info">
+        <textarea className="rv-input" rows={2} dir="rtl" disabled={disabled} data-field="tndrNameAr" placeholder="اسم العطاء (عربي)" value={t.tndrNameAr} onChange={set("tndrNameAr")} />
+        <textarea className="rv-input" rows={2} dir="ltr" disabled={disabled} data-field="tndrNameEn" placeholder="Tender name (English)" value={t.tndrNameEn} onChange={set("tndrNameEn")} />
+        <div className={`rv-entity${!t.entityName?.trim() ? " rv-entity--empty" : ""}`}>
+          <SearchSelect
+            dataField="entityName"
+            value={t.entityId}
+            label={t.entityName}
+            initialQuery={t.entityId || t.entityName === "N/A" ? "" : t.entityName}
+            placeholder={tr("Please choose the publishing entity.", "يرجى اختيار الجهة الناشرة.")}
+            language={language}
+            disabled={disabled}
+            search={p.searchEntities}
+            onPick={(it) => {
+              const r = it.data as EntityRow;
+              p.onPatch({ entityId: r.id, entityName: r.name_ar || r.name_en, entityLiveId: r.live_id || 0 });
+            }}
+            onNew={(q) => p.onPatch({ entityId: 0, entityName: q, entityLiveId: 0 })}
+          />
+        </div>
+        <div className="rv-row4">
+          <input className="rv-input" dir="auto" disabled={disabled} data-field="tenderNumber" placeholder={tr("Tender number", "رقم العطاء")} value={t.tenderNumber} onChange={set("tenderNumber")} />
+          <div className="rv-src">{p.sourceNode}</div>
+          <Select className="rv-select" disabled={disabled} data-field="adTypeId" value={t.adTypeId ? String(t.adTypeId) : "0"} onChange={set("adTypeId")}>
+            <option value="0">{tr("Notice type", "نوع العطاء")}</option>
+            {p.adTypes.map((n) => <option key={n.id} value={String(n.id)}>{language === "ar" ? n.name_ar : n.name_en}</option>)}
+          </Select>
+          <Select className="rv-select" disabled={disabled} value={t.tenderStatus} onChange={set("tenderStatus")}>
+            {TENDER_STATUSES.map((s) => <option key={s.value} value={s.value}>{language === "ar" ? s.ar : s.en}</option>)}
+          </Select>
+        </div>
+        <textarea
+          className="rv-input rv-desc"
+          rows={3}
+          dir="auto"
+          disabled={disabled}
+          data-field="description"
+          placeholder={tr("Description", "الوصف")}
+          value={(descField === "descriptionAr" ? t.descriptionAr : t.descriptionEn) ?? ""}
+          onChange={set(descField)}
+        />
+      </div>
+
+      <div className="rv-cats" data-field="categoryIds" tabIndex={-1}>
+        {sectors.map((id) => (
+          <span key={id} className="rv-sector"><Layers size={13} /> {getCategoryLabel(id, language)}</span>
+        ))}
+        {editable ? (
+          <CategoryMultiSelect ids={t.categoryIds} onChange={p.onCategories} language={language} />
+        ) : (
+          t.categoryIds.map((id) => <span key={id} className="rv-class">{getCategoryLabel(id, language)}</span>)
+        )}
+      </div>
+
+      <div className="rv-dates">
+        <label>
+          <span>{tr("Published", "النشر")}</span>
+          <DatePicker className="rv-date" language={language} disabled={disabled} dataField="publishDate" value={t.publishDate} onChange={(d) => p.onEdit("publishDate", d)} />
+        </label>
+        <label>
+          <span>{tr("Closing", "الإغلاق")}</span>
+          <DatePicker className="rv-date" language={language} disabled={disabled} dataField="deadline" value={t.deadline} onChange={(d) => p.onEdit("deadline", d)} />
+        </label>
+        <label>
+          <span>{tr("Price", "السعر")}</span>
+          <input className="rv-input" dir="auto" disabled={disabled} data-field="tenderPrice" value={t.tenderPrice} onChange={set("tenderPrice")} />
+        </label>
+      </div>
+
+      <div className="rv-files">
+        <div className="rv-files-head">
+          <Paperclip size={14} /> <strong>{tr("Attachments", "المرفقات")}</strong> <b>{p.items.length}</b>
+        </div>
+        {editable && (
+          <div
+            className={`rv-drop${drag ? " over" : ""}`}
+            onClick={() => fileInput.current?.click()}
+            onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+            onDragLeave={() => setDrag(false)}
+            onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files.length) upload(e.dataTransfer.files); }}
+          >
+            {busy ? <Loader size={22} className="spin" /> : <UploadCloud size={22} />}
+            <strong>{tr("Drag files or click", "اسحب ملفات أو انقر")}</strong>
+            <small>PDF · Image</small>
+            <input ref={fileInput} type="file" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,application/pdf" onChange={(e) => { if (e.target.files?.length) upload(e.target.files); e.target.value = ""; }} />
+          </div>
+        )}
+        {err && <p className="attach-error">{err}</p>}
+        <ul className="rv-att">
+          {p.items.map((it, i) => (
+            <li key={it.url}>
+              {it.kind === "image" ? <ImageIcon size={14} /> : <FileText size={14} />}
+              <span title={it.label}>{tr("Attachment", "مرفق")} {i + 1}</span>
+              <button type="button" onClick={() => p.onPreview(it.url)} title={tr("Preview", "معاينة")}><Eye size={14} /></button>
+              {editable && (t.attachmentUrls ?? []).includes(it.url) && (
+                <button type="button" className="rv-att-rm" onClick={() => p.onEdit("attachmentUrls", (t.attachmentUrls ?? []).filter((u) => u !== it.url))} title={tr("Remove", "إزالة")}><X size={14} /></button>
+              )}
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <div className="rv-rail">
+        {approved ? (
+          editing ? (
+            <>
+              <button type="button" className="rv-publish" disabled={!ready || p.publishing} onClick={async () => { if (await p.onPublish()) setEditing(false); }} title={ready ? tr("Send for approval again", "إرسال للموافقة مجدداً") : tr("Fill every field first", "أكمل كل الحقول أولاً")}>
+                {p.publishing ? <Loader size={16} className="spin" /> : <Send size={16} />}
+              </button>
+              <button type="button" className="rv-trash" onClick={() => { setEditing(false); p.onCancel(); }} title={tr("Cancel changes", "إلغاء التعديلات")}><X size={15} /></button>
+            </>
+          ) : (
+            canWrite && <button type="button" className="rv-publish rv-edit" onClick={() => setEditing(true)} title={tr("Edit — needs approval again", "تعديل — يحتاج موافقة مجدداً")}><Pencil size={16} /></button>
+          )
+        ) : (
+          <>
+            <span className={`rv-light${ready ? " on" : ""}`} title={ready ? tr("Ready to publish", "جاهز للنشر") : tr("Fill every field to publish", "أكمل كل الحقول للنشر")}>
+              {ready && <CheckCircle2 size={14} />}
+            </span>
+            <button type="button" className="rv-publish" disabled={!ready || !canWrite || p.publishing} onClick={p.onPublish} title={ready ? tr("Publish tender", "نشر العطاء") : tr("Fill every field to publish", "أكمل كل الحقول للنشر")}>
+              {p.publishing ? <Loader size={16} className="spin" /> : <Send size={16} />}
+            </button>
+          </>
+        )}
+      </div>
+    </article>
+  );
+}

@@ -1,0 +1,32 @@
+/* Custom dropdown (Select.tsx). Doubled .sel.sel beats the old per-context <select> rules. */
+.sel.sel { position: relative; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 38px; padding: 7px 10px; border: 1px solid #cbdedd; border-radius: 8px; background: #fff; color: #17434a; font-family: inherit; font-size: 12.5px; font-weight: 600; text-align: start; cursor: pointer; transition: border-color .15s, box-shadow .15s, background .15s; }
+.sel.sel:hover:not(:disabled) { border-color: #258b95; background: #f4fbfa; }
+.sel.sel:focus-visible, .sel.sel.sel-open { outline: 0; border-color: #258b95; background: #fff; box-shadow: 0 0 0 3px rgba(37,139,149,.16); }
+.sel.sel:disabled { background: #f4f7f7; color: #8a9c9d; cursor: default; }
+.sel-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sel-chev { flex: 0 0 auto; color: #5f8b90; transition: transform .15s; }
+.sel-open .sel-chev { transform: rotate(180deg); color: #258b95; }
+
+/* compact variants that live inside toolbar pills */
+.sort-select .sel.sel, .rv-filter .sel.sel, .rv-size .sel.sel { width: auto; min-height: 0; padding: 4px 2px; border: 0; background: transparent; box-shadow: none; }
+.rv-filter .sel.sel { min-width: 110px; }
+.sort-select .sel.sel:hover, .rv-filter .sel.sel:hover, .rv-size .sel.sel:hover { background: transparent; }
+.viewer-select.sel.sel, .wl-table .sel.sel { width: auto; max-width: 220px; min-height: 0; padding: 5px 9px; font-size: 11.5px; }
+.user-row .sel.sel, td .sel.sel { width: auto; min-width: 120px; }
+
+/* the orange-capped selects inside review cards */
+.sel.sel.rv-select { padding-inline-end: 38px; background-image: none; background-color: #fff; }
+.rv-select .sel-chev { position: absolute; inset-block: 0; inset-inline-end: 0; box-sizing: border-box; width: 30px; height: 100%; padding: 0 8px; border-radius: 0 7px 7px 0; background: #ff7627; color: #fff; }
+[dir="rtl"] .rv-select .sel-chev { border-radius: 7px 0 0 7px; }
+.rv-select.sel-open .sel-chev { transform: none; color: #fff; background: #e85f12; }
+
+/* the list */
+.sel-panel { position: fixed; z-index: 3000; overflow-y: auto; padding: 5px; border: 1px solid #c9dcdc; border-radius: 10px; background: #fff; box-shadow: 0 12px 32px rgba(20,60,64,.2); font-family: 'DM Sans', 'Tajawal', sans-serif; animation: sel-in .12s ease-out; }
+@keyframes sel-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.sel-opt { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 11px; border-radius: 7px; color: #24494e; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.sel-opt.active { background: #eaf6f5; }
+.sel-opt.chosen { color: #145f65; background: #dcf0ee; }
+.sel-opt.chosen.active { background: #cfe9e6; }
+.sel-opt.chosen svg { color: #258b95; flex: 0 0 auto; }
+.sel-opt.off { opacity: .45; cursor: default; }
+.drp-range-text { flex: 1; min-width: 0; color: #31575c; font-size: 12px; font-weight: 700; }

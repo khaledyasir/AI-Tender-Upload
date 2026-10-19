@@ -2299,3 +2299,10 @@ html, body { overflow-x: hidden; }
 .bm-file-wrap.pinned .bm-file, .bm-file-wrap.pinned .bm-pin { border-color: var(--teal); }
 .bm-file-wrap.pinned .bm-pin { color: var(--teal); }
 .bm-file-wrap.pinned .bm-pin svg { fill: currentColor; }
+
+/* bookmark single-day picker + recent-file remove */
+.url-center .bm-dates .bm-day { width: 100%; padding: 9px 11px; border: 1px solid #cbdede; border-radius: 9px; background: #fff; font: inherit; }
+.bm-recent-rm { border-radius: 0 8px 8px 0; }
+.bm-file-wrap .bm-pin:not(.bm-recent-rm) { border-radius: 0; }
+[dir="rtl"] .bm-recent-rm { border-radius: 8px 0 0 8px; }
+[dir="rtl"] .bm-file-wrap .bm-pin:not(.bm-recent-rm) { border-radius: 0; }

@@ -48,10 +48,19 @@ import {
   CheckSquare,
   Square,
   Trash2,
+  RefreshCw,
+  Copy,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import "./styles.css";
+import "./review.css";
+import { Select } from "./Select";
+import { askAlert, askConfirm, askTyped, DialogHost } from "./dialogs";
 import { CategoryMultiSelect, getCategoryLabel, getParentId } from "./CategoryTreeSelect";
 import { SearchSelect, SearchItem } from "./SearchSelect";
+import { DatePicker } from "./DatePicker";
+import { ReviewCard } from "./ReviewCard";
 import { clearToken, getToken, getUser, getAvatar, setAvatar, getRole, hasRole } from "./auth";
 import { loadDraft, saveDraft, clearDraft } from "./drafts";
 import { CountryPicker } from "./CountryPicker";
@@ -92,6 +101,7 @@ import {
   completeTender,
   isImageSrc,
   REQUIRED_FIELDS,
+  reviewMissing,
   formatUploadDate,
   timeAgo,
 } from "./lib";
@@ -182,10 +192,15 @@ function App() {
 
   // Only the selected country's tenders are held in memory / refetched.
   const tendersUrl = `/api/tenders?country=${countryCode}`;
+  // Review cards are always editable and autosave shortly after a change; a refresh must not
+  // overwrite a tender whose edit has not reached the server yet.
+  const dirtyRef = useRef(new Set<number>());
+  const keepDirty = (fresh: Tender[]) => (prev: Tender[]) =>
+    fresh.map((t) => (dirtyRef.current.has(t.id) ? prev.find((x) => x.id === t.id) ?? t : t));
   const refreshTenders = async () => {
     try {
       const data = await (await fetch(tendersUrl)).json();
-      if (Array.isArray(data)) setTenders(data.map(completeTender));
+      if (Array.isArray(data)) setTenders(keepDirty(data.map(completeTender)));
     } catch (err) {
       console.error("Failed to refresh tenders:", err);
     }
@@ -260,7 +275,7 @@ function App() {
       setSources((cur) => (cur.some((s) => s.id === row.id) ? cur : [...cur, row]));
       return row;
     } catch (err) {
-      alert(`${text(language, "Could not add the source", "تعذرت إضافة المصدر")}: ${err instanceof Error ? err.message : "error"}`);
+      void askAlert(`${text(language, "Could not add the source", "تعذرت إضافة المصدر")}: ${err instanceof Error ? err.message : "error"}`);
       return null;
     }
   };
@@ -370,9 +385,8 @@ function App() {
   // that finishes (done / no new) un-ticks itself, so the button always means "what is left".
   const [queueFilter, setQueueFilter] = useState<"all" | "pending" | "done" | "skipped" | "failed">("all");
   const [queueSearch, setQueueSearch] = useState("");
-  const [pickN, setPickN] = useState("50"); // "tick only the first N shown"
-  const [rangeFrom, setRangeFrom] = useState("");
-  const [rangeTo, setRangeTo] = useState("");
+  const [pickN, setPickN] = useState(""); // "tick only the first N shown"; "" = all links in the list
+  useEffect(() => { setPickN(""); }, [queue.length]); // a new / changed list starts at "all of it" again
   const [queueRunning, setQueueRunning] = useState(false);
   const queueStopRef = useRef(false); // set by the Stop button; also checked between links
   const abortRef = useRef<AbortController | null>(null); // cancels the link being checked right now
@@ -542,7 +556,7 @@ function App() {
       if (ent && !(tender.entityName || "").toLowerCase().includes(ent)) return false;
       if (thisRun && !runIds?.has(tender.id)) return false;
       if (completeness !== "all") {
-        const missing = REQUIRED_FIELDS.some((f) => fieldIsEmpty(tender, f.key));
+        const missing = reviewMissing(tender).length > 0;
         if ((completeness === "missing") !== missing) return false;
       }
       if (!inRange(toISODate(tender.publishDate), pubFrom, pubTo)) return false;
@@ -589,7 +603,7 @@ function App() {
   };
   const deleteSelected = async () => {
     if (!selectedIds.size) return;
-    if (!confirm(text(language, `Delete ${selectedIds.size} selected tender(s)? This can't be undone.`, `حذف ${selectedIds.size} عطاء محدد؟ لا يمكن التراجع.`))) return;
+    if (!(await askConfirm(text(language, `Delete ${selectedIds.size} selected tender(s)? This can't be undone.`, `حذف ${selectedIds.size} عطاء محدد؟ لا يمكن التراجع.`)))) return;
     setDeletingSelected(true);
     try {
       const res = await fetch("/api/tenders/bulk-delete", {
@@ -602,7 +616,7 @@ function App() {
       await refreshTenders();
     } catch (err) {
       console.error("Failed to delete selected tenders:", err);
-      alert(text(language, "Failed to delete the selected tenders.", "فشل حذف العطاءات المحددة."));
+      void askAlert(text(language, "Failed to delete the selected tenders.", "فشل حذف العطاءات المحددة."));
     } finally {
       setDeletingSelected(false);
     }
@@ -621,7 +635,7 @@ function App() {
   const homeStats = useMemo(() => {
     const mine = tenders.filter((t) => t.country === countryCode);
     const review = mine.filter((t) => t.reviewState !== "Approved");
-    const ready = review.filter((t) => !REQUIRED_FIELDS.some((f) => fieldIsEmpty(t, f.key))).length;
+    const ready = review.filter((t) => !reviewMissing(t).length).length;
     return {
       review: review.length,
       approved: mine.length - review.length,
@@ -904,6 +918,17 @@ function App() {
       .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${r.status}`); })
       .then(refreshRecentFiles)
       .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
+  const removeRecent = (f: { id: number }) =>
+    fetch(`/api/bookmark-files/${f.id}`, { method: "DELETE" })
+      .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${r.status}`); })
+      .then(refreshRecentFiles)
+      .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
+  // A list is already loaded and another file arrives: ask whether to merge or switch to the new file.
+  const [pendingAdd, setPendingAdd] = useState<{ name: string; links: string[] } | null>(null);
+  const offerLinks = (name: string, links: string[]) => {
+    if (!queue.length || queueRunning) { addLinksToQueue(links, !queueRunning); return; }
+    setPendingAdd({ name, links: Array.from(new Set(links)) });
+  };
   const refreshRecentFiles = () =>
     fetch(`/api/bookmark-files?country=${countryCode}`)
       .then(async (r) => {
@@ -985,7 +1010,7 @@ function App() {
         body: JSON.stringify({ name: file.name, country: countryCode, links: found }),
       }).then(refreshRecentFiles).catch(() => {});
     }
-    addLinksToQueue(found);
+    offerLinks(file.name, found);
   };
 
   // Append links to the queue (dedupe'd). Used by the bookmarks file,
@@ -1139,7 +1164,7 @@ function App() {
 
     if (savedCount) {
       const fresh = (await (await fetch(tendersUrl)).json()) as Tender[];
-      setTenders(fresh.map(completeTender));
+      setTenders(keepDirty(fresh.map(completeTender)));
     }
     const entries: RunReportEntry[] = logEntries.map((e) => ({
       label: e.url,
@@ -1327,6 +1352,136 @@ function App() {
     await refreshTenders();
   };
 
+  // ── Review list: every pending tender is editable in place ──────────────────
+  const tendersRef = useRef(tenders);
+  tendersRef.current = tenders;
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const saveDirty = async () => {
+    for (const id of Array.from(dirtyRef.current)) {
+      const t = tendersRef.current.find((x) => x.id === id);
+      if (!t) { dirtyRef.current.delete(id); continue; }
+      dirtyRef.current.delete(id); // edits made while this request is in flight re-mark it
+      try {
+        const res = await fetch("/api/tenders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(t) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        console.error("Autosave failed:", err);
+        dirtyRef.current.add(id); // retried on the next edit / publish
+      }
+    }
+  };
+  const patchReview = (id: number, patch: Partial<Tender>) => {
+    setTenders((cur) => cur.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+    // an approved tender being edited stays local until it is sent for approval again
+    if (tendersRef.current.find((t) => t.id === id)?.reviewState === "Approved") return;
+    dirtyRef.current.add(id);
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(saveDirty, 800);
+  };
+  const editReview = (id: number, field: string, value: string | string[]) => {
+    const numeric = ["entityId", "sourceId", "adTypeId"].includes(field);
+    const v = Array.isArray(value) ? value : numeric ? Number(value) || 0 : value;
+    const patch: Record<string, unknown> = { [field]: v };
+    if (field === "sourceId") patch.sourceName = sourceLabel(v as number);
+    if (field === "adTypeId") patch.noticeType = adTypes.find((a) => a.id === v)?.name_ar ?? "";
+    patchReview(id, patch as Partial<Tender>);
+  };
+  const [rvPage, setRvPage] = useState(0);
+  const [rvDupOnly, setRvDupOnly] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const reloadList = async () => {
+    setRefreshing(true);
+    const started = Date.now();
+    await refreshTenders();
+    // keep the spinner visible long enough to be seen on a fast reply
+    setTimeout(() => setRefreshing(false), Math.max(0, 600 - (Date.now() - started)));
+  };
+  const [rvSize, setRvSize] = useState(10);
+  const [publishingIds, setPublishingIds] = useState<Set<number>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  // Publish one tender. Returns an error message, or "" on success.
+  const publishOne = async (id: number): Promise<string> => {
+    const t = tendersRef.current.find((x) => x.id === id);
+    if (!t || reviewMissing(t).length) return text(language, "Fields are missing", "هناك حقول ناقصة");
+    setPublishingIds((s) => new Set(s).add(id));
+    try {
+      dirtyRef.current.delete(id);
+      const approved: Tender = { ...t, reviewState: "Approved" };
+      const res = await fetch("/api/tenders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(approved) });
+      if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${res.status}`);
+      await fetch("/api/approve-tender", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...approved, approvedAt: new Date().toISOString() }) }).catch(() => undefined);
+      setTenders((cur) => cur.map((x) => (x.id === id ? approved : x)));
+      return "";
+    } catch (err) {
+      return err instanceof Error ? err.message : "unknown error";
+    } finally {
+      setPublishingIds((s) => { const n = new Set(s); n.delete(id); return n; });
+    }
+  };
+  const publishCard = async (id: number) => {
+    const err = await publishOne(id);
+    if (err) void askAlert(`${text(language, "Could not publish this tender", "تعذر نشر هذا العطاء")}: ${err}`);
+    return !err;
+  };
+  // Selection is always limited to what the list currently shows.
+  const pickedTenders = () => rvShown.filter((t) => selectedIds.has(t.id));
+  const publishPicked = async () => {
+    const picked = pickedTenders();
+    const ids = picked.filter((t) => !reviewMissing(t).length).map((t) => t.id);
+    if (!ids.length) { void askAlert(text(language, "None of the selected tenders is complete yet.", "لا يوجد عطاء مكتمل بين المحددة.")); return; }
+    const skipped = picked.length - ids.length;
+    if (!(await askConfirm(text(language, `Publish ${ids.length} selected tender(s)?${skipped ? ` ${skipped} incomplete will be skipped.` : ""}`, `نشر ${ids.length} عطاء محدد؟${skipped ? ` سيتم تخطي ${skipped} غير مكتمل.` : ""}`)))) return;
+    setBulkBusy(true);
+    let failed = 0;
+    for (const id of ids) {
+      if (await publishOne(id)) failed++;
+      else setSelectedIds((s) => { const n = new Set(s); n.delete(id); return n; });
+    }
+    setBulkBusy(false);
+    if (failed) void askAlert(text(language, `${failed} could not be published.`, `تعذر نشر ${failed}.`));
+  };
+  const deleteTenders = async (ids: number[]) => {
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      if (!(await askConfirm(text(language, "Delete this tender? This can't be undone.", "حذف هذا العطاء؟ لا يمكن التراجع.")))) return;
+    } else {
+      // many at once: the user has to type the word, so a stray click can't wipe the list
+      const ok = await askTyped(text(language, `This permanently deletes ${ids.length} tenders and can't be undone.
+Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً ولا يمكن التراجع.
+اكتب DELETE للتأكيد.`), "DELETE");
+      if (!ok) return;
+    }
+    try {
+      const res = await fetch("/api/tenders/bulk-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      ids.forEach((id) => dirtyRef.current.delete(id));
+      setSelectedIds((s) => { const n = new Set(s); ids.forEach((id) => n.delete(id)); return n; });
+      await refreshTenders();
+    } catch {
+      void askAlert(text(language, "Failed to delete.", "فشل الحذف."));
+    }
+  };
+  // Same tender number + entity, or the same title, as another tender on file.
+  const dupIds = useMemo(() => {
+    const seen = new Map<string, number[]>();
+    for (const t of tenders) {
+      if (t.country !== countryCode) continue;
+      const keys = [t.tndrNameEn, t.tndrNameAr].map((n) => n.trim().toLowerCase()).filter(Boolean);
+      if (t.tenderNumber.trim() && t.entityName.trim()) keys.push(`${t.tenderNumber.trim()}|${t.entityName.trim()}`.toLowerCase());
+      for (const k of new Set(keys)) seen.set(k, [...(seen.get(k) ?? []), t.id]);
+    }
+    const out = new Set<number>();
+    seen.forEach((ids) => { if (ids.length > 1) ids.forEach((i) => out.add(i)); });
+    return out;
+  }, [tenders, countryCode]);
+  // What the review list shows: the filtered list, or only duplicates (grouped so twins sit together).
+  const rvShown = useMemo(
+    () => rvDupOnly
+      ? tabTenders.filter((t) => dupIds.has(t.id)).sort((a, b) => (a.tndrNameEn || a.tndrNameAr).toLowerCase().localeCompare((b.tndrNameEn || b.tndrNameAr).toLowerCase()))
+      : tabTenders,
+    [rvDupOnly, tabTenders, dupIds],
+  );
+
   const approveTender = async () => {
     const currentIndex = reviewTenders.findIndex((t) => t.id === selected.id);
     const nextId = reviewTenders[currentIndex + 1]?.id;
@@ -1369,7 +1524,7 @@ function App() {
     } catch (err) {
       console.error("Approval failed:", err);
       const detail = err instanceof Error ? err.message : "unknown error";
-      alert(
+      void askAlert(
         `${text(language, "Could not publish this tender", "تعذر نشر هذا العطاء")}: ${detail}`,
       );
     }
@@ -1377,7 +1532,7 @@ function App() {
 
   // Fields the downstream ML feed needs. "N/A" (set via a waive button) counts
   // as filled on purpose. Returns the still-empty ones.
-  const missingFieldsFor = (t: Tender) => REQUIRED_FIELDS.filter((f) => fieldIsEmpty(t, f.key));
+  const missingFieldsFor = reviewMissing;
 
   // Fill empty Arabic fields by translating their English counterparts.
   const translateToArabic = async () => {
@@ -1400,7 +1555,7 @@ function App() {
         updateTender(selected.id, field as string, body.text);
       }
     } catch (err) {
-      alert(
+      void askAlert(
         `${text(language, "Translation failed", "فشلت الترجمة")}: ${
           err instanceof Error ? err.message : "unknown error"
         }`,
@@ -1604,24 +1759,24 @@ function App() {
                         {text(language, "Notice type", "نوع العطاء")}
                         {!selected.adTypeId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
                       </label>
-                      <select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
+                      <Select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
                         <option value="0">{text(language, "— Pick a notice type —", "— اختر نوع العطاء —")}</option>
                         {adTypes.map((n) => (
                           <option key={n.id} value={String(n.id)}>
                             {language === "ar" ? `${n.name_ar} — ${n.name_en}` : `${n.name_en} — ${n.name_ar}`}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     </div>
                     <div className="edit-field">
                       <label>{text(language, "Tender status", "حالة العطاء")}</label>
-                      <select value={selected.tenderStatus} onChange={(e) => updateTender(selected.id, "tenderStatus", e.target.value)}>
+                      <Select value={selected.tenderStatus} onChange={(e) => updateTender(selected.id, "tenderStatus", e.target.value)}>
                         {TENDER_STATUSES.map((s) => (
                           <option key={s.value} value={s.value}>
                             {language === "ar" ? `${s.ar} — ${s.en}` : `${s.en} — ${s.ar}`}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     </div>
                     <div className="edit-field">
                       <label>{text(language, "Tender number", "رقم العطاء")}</label>
@@ -2058,7 +2213,7 @@ function App() {
                               type="button"
                               className="bm-file"
                               title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")} — ${text(language, "click to switch the list to this file", "انقر لتبديل القائمة إلى هذا الملف")}`}
-                              onClick={() => addLinksToQueue(f.links, true)}
+                              onClick={() => offerLinks(f.name, f.links)}
                             >
                               <FileText size={16} />
                               <span className="bm-file-name">{f.name}</span>
@@ -2075,6 +2230,15 @@ function App() {
                               onClick={() => togglePin(f)}
                             >
                               <Pin size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="bm-pin bm-recent-rm"
+                              disabled={!canWrite}
+                              title={text(language, "Remove from recent files", "إزالة من الملفات الأخيرة")}
+                              onClick={() => removeRecent(f)}
+                            >
+                              <X size={13} />
                             </button>
                           </div>
                         ))}
@@ -2108,16 +2272,17 @@ function App() {
                       <strong>{text(language, "Which dates?", "أي تواريخ؟")}</strong>
                       <small>{text(language, "optional", "اختياري")}</small>
                     </div>
-                    <DateRangePicker
+                    <DatePicker
                       language={language}
-                      yesterdayThroughToday
-                      from={sinceDate}
-                      to={untilDate}
-                      onChange={(f, t) => { setSinceDate(f); setUntilDate(t); }}
+                      className="bm-day"
+                      value={sinceDate}
+                      max={dayISO(0)}
+                      placeholder={text(language, "Pick a day", "اختر يوماً")}
+                      onChange={(d) => { setSinceDate(d); setUntilDate(""); }}
                     />
                     <p className="bm-dates-hint">
-                      {sinceDate || untilDate
-                        ? text(language, "Only tenders published in this range are kept.", "يُحتفظ فقط بالعطاءات المنشورة ضمن هذه الفترة.")
+                      {sinceDate
+                        ? text(language, "Only tenders published from this day until today are kept.", "يُحتفظ فقط بالعطاءات المنشورة من هذا اليوم حتى اليوم.")
                         : text(language, "No date filter — every tender found is kept.", "بلا تصفية بالتاريخ — يُحتفظ بكل عطاء يتم العثور عليه.")}
                     </p>
                   </div>
@@ -2243,8 +2408,8 @@ function App() {
                           </label>
                           <span className="bm-pick">
                             {text(language, "Only the first", "فقط أول")}
-                            <input type="number" min={1} value={pickN} onChange={(e) => setPickN(e.target.value)} />
-                            <button type="button" disabled={!shown.length} onClick={() => { const n = Math.max(1, parseInt(pickN, 10) || 1); setQueue((q) => q.map((it, i) => (shown.includes(i) ? { ...it, selected: shown.indexOf(i) < n } : it))); }}>
+                            <input type="number" min={1} value={pickN || String(queue.length)} onChange={(e) => setPickN(e.target.value)} />
+                            <button type="button" disabled={!shown.length} onClick={() => { const n = Math.max(1, parseInt(pickN || String(queue.length), 10) || 1); setQueue((q) => q.map((it, i) => (shown.includes(i) ? { ...it, selected: shown.indexOf(i) < n } : it))); }}>
                               {text(language, "shown", "المعروضة")}
                             </button>
                           </span>
@@ -2255,26 +2420,6 @@ function App() {
                             </button>
                           )}
                         </div>
-                        {queue.length > 1 && !queueRunning && (() => {
-                          const from = Math.max(1, parseInt(rangeFrom, 10) || 0);
-                          const to = Math.min(queue.length, parseInt(rangeTo, 10) || 0);
-                          const ok = from >= 1 && to >= from;
-                          const inRange = (i: number) => i + 1 >= from && i + 1 <= to;
-                          // "Only these" replaces the selection, so it works even when everything is already ticked
-                          const onlyRange = () => setQueue((q) => q.map((it, i) => (it.status === "running" ? it : { ...it, selected: inRange(i) })));
-                          const untickRange = () => setTicked(queue.map((_, i) => i).filter(inRange), false);
-                          return (
-                            <div className="bm-range">
-                              {text(language, "Links", "الروابط")}
-                              <input type="number" min={1} max={queue.length} value={rangeFrom} onChange={(e) => setRangeFrom(e.target.value)} placeholder="1" />
-                              {text(language, "to", "إلى")}
-                              <input type="number" min={1} max={queue.length} value={rangeTo} onChange={(e) => setRangeTo(e.target.value)} placeholder={String(queue.length)} />
-                              <button type="button" disabled={!ok} onClick={onlyRange}>{text(language, "Tick only these", "حدد هذه فقط")}</button>
-                              <button type="button" disabled={!ok} onClick={untickRange}>{text(language, "Untick these", "إلغاء تحديد هذه")}</button>
-                              <small>{text(language, "use the numbers on the left of each row", "استخدم الأرقام الظاهرة بجانب كل صف")}</small>
-                            </div>
-                          );
-                        })()}
                         <ul className="bm-list" ref={listRef} onWheel={() => { followRef.current = false; }} onTouchMove={() => { followRef.current = false; }}>
                           {!shown.length && <li className="bm-none">{text(language, "No links match.", "لا توجد روابط مطابقة.")}</li>}
                           {shown.map((i) => {
@@ -2553,37 +2698,53 @@ function App() {
 
             {(ingestMode === "review" || ingestMode === "approved") && (
             <section className="table-panel">
-              <div className="tender-tabs">
-                <span className="tender-tab tender-tab--label">
-                  {ingestMode === "approved"
-                    ? text(language, "Approved", "معتمد")
-                    : text(language, "Under Review", "قيد المراجعة")}
-                  <span className={`tab-badge ${ingestMode === "approved" ? "tab-badge-approved" : "tab-badge-review"}`}>
-                    {tabTenders.length}
-                  </span>
-                </span>
-                <div className="tender-tabs-toolbar">
-                  <button className="export-button" onClick={exportCsv}>
-                    <Download size={14} /> {text(language, "Export CSV", "تصدير CSV")}
-                  </button>
-                  {hasRole(role, "admin") && tabTenders.length > 0 && (
-                    <>
-                      <button className="export-button" onClick={toggleSelectAll}>
-                        {allSelected ? <CheckSquare size={14} /> : <Square size={14} />}
-                        {allSelected ? text(language, "Deselect all", "إلغاء تحديد الكل") : text(language, "Select all", "تحديد الكل")}
-                      </button>
-                      {selectedIds.size > 0 && (
-                        <button className="export-button export-button--danger" onClick={deleteSelected} disabled={deletingSelected}>
-                          <Trash2 size={14} />
-                          {deletingSelected
-                            ? text(language, "Deleting…", "جارٍ الحذف…")
-                            : text(language, `Delete selected (${selectedIds.size})`, `حذف المحدد (${selectedIds.size})`)}
-                        </button>
-                      )}
-                    </>
-                  )}
+              <>
+                <div className="rv-banner">
+                  {ingestMode === "approved" ? text(language, "Approved tenders", "العطاءات المعتمدة") : text(language, "Pending AI tenders", "عطاءات AI المعلقة")}{" "}
+                  <span>{ingestMode === "approved" ? approvedCount : reviewCount}</span>
                 </div>
-              </div>
+                <div className="rv-toolbar">
+                  <label className="rv-filter">
+                    <Filter size={14} />
+                    <Select value={rvDupOnly ? "dup" : completeness} onChange={(e) => { const v = e.target.value; setRvDupOnly(v === "dup"); setCompleteness(v === "dup" ? "all" : (v as typeof completeness)); setRvPage(0); }}>
+                      <option value="all">{text(language, "All", "الكل")}</option>
+                      <option value="ready">{text(language, "Ready to publish", "جاهز للنشر")}</option>
+                      <option value="missing">{text(language, "Missing fields", "حقول ناقصة")}</option>
+                      <option value="dup">{text(language, "Duplicates", "المكررة")}</option>
+                    </Select>
+                  </label>
+                  {(() => {
+                    const picked = pickedTenders();
+                    const allPicked = rvShown.length > 0 && picked.length === rvShown.length;
+                    return (
+                      <>
+                        <button type="button" className="rv-btn rv-btn--plain" disabled={!rvShown.length} onClick={() => setSelectedIds(allPicked ? new Set() : new Set(rvShown.map((t) => t.id)))}>
+                          {allPicked ? <CheckSquare size={15} /> : <Square size={15} />} {allPicked ? text(language, "Deselect all", "إلغاء تحديد الكل") : text(language, "Select all", "تحديد الكل")}
+                        </button>
+                        {hasRole(role, "admin") && (
+                          <button type="button" className="rv-btn rv-btn--red" disabled={!picked.length} onClick={() => deleteTenders(picked.map((t) => t.id))}>
+                            <Trash2 size={15} /> {text(language, `Delete selected (${picked.length})`, `حذف المحدد (${picked.length})`)}
+                          </button>
+                        )}
+                        {ingestMode === "review" && (
+                          <button type="button" className="rv-btn rv-btn--green" disabled={!canWrite || bulkBusy || !picked.length} onClick={publishPicked}>
+                            {bulkBusy ? <Loader size={15} className="spin" /> : <CheckCircle2 size={15} />} {text(language, `Publish selected (${picked.length})`, `نشر المحدد (${picked.length})`)}
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
+                  <button type="button" className={`rv-icon${refreshing ? " busy" : ""}`} disabled={refreshing} onClick={reloadList} title={text(language, "Reload the list from the server — shows tenders added by other users or scheduled runs. Edits already typed are kept.", "إعادة تحميل القائمة من الخادم — تظهر العطاءات التي أضافها مستخدمون آخرون أو التشغيلات المجدولة. تعديلاتك المكتوبة تبقى.")}><RefreshCw size={16} className={refreshing ? "spin" : undefined} /></button>
+                  <span className="rv-spacer" />
+                  <label className="rv-size" title={text(language, "Tenders per page", "عدد العطاءات في الصفحة")}>
+                    <List size={14} />
+                    <Select value={rvSize} onChange={(e) => { setRvSize(Number(e.target.value)); setRvPage(0); }}>
+                      {[10, 25, 50].map((n) => <option key={n} value={n}>{n}</option>)}
+                    </Select>
+                  </label>
+                  <button className="export-button" onClick={exportCsv}><Download size={14} /> {text(language, "Export CSV", "تصدير CSV")}</button>
+                </div>
+              </>
 
               {(() => {
                 const advanced =
@@ -2618,13 +2779,13 @@ function App() {
                       </div>
                       <label className="sort-select">
                         <ArrowUpDown size={14} />
-                        <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)}>
+                        <Select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)}>
                           <option value="newest">{text(language, "Newest added", "الأحدث إضافة")}</option>
                           <option value="oldest">{text(language, "Oldest added", "الأقدم إضافة")}</option>
                           <option value="deadline">{text(language, "Nearest deadline", "أقرب إغلاق")}</option>
                           <option value="publish">{text(language, "Latest published", "الأحدث نشراً")}</option>
                           <option value="id">{text(language, "ID", "المعرّف")}</option>
-                        </select>
+                        </Select>
                       </label>
                       <button className={`filter-button ${showFilter ? "active" : ""}`} onClick={() => setShowFilter(!showFilter)}>
                         <ListFilter size={15} /> {text(language, "More filters", "مزيد من التصفية")}
@@ -2640,6 +2801,11 @@ function App() {
                       <button className={`qchip${todayOn ? " on" : ""}`} onClick={() => { setAddedFrom(todayOn ? "" : dayISO(0)); setAddedTo(todayOn ? "" : dayISO(0)); }}>
                         <CalendarPlus size={13} /> {text(language, "Added today", "أُضيفت اليوم")}
                       </button>
+                      {(
+                        <button className={`qchip${rvDupOnly ? " on" : ""}`} onClick={() => { setRvDupOnly(!rvDupOnly); setRvPage(0); }}>
+                          <Copy size={13} /> {text(language, "Duplicates", "المكررة")}{dupIds.size > 0 && ` (${dupIds.size})`}
+                        </button>
+                      )}
                       <button className={`qchip${completeness === "missing" ? " on" : ""}`} onClick={() => setCompleteness(completeness === "missing" ? "all" : "missing")}>
                         <AlertCircle size={13} /> {text(language, "Missing fields", "حقول ناقصة")}
                       </button>
@@ -2652,10 +2818,10 @@ function App() {
                       <div className="filter-menu">
                         <label>
                           {text(language, "Source", "المصدر")}
-                          <select value={sourceFilter} onChange={(e) => setSourceFilter(Number(e.target.value))}>
+                          <Select value={sourceFilter} onChange={(e) => setSourceFilter(Number(e.target.value))}>
                             <option value={0}>{text(language, "All sources", "كل المصادر")}</option>
                             {filterSources.map((x) => <option key={x.id} value={x.id}>{x.name || `#${x.id}`}</option>)}
-                          </select>
+                          </Select>
                         </label>
                         <label>
                           {text(language, "Issuing entity", "الجهة المصدرة")}
@@ -2663,24 +2829,24 @@ function App() {
                         </label>
                         <label>
                           {text(language, "Notice type", "نوع العطاء")}
-                          <select value={noticeFilter} onChange={(e) => setNoticeFilter(Number(e.target.value))}>
+                          <Select value={noticeFilter} onChange={(e) => setNoticeFilter(Number(e.target.value))}>
                             <option value={0}>{text(language, "All types", "كل الأنواع")}</option>
                             {adTypes.map((n) => <option key={n.id} value={n.id}>{language === "ar" ? n.name_ar : n.name_en}</option>)}
-                          </select>
+                          </Select>
                         </label>
                         <label>
                           {text(language, "Tender status", "حالة العطاء")}
-                          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
                             <option value="">{text(language, "Any status", "أي حالة")}</option>
                             {TENDER_STATUSES.map((x) => <option key={x.value} value={x.value}>{language === "ar" ? x.ar : x.en}</option>)}
-                          </select>
+                          </Select>
                         </label>
                         <label>
                           {text(language, "Category", "الفئة")}
-                          <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}>
+                          <Select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}>
                             <option value="All">{text(language, "All categories", "كل الفئات")}</option>
                             {categories.map((category) => <option key={category.id} value={category.id}>{category.id} · {category.name}</option>)}
-                          </select>
+                          </Select>
                         </label>
                         <div className="filter-dates">
                           <DateRangePicker language={language} icon={<CalendarDays size={14} />} label={text(language, "Published", "النشر")} from={pubFrom} to={pubTo} onChange={(f, t) => { setPubFrom(f); setPubTo(t); }} />
@@ -2699,132 +2865,78 @@ function App() {
                 );
               })()}
 
-              <div className="table-scroll">
-                <table className="database-table">
-                  <thead>
-                    <tr>
-                      <th>{columnLabel("tender_id")}</th>
-                      <th>{columnLabel("tndr_name_en")}</th>
-                      <th>{columnLabel("issuing_entity")}</th>
-                      <th>{columnLabel("tender_status")}</th>
-                      <th>{columnLabel("notice_type")}</th>
-                      <th>{columnLabel("publish_date")}</th>
-                      <th>{columnLabel("deadline")}</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody className="card-table-body">
-                    {tabTenders.map((tender) => {
-                      const open = rowOpen && selected.id === tender.id;
-                      const hasDocs = buildViewItems(tender).length > 0 || !!tender.sourceUrl;
-                      return (
-                      <tr
-                        key={tender.id}
-                        id={`tender-row-${tender.id}`}
-                        className={open ? "selected-row tender-row--open" : selected.id === tender.id ? "selected-row" : ""}
-                      >
-                        <td colSpan={8}>
-                          <div className="tender-card tender-card--compact" onClick={() => toggleRow(tender)}>
-                            <div className="card-topline">
-                              {hasRole(role, "admin") && (
-                                <input
-                                  type="checkbox"
-                                  className="tender-select-checkbox"
-                                  checked={selectedIds.has(tender.id)}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={() => toggleSelectOne(tender.id)}
-                                  aria-label={text(language, "Select this tender", "تحديد هذا العطاء")}
-                                />
-                              )}
-                              <strong className="id-cell">#{tender.id || "—"}</strong>
-                              <span className={`status ${tender.reviewState.toLowerCase()}`}>
-                                <i />
-                                {reviewStateText(language, tender.reviewState)}
-                              </span>
-                              <span className="source-pill">
-                                <Tag size={13} />
-                                {tenderStatusText(language, tender.tenderStatus)}
-                              </span>
-                              <span className="source-pill">
-                                <ImageIcon size={13} />
-                                {tender.sourceName || sourceLabel(tender.sourceId) || "—"}
-                              </span>
-                              <div className="row-actions">
-                                {tender.sourceUrl && (
-                                  <button
-                                    className="row-action row-action--icon"
-                                    aria-label={text(language, "View source link", "عرض رابط المصدر")}
-                                    title={text(language, "View source link", "عرض رابط المصدر")}
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-                                      window.open(tender.sourceUrl, "_blank", "noopener");
-                                    }}
-                                  >
-                                    <Globe2 size={15} />
-                                  </button>
-                                )}
-                                {hasDocs && (
-                                  <button
-                                    className="row-action"
-                                    aria-label={text(language, "Preview image / PDF", "معاينة الصورة / PDF")}
-                                    title={text(language, "Preview image / PDF", "معاينة الصورة / PDF")}
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-                                      openPreview(tender);
-                                    }}
-                                  >
-                                    <Eye size={15} />
-                                    <span>{text(language, "Preview", "معاينة")}</span>
-                                  </button>
-                                )}
-                                <button
-                                  className="row-action"
-                                  aria-expanded={open}
-                                  title={text(language, "Review tender", "مراجعة العطاء")}
-                                >
-                                  {open ? <ChevronUp size={16} /> : <Edit3 size={16} />}
-                                  <span>{open ? text(language, "Collapse", "طي") : text(language, "Review tender", "مراجعة العطاء")}</span>
-                                </button>
-                              </div>
-                            </div>
-                            <div className="card-titles">
-                              <div className="card-title-arabic">
-                                <span>{columnLabel("tndr_name_ar")}</span>
-                                <strong>{tender.tndrNameAr || "—"}</strong>
-                              </div>
-                              <div className="card-title-english">
-                                <span>{columnLabel("tndr_name_en")}</span>
-                                <strong>{tender.tndrNameEn || "—"}</strong>
-                              </div>
-                            </div>
-                            <div className="card-fields">
-                              <Field label="tender_number" value={tender.tenderNumber || "—"} />
-                              <Field label="issuing_entity" value={tender.entityName || "—"} />
-                              <Field label="notice_type" value={noticeTypeText(language, tender.noticeType, tender.adTypeId)} />
-                              <Field label="deadline" value={tender.deadline || "—"} />
-                              <Field label="tender_price" value={tender.tenderPrice || "—"} />
-                            </div>
-                          </div>
-                          {open && renderExpanded()}
-                        </td>
-                      </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                {!tabTenders.length && (
-                  <div className="empty-state">
-                    {(ingestMode === "approved" ? approvedCount : reviewCount) > 0
-                      ? <>
-                          {text(language, "No tenders match these filters.", "لا توجد عطاءات تطابق هذه التصفية.")}{" "}
-                          <button type="button" className="fclear" onClick={clearAllFilters}>{text(language, "Clear all filters", "مسح كل التصفية")}</button>
-                        </>
-                      : ingestMode === "approved"
-                        ? text(language, "No approved tenders yet. Publish some to see them here.", "لا توجد عطاءات معتمدة بعد. انشر بعضها لترى النتائج هنا.")
-                        : <>{text(language, "Nothing to review for", "لا شيء للمراجعة في")} {activeCountry.name}. {text(language, "Add tenders from the Images or Links tab.", "أضف عطاءات من تبويب الصور أو الروابط.")}</>}
+              {(() => {
+                const pages = Math.max(1, Math.ceil(rvShown.length / rvSize));
+                const page = Math.min(rvPage, pages - 1);
+                const from = page * rvSize;
+                const slice = rvShown.slice(from, from + rvSize);
+                const pager = (
+                  <div className="rv-pager">
+                    <button type="button" disabled={page === 0} onClick={() => setRvPage(page - 1)}>
+                      {language === "ar" ? <ChevronRight size={15} /> : <ChevronLeft size={15} />} {text(language, "Previous", "السابق")}
+                    </button>
+                    <button type="button" disabled={page >= pages - 1} onClick={() => setRvPage(page + 1)}>
+                      {text(language, "Next", "التالي")} {language === "ar" ? <ChevronLeft size={15} /> : <ChevronRight size={15} />}
+                    </button>
+                    <span>
+                      {rvShown.length
+                        ? text(language, `Showing ${from + 1} - ${from + slice.length} of ${rvShown.length}`, `عرض النتائج ${from + 1} - ${from + slice.length} من أصل ${rvShown.length} سجلاً`)
+                        : text(language, "No records", "لا توجد سجلات")}
+                    </span>
                   </div>
-                )}
-              </div>
+                );
+                return (
+                  <div className="rv-list">
+                    {pager}
+                    <div className="rv-head">
+                      <span /><span>{text(language, "Tender info", "معلومات العطاء")}</span><span>{text(language, "Fields", "المجالات")}</span>
+                      <span>{text(language, "Dates", "التواريخ")}</span><span>{text(language, "Attachments", "المرفقات")}</span><span />
+                    </div>
+                    {slice.map((t) => (
+                      <ReviewCard
+                        key={t.id}
+                        t={t}
+                        language={language}
+                        canWrite={canWrite}
+                        isAdmin={hasRole(role, "admin")}
+                        dup={dupIds.has(t.id)}
+                        adTypes={adTypes}
+                        missing={reviewMissing(t)}
+                        items={buildViewItems(t)}
+                        sourceNode={sourceField({
+                          dataField: "sourceId",
+                          value: t.sourceId,
+                          label: t.sourceName || sourceLabel(t.sourceId),
+                          region: t.country || countryCode,
+                          chosen: (id) => editReview(t.id, "sourceId", String(id)),
+                        })}
+                        searchEntities={searchEntities(t.country)}
+                        onEdit={(f, v) => editReview(t.id, f, v)}
+                        onPatch={(patch) => patchReview(t.id, patch)}
+                        onCategories={(ids) => patchReview(t.id, { categoryIds: ids, categoryId: ids[0] || 0 })}
+                        onPreview={(url) => openPreview(t, url)}
+                        onPublish={() => publishCard(t.id)}
+                        onCancel={refreshTenders}
+                        selected={selectedIds.has(t.id)}
+                        onSelect={() => toggleSelectOne(t.id)}
+                        onDelete={() => deleteTenders([t.id])}
+                        publishing={publishingIds.has(t.id)}
+                        approved={ingestMode === "approved"}
+                      />
+                    ))}
+                    {!slice.length && (
+                      <div className="empty-state">
+                        {(ingestMode === "approved" ? approvedCount : reviewCount) > 0
+                          ? <>{text(language, "No tenders match these filters.", "لا توجد عطاءات تطابق هذه التصفية.")}{" "}<button type="button" className="fclear" onClick={clearAllFilters}>{text(language, "Clear all filters", "مسح كل التصفية")}</button></>
+                          : ingestMode === "approved"
+                            ? text(language, "No approved tenders yet. Publish some to see them here.", "لا توجد عطاءات معتمدة بعد. انشر بعضها لترى النتائج هنا.")
+                            : <>{text(language, "Nothing to review for", "لا شيء للمراجعة في")} {activeCountry.name}. {text(language, "Add tenders from the Images or Links tab.", "أضف عطاءات من تبويب الصور أو الروابط.")}</>}
+                      </div>
+                    )}
+                    {slice.length > 0 && pager}
+                  </div>
+                );
+              })()}
             </section>
             )}
           </div>
@@ -2871,7 +2983,7 @@ function App() {
                     )}
                   </div>
                   {viewItems.length > 1 && (
-                    <select
+                    <Select
                       className="viewer-select"
                       value={viewItems.indexOf(active)}
                       onChange={(e) => setViewActiveIndex(Number(e.target.value))}
@@ -2879,7 +2991,7 @@ function App() {
                       {viewItems.map((item, i) => (
                         <option key={item.url} value={i}>{item.label}</option>
                       ))}
-                    </select>
+                    </Select>
                   )}
                 </div>
                 <div
@@ -2916,6 +3028,34 @@ function App() {
                     </div>
                   )}
                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+      {pendingAdd && (() => {
+        const have = new Set(queue.map((it) => it.url));
+        const dupes = pendingAdd.links.filter((u) => have.has(u)).length;
+        const close = () => setPendingAdd(null);
+        return (
+          <div className="modal-backdrop" onClick={close}>
+            <div className="summary-modal" onClick={(e) => e.stopPropagation()}>
+              <h2>{text(language, "You already have a list", "لديك قائمة بالفعل")}</h2>
+              <p>
+                {text(
+                  language,
+                  `“${pendingAdd.name}” has ${pendingAdd.links.length} links (${dupes} already in your list). Merge it into the current ${queue.length} links, or run only this file?`,
+                  `«${pendingAdd.name}» يحتوي ${pendingAdd.links.length} رابطاً (${dupes} موجودة بالفعل في قائمتك). هل تدمجه مع الروابط الحالية (${queue.length}) أم تفحص هذا الملف فقط؟`,
+                )}
+              </p>
+              <div className="summary-actions">
+                <button className="primary-button full-width" onClick={() => { addLinksToQueue(pendingAdd.links); close(); }}>
+                  {text(language, `Merge (duplicates removed, +${pendingAdd.links.length - dupes} new)`, `دمج (حذف المكرر، +${pendingAdd.links.length - dupes} جديد)`)}
+                </button>
+                <button className="summary-dismiss" onClick={() => { addLinksToQueue(pendingAdd.links, true); close(); }}>
+                  {text(language, "Run only this file", "فحص هذا الملف فقط")}
+                </button>
+                <button className="summary-dismiss" onClick={close}>{text(language, "Cancel", "إلغاء")}</button>
               </div>
             </div>
           </div>
@@ -3071,4 +3211,4 @@ function Root() {
   return checked ? <App /> : null;
 }
 
-createRoot(document.getElementById("root")!).render(<Root />);
+createRoot(document.getElementById("root")!).render(<><Root /><DialogHost /></>);

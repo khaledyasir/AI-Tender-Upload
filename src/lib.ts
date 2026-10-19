@@ -296,6 +296,13 @@ export const fieldIsEmpty = (t: Tender, key: keyof Tender) => {
   return !s;
 };
 
+// What the review form can actually fill: it has ONE description box, so either language satisfies it.
+export const reviewMissing = (t: Tender) => {
+  const m = REQUIRED_FIELDS.filter((f) => f.key !== "descriptionEn" && f.key !== "descriptionAr" && fieldIsEmpty(t, f.key));
+  if (fieldIsEmpty(t, "descriptionEn") && fieldIsEmpty(t, "descriptionAr")) m.push({ key: "descriptionAr", en: "Description", ar: "الوصف" });
+  return m;
+};
+
 export const formatUploadDate = (value?: string) => {
   if (!value) return "—";
   const date = new Date(value);

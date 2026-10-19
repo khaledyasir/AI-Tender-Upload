@@ -1,0 +1,18 @@
+.dlg-backdrop { position: fixed; inset: 0; z-index: 4000; display: grid; place-items: center; padding: 20px; background: rgba(13,44,46,.55); backdrop-filter: blur(3px); }
+.dlg { width: min(420px, 100%); padding: 26px 24px 20px; border-radius: 16px; background: #fff; box-shadow: 0 24px 60px rgba(13,44,46,.35); text-align: center; animation: dlg-in .15s ease-out; font-family: 'DM Sans', 'Tajawal', sans-serif; }
+@keyframes dlg-in { from { opacity: 0; transform: translateY(8px) scale(.97); } to { opacity: 1; transform: none; } }
+.dlg-ico { display: inline-grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: #e4f1f2; color: #258b95; }
+.dlg-ico.warn { background: #fdeadb; color: #d9731a; }
+.dlg p { margin: 14px 0 0; color: #24494e; font-size: 14.5px; font-weight: 600; line-height: 1.55; white-space: pre-line; }
+.dlg-input { width: 100%; margin-top: 14px; padding: 10px 12px; border: 1px solid #cbdedd; border-radius: 8px; font: 700 14px inherit; text-align: center; letter-spacing: 1px; }
+.dlg-input:focus { outline: 0; border-color: #258b95; box-shadow: 0 0 0 3px rgba(37,139,149,.16); }
+.dlg-actions { display: flex; gap: 10px; justify-content: center; margin-top: 20px; }
+.dlg-actions button { min-width: 110px; padding: 10px 18px; border-radius: 9px; font-family: inherit; font-weight: 700; font-size: 13.5px; cursor: pointer; }
+.dlg-cancel { border: 1px solid #cdd9d9; background: #fff; color: #4f6668; }
+.dlg-cancel:hover { background: #f1f6f6; }
+.dlg-ok { border: 0; background: #258b95; color: #fff; }
+.dlg-ok:hover:not(:disabled) { background: #1d727b; }
+.dlg-ok.danger { background: #d92d36; }
+.dlg-ok.danger:hover:not(:disabled) { background: #b9222a; }
+.dlg-ok:disabled { background: #c5d0d0; cursor: not-allowed; }
+.dlg-ok:focus-visible, .dlg-cancel:focus-visible { outline: 3px solid rgba(37,139,149,.4); outline-offset: 2px; }

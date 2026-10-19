@@ -1,5 +1,6 @@
 import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Download, Plus, Upload, Clock, CheckCircle2, AlertCircle } from "lucide-react";
+import { Select } from "./Select";
 import { countries, text, SourceRow } from "./lib";
 
 /* Admin-only (Profile → Sources). Add sources the live list is missing, upload a CSV of
@@ -114,11 +115,11 @@ export function SourcesAdmin({ language, onChanged }: { language: "en" | "ar"; o
           </label>
           <label>
             <span>{text(language, "Country", "الدولة")}</span>
-            <select value={form.region} onChange={(e) => setForm({ ...form, region: e.target.value })}>
+            <Select value={form.region} onChange={(e) => setForm({ ...form, region: e.target.value })}>
               {REGIONS.map((r) => (
                 <option key={r.code} value={r.code}>{r.flag} {language === "ar" ? r.arabicName : r.name}</option>
               ))}
-            </select>
+            </Select>
           </label>
           <label>
             <span>{text(language, "Live id (optional)", "المعرّف المباشر (اختياري)")}</span>

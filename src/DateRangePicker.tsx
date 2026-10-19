@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, CalendarDays, ChevronLeft, ChevronRight, X } from "lucide-react";
+import { CalendarDays, ChevronLeft, ChevronRight, X } from "lucide-react";
 import { text } from "./lib";
 
 // A flexible date-range picker: presets on the side, a two-month calendar you click
@@ -240,9 +240,9 @@ export function DateRangePicker({ from, to, onChange, language, label, icon, ali
             </div>
             <div className="drp-months">{renderMonth(month)}{!oneMonth && renderMonth(addMonths(month, 1))}</div>
             <div className="drp-foot">
-              <input type="date" value={draftFrom} onChange={(e) => { setDraftFrom(e.target.value); setPicking(null); }} aria-label={text(language, "From", "من")} />
-              <ArrowRight size={14} className="drp-arrow" />
-              <input type="date" value={draftTo} min={draftFrom || undefined} onChange={(e) => { setDraftTo(e.target.value); setPicking(null); }} aria-label={text(language, "To", "إلى")} />
+              <span className="drp-range-text">
+                {draftFrom ? describeRange(draftFrom, draftTo || draftFrom, language) : text(language, "Click a start day", "انقر على يوم البداية")}
+              </span>
               <button
                 type="button"
                 className="drp-apply"

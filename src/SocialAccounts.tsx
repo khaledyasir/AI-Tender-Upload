@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, KeyRound, Loader, LogIn, Trash2 } from "lucide-react";
+import { askConfirm } from "./dialogs";
 import { text } from "./lib";
 
 /* Admin-only (Profile → Social accounts). One saved Facebook / Instagram account each, used when a
@@ -171,7 +172,7 @@ export function SocialAccounts({ language }: { language: "en" | "ar" }) {
               <button type="button" className="ghost-button" disabled={!st.configured || !!busy} onClick={() => call(`test-${p}`, `/api/social/${p}/test`, { method: "POST" })}>
                 {busy === `test-${p}` ? <Loader size={14} className="spin" /> : st.status === "connected" ? <CheckCircle2 size={14} /> : <LogIn size={14} />} {text(language, "Test login", "اختبار الدخول")}
               </button>
-              <button type="button" className="ghost-button" disabled={!st.configured || !!busy} onClick={() => confirm(text(language, `Remove the saved ${st.name} account?`, `إزالة حساب ${st.name} المحفوظ؟`)) && call(`del-${p}`, `/api/social/${p}`, { method: "DELETE" })}>
+              <button type="button" className="ghost-button" disabled={!st.configured || !!busy} onClick={async () => { if (await askConfirm(text(language, `Remove the saved ${st.name} account?`, `إزالة حساب ${st.name} المحفوظ؟`), true)) call(`del-${p}`, `/api/social/${p}`, { method: "DELETE" }); }}>
                 <Trash2 size={14} /> {text(language, "Disconnect", "فصل")}
               </button>
             </div>

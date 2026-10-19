@@ -678,6 +678,20 @@ app.patch('/api/bookmark-files/:id/pin', requireRole('editor'), async (req, res)
   }
 });
 
+// Remove a file from the recent list.
+app.delete('/api/bookmark-files/:id', requireRole('editor'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  try {
+    const conn = await getConnection();
+    await conn.request().input('id', sql.Int, id).query('DELETE FROM bookmark_files WHERE id = @id');
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error deleting bookmark file', err);
+    res.status(500).json({ error: 'Failed to remove the file' });
+  }
+});
+
 // Run logs (server/lib/run-log.mjs): every scheduled scrape and every UI batch
 // writes a text file under LOG_DIR; files older than LOG_RETENTION_DAYS are purged.
 app.get('/api/run-logs', requireRole('admin'), (req, res) => res.json({ retentionDays: LOG_RETENTION_DAYS, logs: listLogs() }));
