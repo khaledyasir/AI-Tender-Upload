@@ -10,7 +10,7 @@
 
 import 'dotenv/config';
 import sql from 'mssql/msnodesqlv8.js';
-import { applySchema } from './schema.mjs';
+import { applySchema, USER_COUNTRIES_SQL } from './schema.mjs';
 import { applySeed } from './reference-data.mjs';
 import { seedAdminUser } from './user-auth.mjs';
 
@@ -45,12 +45,31 @@ async function connectOrCreateDb() {
   }
 }
 
+// Is the users.countries column there? (Added separately so a database account that may not ALTER tables
+// cannot break startup or login. Without the column nobody is country-limited.)
+let userCountriesReady = false;
+export const hasUserCountries = () => userCountriesReady;
+async function ensureUserCountries(pool) {
+  try {
+    await pool.request().batch(USER_COUNTRIES_SQL);
+    userCountriesReady = true;
+  } catch (err) {
+    userCountriesReady = false;
+    console.error(
+      '[db] Could not add users.countries, so per-user country limits are OFF. Everything else works. ' +
+      "Run this once as a database owner to turn them on: ALTER TABLE users ADD countries NVARCHAR(500) NOT NULL DEFAULT ''",
+      err.message,
+    );
+  }
+}
+
 let poolPromise = null;
 
 async function build() {
   const pool = await connectOrCreateDb();
   pool.on('error', () => { poolPromise = null; }); // dead pool → next getPool() rebuilds
   await applySchema(pool);    // idempotent: creates tables / adds new columns
+  await ensureUserCountries(pool);
   await applySeed(pool);      // idempotent: fills empty reference tables
   await seedAdminUser(pool);  // idempotent: only inserts when users table is empty
   return pool;

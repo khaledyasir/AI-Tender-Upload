@@ -160,9 +160,6 @@ export const SCHEMA_SQL = `
     );
 
   -- ── additive column migrations (one guarded line each) ──────────────────
-  -- which countries a (non-admin) user may see; '' = all of them, otherwise a list like 'JO,PS'
-  IF COL_LENGTH('users','countries') IS NULL
-    ALTER TABLE users ADD countries NVARCHAR(500) NOT NULL DEFAULT '';
   IF COL_LENGTH('tenders','source_url') IS NULL
     ALTER TABLE tenders ADD source_url NVARCHAR(1000) NOT NULL DEFAULT '';
   IF COL_LENGTH('scrape_runs','links_total') IS NULL
@@ -225,3 +222,8 @@ export const SCHEMA_SQL = `
 
 export const applySchema = (pool) => pool.request().batch(SCHEMA_SQL);
 export const dropAll = (pool) => pool.request().batch(DROP_SQL);
+
+// Which countries a (non-admin) user may see: '' = all of them, otherwise a list like 'JO,PS'.
+// Kept OUT of the big migration batch on purpose: if the database account may not ALTER tables this must
+// not stop the server (or the login) from working, country limits simply stay off until the column exists.
+export const USER_COUNTRIES_SQL = "IF COL_LENGTH('users','countries') IS NULL ALTER TABLE users ADD countries NVARCHAR(500) NOT NULL DEFAULT ''";

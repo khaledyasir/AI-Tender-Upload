@@ -12,7 +12,7 @@ import { inspectFile } from './lib/links-from-file.mjs';
 import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
 import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
-import { getPool as getConnection } from './lib/db.mjs';
+import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
 import { processAllTenderFiles, processTenderFiles } from './lib/attachments.mjs';
@@ -131,6 +131,16 @@ app.use('/api', (req, res, next) => {
   // Fail closed: ?country[]=SA or {"country":["SA"]} must not slip past as "not a string" and then be read as SA by a route.
   if (fields.some((c) => c != null && typeof c !== 'string'))
     return res.status(400).json({ error: 'Please choose a country first' });
+  // Saving tenders: the country the row will really get is body.country, or 'JO' when it is missing. Check THAT
+  // (a blank country must not slip past as "nothing asked"), and refuse anything that is not a 2-letter code.
+  if (req.method === 'POST' && (req.path === '/tenders' || req.path === '/tenders/bulk')) {
+    const rows = req.path === '/tenders' ? [req.body] : Array.isArray(req.body?.tenders) ? req.body.tenders : [];
+    for (const t of rows) {
+      const cc = String(t?.country || 'JO').trim().toUpperCase();
+      if (!/^[A-Z]{2}$/.test(cc)) return res.status(400).json({ error: 'Please choose a country first' });
+      if (!mayUseCountry(req.user, cc)) return res.status(403).json({ error: 'Your account does not have access to that country. Ask an administrator to add it.' });
+    }
+  }
   const asked = fields.filter((c) => typeof c === 'string' && c.trim());
   if (asked.some((c) => !mayUseCountry(req.user, c)))
     return res.status(403).json({ error: 'Your account does not have access to that country. Ask an administrator to add it.' });
@@ -161,7 +171,7 @@ app.post('/api/login', async (req, res) => {
   try {
     const conn = await getConnection();
     const r = await conn.request().input('u', sql.NVarChar(50), String(username).trim())
-      .query('SELECT id, username, password_hash, password_salt, role, active, countries FROM users WHERE username = @u');
+      .query('SELECT * FROM users WHERE username = @u'); // SELECT *: the countries column may not exist yet
     const row = r.recordset[0];
     // Run the same scrypt-cost check either way, if a missing user short-
     // circuited before ever hashing, response time would leak which
@@ -240,9 +250,9 @@ app.get('/api/users', requireRole('admin'), async (req, res) => {
   try {
     const conn = await getConnection();
     const r = await conn.request().query(
-      'SELECT id, username, role, active, created_at, created_by, countries FROM users ORDER BY id',
+      'SELECT * FROM users ORDER BY id',
     );
-    res.json(r.recordset.map((u) => ({ ...u, countries: parseCountries(u.countries) })));
+    res.json(r.recordset.map((u) => ({ id: u.id, username: u.username, role: u.role, active: u.active, created_at: u.created_at, created_by: u.created_by, countries: parseCountries(u.countries) })));
   } catch (err) {
     console.error('Error listing users', err);
     res.status(500).json({ error: 'Failed to list users' });
@@ -273,8 +283,9 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
       .input('cb', sql.NVarChar(50), req.user.username)
       .input('c', sql.NVarChar(500), cleanCountries(req.body?.countries).join(','))
       .query(
-        `INSERT INTO users (username, password_hash, password_salt, role, created_by, countries) ` +
-        `OUTPUT INSERTED.id VALUES (@u, @h, @s, @r, @cb, @c)`,
+        hasUserCountries()
+          ? `INSERT INTO users (username, password_hash, password_salt, role, created_by, countries) OUTPUT INSERTED.id VALUES (@u, @h, @s, @r, @cb, @c)`
+          : `INSERT INTO users (username, password_hash, password_salt, role, created_by) OUTPUT INSERTED.id VALUES (@u, @h, @s, @r, @cb)`,
       );
     res.status(201).json({ id: ins.recordset[0].id, username, role });
   } catch (err) {
@@ -311,6 +322,8 @@ app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
     const rq = conn.request().input('id', sql.Int, id);
     if (role != null) { sets.push('role = @r'); rq.input('r', sql.NVarChar(20), role); }
     if (active != null) { sets.push('active = @a'); rq.input('a', sql.Bit, active ? 1 : 0); }
+    if (req.body?.countries != null && !hasUserCountries())
+      return res.status(400).json({ error: 'Country limits are not switched on in the database yet. Ask your administrator to finish the update' });
     if (req.body?.countries != null) { sets.push('countries = @c'); rq.input('c', sql.NVarChar(500), cleanCountries(req.body.countries).join(',')); }
     if (password != null) {
       const { salt, hash } = hashPassword(password);
