@@ -133,12 +133,15 @@ app.use('/api', (req, res, next) => {
     return res.status(400).json({ error: 'Please choose a country first' });
   // Saving tenders: the country the row will really get is body.country, or 'JO' when it is missing. Check THAT
   // (a blank country must not slip past as "nothing asked"), and refuse anything that is not a 2-letter code.
-  if (req.method === 'POST' && (req.path === '/tenders' || req.path === '/tenders/bulk')) {
-    const rows = req.path === '/tenders' ? [req.body] : Array.isArray(req.body?.tenders) ? req.body.tenders : [];
+  // Express routes ignore case, a trailing slash and doubled slashes, so compare the path the same way it is routed.
+  const route = req.path.toLowerCase().replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  if (req.method === 'POST' && (route === '/tenders' || route === '/tenders/bulk')) {
+    const rows = route === '/tenders' ? [req.body] : Array.isArray(req.body?.tenders) ? req.body.tenders : [];
     for (const t of rows) {
       const cc = String(t?.country || 'JO').trim().toUpperCase();
       if (!/^[A-Z]{2}$/.test(cc)) return res.status(400).json({ error: 'Please choose a country first' });
       if (!mayUseCountry(req.user, cc)) return res.status(403).json({ error: 'Your account does not have access to that country. Ask an administrator to add it.' });
+      if (t && typeof t === 'object') t.country = cc; // store exactly what was checked
     }
   }
   const asked = fields.filter((c) => typeof c === 'string' && c.trim());
