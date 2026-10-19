@@ -269,6 +269,9 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
     return res.status(400).json({ error: 'Password must be at least 8 characters' });
   if (!ROLES.includes(role))
     return res.status(400).json({ error: `role must be one of: ${ROLES.join(', ')}` });
+  // Fail closed: never create a user that was meant to be country-limited but would silently end up unlimited.
+  if (cleanCountries(req.body?.countries).length && !hasUserCountries())
+    return res.status(400).json({ error: 'Country limits are not switched on in the database yet. Ask your administrator to finish the update' });
   try {
     const conn = await getConnection();
     const dupe = await conn.request().input('u', sql.NVarChar(50), username)
