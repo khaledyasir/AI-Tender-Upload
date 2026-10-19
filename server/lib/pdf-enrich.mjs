@@ -6,7 +6,7 @@ import { sourceBlockFor, DOCX_TYPE } from './extraction.mjs';
 import { logUsage } from './usage.mjs';
 
 // Fields worth pulling from the spec document when the listing page itself
-// didn't state them — these are the ones that routinely live in the PDF, not
+// didn't state them, these are the ones that routinely live in the PDF, not
 // the listing text.
 export const PDF_FILL_FIELDS = [
   'tenderNumber', 'publishDate', 'deadline', 'openingDate', 'tenderPrice', 'bidBond', 'submissionLocation', 'qualifications',

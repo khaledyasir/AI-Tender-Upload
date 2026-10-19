@@ -2,7 +2,7 @@
 // one `npm install` away from running:
 //   1. copy .env.example -> .env (if missing) so config keys are ready to edit
 //   2. download the Chromium build Playwright needs for URL extraction
-// Both are best-effort — a failure here never fails the install.
+// Both are best-effort, a failure here never fails the install.
 
 import { existsSync, copyFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -17,10 +17,10 @@ try {
   const example = join(root, '.env.example');
   if (!existsSync(env) && existsSync(example)) {
     copyFileSync(example, env);
-    console.log('postinstall: created .env from .env.example — add your CLAUDE_API_KEY');
+    console.log('postinstall: created .env from .env.example, add your CLAUDE_API_KEY');
   }
 } catch (err) {
-  console.warn('postinstall: could not create .env —', err.message);
+  console.warn('postinstall: could not create .env -', err.message);
 }
 
 // 3. Make `git pull` a complete update: use the versioned hooks in .githooks (the

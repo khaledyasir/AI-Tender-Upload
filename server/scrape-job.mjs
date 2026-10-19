@@ -1,4 +1,4 @@
-// Scheduled tender scraper — walks every ACTIVE watchlist, re-visits each portal
+// Scheduled tender scraper, walks every ACTIVE watchlist, re-visits each portal
 // URL, and drops genuinely new tenders into Review. Meant to run twice a day
 // from Windows Task Scheduler (see README); also runnable by hand for testing:
 //
@@ -12,7 +12,7 @@
 // last visit, the page is skipped WITHOUT a Claude call (see extract-url.mjs).
 // So the first run pays full price; later runs only pay for pages that changed.
 //
-// ponytail: no batch transaction — a mid-run crash leaves the rows already
+// ponytail: no batch transaction, a mid-run crash leaves the rows already
 // inserted plus un-hashed URLs that simply get re-done next run. Add a
 // per-watchlist transaction only if partial runs turn out to matter.
 
@@ -64,14 +64,14 @@ async function main() {
   purgeOldLogs();
   jobLog('START', `args: ${args.join(' ') || '(none)'} · concurrency ${CONCURRENCY} · log ${jobLog.fileName}`);
   if (!process.env.CLAUDE_API_KEY) {
-    console.error('CLAUDE_API_KEY is not set — copy .env.example to .env first.');
+    console.error('CLAUDE_API_KEY is not set, copy .env.example to .env first.');
     process.exit(1);
   }
   const anthropic = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });
   const model = process.env.CLAUDE_MODEL || 'claude-sonnet-5';
   const pool = await getPool(); // env-driven; creates DB/schema/seed on a fresh box
 
-  // Reap crashed runs — anything still "open" after 6h is dead; close it so it
+  // Reap crashed runs, anything still "open" after 6h is dead; close it so it
   // stops blocking new runs and stops showing as "running" in the UI forever.
   await pool.request().query(`
     UPDATE scrape_runs
@@ -79,7 +79,7 @@ async function main() {
         errors = '[{"url":"","error":"run did not finish (reaped after 6h)"}]'
     WHERE finished_at < '1901-01-01' AND started_at <= DATEADD(hour, -6, GETDATE())`);
 
-  // Overlap guard — only one scrape at a time on this machine. Two Task
+  // Overlap guard, only one scrape at a time on this machine. Two Task
   // Scheduler entries (17:00 / 22:00) can't collide unless a run runs long.
   if (!FORCE) {
     const open = await pool.request().query(`
@@ -88,7 +88,7 @@ async function main() {
     if (open.recordset.length) {
       console.log(
         `Run #${open.recordset[0].id} (started ${new Date(open.recordset[0].started_at).toISOString()}) ` +
-        `is still in progress — exiting. Use --force to override.`,
+        `is still in progress, exiting. Use --force to override.`,
       );
       await pool.close();
       return;
@@ -120,7 +120,7 @@ async function runWatchlist(pool, anthropic, model, w) {
   if (PER_LIST_LIMIT) urls = urls.slice(0, PER_LIST_LIMIT);
   const since = sinceOf(w.last_run_at);
   say(
-    `\n▶ ${w.name} (${w.country_code}) — ${urls.length} link(s)` +
+    `\n▶ ${w.name} (${w.country_code}), ${urls.length} link(s)` +
     `${since ? `, since ${since}` : ''}${DRY ? ' [dry-run]' : ''}`,
   );
   if (!urls.length) return;
@@ -155,8 +155,8 @@ async function runWatchlist(pool, anthropic, model, w) {
         counts.failC++;
         const msg = err?.message || String(err);
         errs.push({ url, error: msg });
-        console.warn(`   ✗ ${url} — ${msg}`);
-        jobLog('FAIL', `${url} — ${msg}`);
+        console.warn(`   ✗ ${url}, ${msg}`);
+        jobLog('FAIL', `${url}, ${msg}`);
         if (!DRY) await bumpFail(pool, url).catch(() => {});
       }
       if (!DRY && runId)
@@ -206,7 +206,7 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
     enrichTender: (t) => processTenderFiles(t, { country: t.country || (w.country_code || '').toUpperCase(), anthropic, model, enrich: FETCH_PDFS, log: jobLog }),
   });
 
-  // Unchanged page — no Claude call happened. Refresh the fingerprint's
+  // Unchanged page, no Claude call happened. Refresh the fingerprint's
   // timestamp and move on.
   if (out.unchanged) {
     if (!DRY && rootHash) await saveUrlState(pool, url, rootHash, 'unchanged');
@@ -229,7 +229,7 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
 
     const dupId = await findDuplicateTender(pool, t);
     if (dupId) {
-      // Known tender — update in place only if a re-review-worthy field moved
+      // Known tender, update in place only if a re-review-worthy field moved
       // (deadline / price / notice type / cancellation), and send it back to
       // Review so a human re-checks. Human-set fields (category, entity) survive
       // because the merge starts from the stored row.
@@ -254,7 +254,7 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
 
   // Save the fingerprint only AFTER the inserts succeed, so a failed save is
   // retried (not silently skipped) next run.
-  // Hash only a page that produced tenders or was proven to hold nothing new —
+  // Hash only a page that produced tenders or was proven to hold nothing new -
   // an empty/failed read must be retried next run, not remembered as "unchanged".
   if (!DRY && rootHash && (out.tenders.length || out.skipped)) await saveUrlState(pool, url, rootHash, 'ok');
   jobLog('DONE', `${url} → ${newC} new, ${updC} updated of ${out.tenders.length} found${out.skipped ? ` (${out.message})` : ''}`);

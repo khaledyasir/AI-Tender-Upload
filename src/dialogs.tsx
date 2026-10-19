@@ -15,7 +15,7 @@ let push: ((r: Req) => void) | null = null;
 const isAr = () => document.querySelector(".app-shell")?.getAttribute("dir") === "rtl" || document.documentElement.lang === "ar";
 const ask = (r: Omit<Req, "resolve">) =>
   new Promise<boolean>((resolve) => {
-    // no host mounted (should not happen) — fall back to the browser's own dialog rather than hang
+    // no host mounted (should not happen), fall back to the browser's own dialog rather than hang
     if (!push) return resolve(r.kind === "alert" ? (window.alert(r.message), true) : window.confirm(r.message));
     push({ ...r, resolve });
   });

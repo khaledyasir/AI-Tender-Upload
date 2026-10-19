@@ -1,6 +1,6 @@
 import { ChangeEvent, FormEvent, useRef, useState } from "react";
 import { AlertCircle, Camera, CheckCircle2, KeyRound, LogOut, ShieldCheck, Trash2 } from "lucide-react";
-import { Country, text, initials } from "./lib";
+import { Country, text, initials, problemText, friendlyError } from "./lib";
 import { readAvatarFile, getRole, hasRole } from "./auth";
 import { SourcesAdmin } from "./SourcesAdmin";
 import { SocialAccounts } from "./SocialAccounts";
@@ -52,11 +52,11 @@ export function Profile({
         body: JSON.stringify({ currentPassword: pw.current, newPassword: pw.next }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       setPw({ current: "", next: "", confirm: "" });
       setPwDone(true);
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : "Failed to change the password");
+      setPwError(friendlyError(err, language));
     } finally {
       setPwBusy(false);
     }
@@ -80,7 +80,7 @@ export function Profile({
     try {
       onAvatarChange(await readAvatarFile(file));
     } catch {
-      /* unreadable file — keep the current picture */
+      /* unreadable file, keep the current picture */
     }
   };
 
@@ -124,8 +124,8 @@ export function Profile({
           <p className="profile-note">
             {text(
               language,
-              "This is a temporary local admin account. It will be replaced by TenderJo company employee accounts (with their own profile photos) once single sign-on is connected — until then, the photo above is stored only on this device.",
-              "هذا حساب مسؤول محلي مؤقت، وسيُستبدل بحسابات موظفي شركة TenderJo (بصورها الشخصية) عند ربط تسجيل الدخول الموحّد — وحتى ذلك الحين، تُحفظ الصورة أعلاه على هذا الجهاز فقط.",
+              "This is a temporary local admin account. It will be replaced by TenderJo company employee accounts (with their own profile photos) once single sign-on is connected, until then, the photo above is stored only on this device.",
+              "هذا حساب مسؤول محلي مؤقت، وسيُستبدل بحسابات موظفي شركة TenderJo (بصورها الشخصية) عند ربط تسجيل الدخول الموحّد، وحتى ذلك الحين، تُحفظ الصورة أعلاه على هذا الجهاز فقط.",
             )}
           </p>
         </div>
@@ -138,7 +138,7 @@ export function Profile({
         <ul className="profile-details">
           <li>
             <span>{text(language, "Username", "اسم المستخدم")}</span>
-            <strong dir="ltr">{username || "—"}</strong>
+            <strong dir="ltr">{username || "-"}</strong>
           </li>
           <li>
             <span>{text(language, "Role", "الدور")}</span>

@@ -9,7 +9,7 @@
 //     "entities": [{ "name_en": "...", "name_ar": "...", "region": "LY" }, ...]
 //   }
 //
-// Rows are matched on (name_en, region). Categories are NOT imported here — the
+// Rows are matched on (name_en, region). Categories are NOT imported here, the
 // taxonomy lives in shared/category-tree.json (edit that file, then restart).
 
 import 'dotenv/config';
@@ -36,7 +36,7 @@ const pool = await getPool();
 
 async function importInto(table, rows) {
   if (!Array.isArray(rows) || !rows.length) return { added: 0, updated: 0, skipped: 0 };
-  // Never touch rows that carry a live TenderJo id (live_id > 0) — those are the
+  // Never touch rows that carry a live TenderJo id (live_id > 0), those are the
   // official lists (npm run db:import-live). --replace only clears the extras.
   if (replace)
     await pool.request().query(
@@ -80,7 +80,7 @@ try {
   console.log(`sources:  +${s.added} added, ${s.updated} updated${s.skipped ? `, ${s.skipped} skipped` : ''}`);
   console.log(`entities: +${e.added} added, ${e.updated} updated${e.skipped ? `, ${e.skipped} skipped` : ''}`);
   if (Array.isArray(data.categories) && data.categories.length) {
-    console.log('\nNote: a "categories" key was present and ignored — edit shared/category-tree.json instead.');
+    console.log('\nNote: a "categories" key was present and ignored, edit shared/category-tree.json instead.');
   }
 } catch (err) {
   console.error(err);

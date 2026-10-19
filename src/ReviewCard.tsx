@@ -1,10 +1,10 @@
 import { useRef, useState, type ReactNode } from "react";
-import { AlertCircle, CheckCircle2, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, ExternalLink, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Wand2, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
 import { Select } from "./Select";
 import { DatePicker } from "./DatePicker";
 import { SearchSelect, type SearchItem } from "./SearchSelect";
 import { CategoryMultiSelect, getCategoryLabel, getParentId } from "./CategoryTreeSelect";
-import { HARD_FIELDS, TENDER_STATUSES, text, type AdType, type EntityRow, type Tender } from "./lib";
+import { cleanTitle, friendlyError, problemText, HARD_FIELDS, TENDER_STATUSES, text, type AdType, type EntityRow, type Tender } from "./lib";
 
 export type ViewItem = { url: string; kind: "image" | "pdf" | "other"; label: string };
 
@@ -32,6 +32,11 @@ type Props = {
   onSelect: () => void;
 };
 
+// Hover label so every box says what it is, even after it has been filled in.
+const Tip = ({ tip, children, className = "" }: { tip: string; children: ReactNode; className?: string }) => (
+  <div className={`rv-tip ${className}`} data-tip={tip}>{children}</div>
+);
+
 /** One pending tender, always editable. Layout: info | fields | dates | attachments, publish rail on the far side. */
 export function ReviewCard(p: Props) {
   const { t, language, canWrite, missing } = p;
@@ -42,6 +47,7 @@ export function ReviewCard(p: Props) {
   const [drag, setDrag] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [cleaned, setCleaned] = useState<"" | "done" | "same">("");
   const root = useRef<HTMLElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const tr = (en: string, ar: string) => text(language, en, ar);
@@ -59,15 +65,24 @@ export function ReviewCard(p: Props) {
         body.append("country", t.country);
         const res = await fetch("/api/upload-attachment", { method: "POST", body });
         const d = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
-        if (!res.ok || !d.url) throw new Error(d.error || `HTTP ${res.status}`);
+        if (!res.ok || !d.url) throw new Error(problemText(res.status, d.error, language));
         urls.push(d.url);
       }
       p.onEdit("attachmentUrls", [...(t.attachmentUrls ?? []), ...urls]);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : tr("Upload failed", "فشل الرفع"));
+      setErr(friendlyError(e, language, "The upload did not work. Please try again.", "لم ينجح الرفع. حاول مرة أخرى."));
     } finally {
       setBusy(false);
     }
+  };
+
+  // Tidy both titles. Says so when there was nothing to fix, so the click never feels ignored.
+  const cleanTitles = () => {
+    const ar = cleanTitle(t.tndrNameAr), en = cleanTitle(t.tndrNameEn);
+    const changed = ar !== t.tndrNameAr || en !== t.tndrNameEn;
+    if (changed) p.onPatch({ tndrNameAr: ar, tndrNameEn: en });
+    setCleaned(changed ? "done" : "same");
+    setTimeout(() => setCleaned(""), 1800);
   };
 
   const jump = (key: string) => {
@@ -81,6 +96,8 @@ export function ReviewCard(p: Props) {
   const sectors = Array.from(new Set(t.categoryIds.map(getParentId)));
   const editable = canWrite && (!approved || editing);
   const disabled = !editable;
+  // scraped links are untrusted: only http(s) may become a clickable href (blocks javascript:, data:)
+  const safeUrl = (() => { try { const u = new URL(t.sourceUrl ?? ""); return u.protocol === "http:" || u.protocol === "https:" ? u.href : null; } catch { return null; } })();
 
   return (
     <article ref={root} className={`rv-card${p.selected ? " rv-card--picked" : ""}${approved ? (editing ? "" : " rv-card--ready") : ready ? " rv-card--ready" : ""}`}>
@@ -107,6 +124,11 @@ export function ReviewCard(p: Props) {
             </ul>
           </div>
         )}
+        {safeUrl && (
+          <a className="rv-link" href={safeUrl} target="_blank" rel="noopener noreferrer" title={tr("Open the tender's original link", "فتح رابط العطاء الأصلي")}>
+            <ExternalLink size={15} />
+          </a>
+        )}
         {p.isAdmin && (
           <button type="button" className="rv-trash" onClick={p.onDelete} title={tr("Delete this tender", "حذف هذا العطاء")}>
             <Trash2 size={15} />
@@ -115,9 +137,12 @@ export function ReviewCard(p: Props) {
       </div>
 
       <div className="rv-info">
-        <textarea className="rv-input" rows={2} dir="rtl" disabled={disabled} data-field="tndrNameAr" placeholder="اسم العطاء (عربي)" value={t.tndrNameAr} onChange={set("tndrNameAr")} />
-        <textarea className="rv-input" rows={2} dir="ltr" disabled={disabled} data-field="tndrNameEn" placeholder="Tender name (English)" value={t.tndrNameEn} onChange={set("tndrNameEn")} />
-        <div className={`rv-entity${!t.entityName?.trim() ? " rv-entity--empty" : ""}`}>
+        <Tip tip={tr("Tender name (Arabic)", "اسم العطاء (عربي)")}><textarea className="rv-input" rows={2} dir="rtl" disabled={disabled} data-field="tndrNameAr" placeholder="اسم العطاء (عربي)" value={t.tndrNameAr} onChange={set("tndrNameAr")} /></Tip>
+        <Tip tip={tr("Tender name (English)", "اسم العطاء (إنجليزي)")}><textarea className="rv-input" rows={2} dir="ltr" disabled={disabled} data-field="tndrNameEn" placeholder="Tender name (English)" value={t.tndrNameEn} onChange={set("tndrNameEn")} /></Tip>
+        <button type="button" className={`rv-clean${cleaned ? " " + cleaned : ""}`} disabled={disabled || (!t.tndrNameEn && !t.tndrNameAr)} onClick={cleanTitles} title={tr("Fix spacing and capital letters in the titles", "تصحيح المسافات والأحرف الكبيرة في العناوين")}>
+          <Wand2 size={13} /> {cleaned === "done" ? tr("Titles cleaned", "تم تنظيف العناوين") : cleaned === "same" ? tr("Already clean", "نظيفة بالفعل") : tr("Clean titles", "تنظيف العناوين")}
+        </button>
+        <Tip className={`rv-entity${!t.entityName?.trim() ? " rv-entity--empty" : ""}`} tip={tr("Publishing entity (who issued the tender)", "الجهة الناشرة (من أصدر العطاء)")}>
           <SearchSelect
             dataField="entityName"
             value={t.entityId}
@@ -133,19 +158,19 @@ export function ReviewCard(p: Props) {
             }}
             onNew={(q) => p.onPatch({ entityId: 0, entityName: q, entityLiveId: 0 })}
           />
-        </div>
+        </Tip>
         <div className="rv-row4">
-          <input className="rv-input" dir="auto" disabled={disabled} data-field="tenderNumber" placeholder={tr("Tender number", "رقم العطاء")} value={t.tenderNumber} onChange={set("tenderNumber")} />
-          <div className="rv-src">{p.sourceNode}</div>
-          <Select className="rv-select" disabled={disabled} data-field="adTypeId" value={t.adTypeId ? String(t.adTypeId) : "0"} onChange={set("adTypeId")}>
+          <Tip tip={tr("Tender number", "رقم العطاء")}><input className="rv-input" dir="auto" disabled={disabled} data-field="tenderNumber" placeholder={tr("Tender number", "رقم العطاء")} value={t.tenderNumber} onChange={set("tenderNumber")} /></Tip>
+          <Tip className="rv-src" tip={tr("Source (where the tender was found)", "المصدر (أين وُجد العطاء)")}>{p.sourceNode}</Tip>
+          <Tip tip={tr("Notice type", "نوع العطاء")}><Select className="rv-select" disabled={disabled} data-field="adTypeId" value={t.adTypeId ? String(t.adTypeId) : "0"} onChange={set("adTypeId")}>
             <option value="0">{tr("Notice type", "نوع العطاء")}</option>
             {p.adTypes.map((n) => <option key={n.id} value={String(n.id)}>{language === "ar" ? n.name_ar : n.name_en}</option>)}
-          </Select>
-          <Select className="rv-select" disabled={disabled} value={t.tenderStatus} onChange={set("tenderStatus")}>
+          </Select></Tip>
+          <Tip tip={tr("Tender status", "حالة العطاء")}><Select className="rv-select" disabled={disabled} value={t.tenderStatus} onChange={set("tenderStatus")}>
             {TENDER_STATUSES.map((s) => <option key={s.value} value={s.value}>{language === "ar" ? s.ar : s.en}</option>)}
-          </Select>
+          </Select></Tip>
         </div>
-        <textarea
+        <Tip tip={tr("Description", "الوصف")}><textarea
           className="rv-input rv-desc"
           rows={3}
           dir="auto"
@@ -154,10 +179,10 @@ export function ReviewCard(p: Props) {
           placeholder={tr("Description", "الوصف")}
           value={(descField === "descriptionAr" ? t.descriptionAr : t.descriptionEn) ?? ""}
           onChange={set(descField)}
-        />
+        /></Tip>
       </div>
 
-      <div className="rv-cats" data-field="categoryIds" tabIndex={-1}>
+      <Tip tip={tr("Categories (what the tender is about)", "الفئات (موضوع العطاء)")}><div data-field="categoryIds" tabIndex={-1} className="rv-cats">
         {sectors.map((id) => (
           <span key={id} className="rv-sector"><Layers size={13} /> {getCategoryLabel(id, language)}</span>
         ))}
@@ -166,24 +191,24 @@ export function ReviewCard(p: Props) {
         ) : (
           t.categoryIds.map((id) => <span key={id} className="rv-class">{getCategoryLabel(id, language)}</span>)
         )}
-      </div>
+      </div></Tip>
 
       <div className="rv-dates">
-        <label>
+        <label className="rv-tip" data-tip={tr("Publish date", "تاريخ النشر")}>
           <span>{tr("Published", "النشر")}</span>
           <DatePicker className="rv-date" language={language} disabled={disabled} dataField="publishDate" value={t.publishDate} onChange={(d) => p.onEdit("publishDate", d)} />
         </label>
-        <label>
+        <label className="rv-tip" data-tip={tr("Closing date (deadline)", "تاريخ الإغلاق (الموعد النهائي)")}>
           <span>{tr("Closing", "الإغلاق")}</span>
           <DatePicker className="rv-date" language={language} disabled={disabled} dataField="deadline" value={t.deadline} onChange={(d) => p.onEdit("deadline", d)} />
         </label>
-        <label>
+        <label className="rv-tip" data-tip={tr("Tender price (leave empty to publish as 999999999)", "سعر العطاء (اتركه فارغاً ليُنشر 999999999)")}>
           <span>{tr("Price", "السعر")}</span>
-          <input className="rv-input" dir="auto" disabled={disabled} data-field="tenderPrice" value={t.tenderPrice} onChange={set("tenderPrice")} />
+          <input className="rv-input" dir="auto" disabled={disabled} data-field="tenderPrice" placeholder="999999999" value={t.tenderPrice} onChange={set("tenderPrice")} />
         </label>
       </div>
 
-      <div className="rv-files">
+      <div className="rv-files rv-tip" data-tip={tr("Attachments (files and images of the tender)", "المرفقات (ملفات وصور العطاء)")}>
         <div className="rv-files-head">
           <Paperclip size={14} /> <strong>{tr("Attachments", "المرفقات")}</strong> <b>{p.items.length}</b>
         </div>
@@ -226,7 +251,7 @@ export function ReviewCard(p: Props) {
               <button type="button" className="rv-trash" onClick={() => { setEditing(false); p.onCancel(); }} title={tr("Cancel changes", "إلغاء التعديلات")}><X size={15} /></button>
             </>
           ) : (
-            canWrite && <button type="button" className="rv-publish rv-edit" onClick={() => setEditing(true)} title={tr("Edit — needs approval again", "تعديل — يحتاج موافقة مجدداً")}><Pencil size={16} /></button>
+            canWrite && <button type="button" className="rv-publish rv-edit" onClick={() => setEditing(true)} title={tr("Edit, needs approval again", "تعديل، يحتاج موافقة مجدداً")}><Pencil size={16} /></button>
           )
         ) : (
           <>
@@ -237,6 +262,12 @@ export function ReviewCard(p: Props) {
               {p.publishing ? <Loader size={16} className="spin" /> : <Send size={16} />}
             </button>
           </>
+        )}
+        {t.confidence > 0 && (
+          <span className={`rv-conf ${t.confidence >= 80 ? "hi" : t.confidence >= 50 ? "mid" : "lo"}`} title={tr("AI extraction accuracy", "دقة استخراج الذكاء الاصطناعي")}>
+            <b>{Math.round(t.confidence)}%</b>
+            <small>{tr("accuracy", "الدقة")}</small>
+          </span>
         )}
       </div>
     </article>

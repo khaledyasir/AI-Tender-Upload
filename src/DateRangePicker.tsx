@@ -38,7 +38,7 @@ const presetsFor = (throughToday: boolean): Preset[] =>
     ? PRESETS.map((p) => (p.en === "Yesterday" ? { en: "Yesterday & today", ar: "أمس واليوم", range: (t: Date) => [addDays(t, -1), t] as [Date, Date] } : p))
     : PRESETS;
 
-/** Human label for a range — a preset name when it matches one, otherwise the dates. */
+/** Human label for a range, a preset name when it matches one, otherwise the dates. */
 export function describeRange(from: string, to: string, language: Lang, throughToday = false) {
   if (!from && !to) return "";
   const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -80,7 +80,7 @@ export function DateRangePicker({ from, to, onChange, language, label, icon, ali
     if (!open) return;
     const onDown = (e: MouseEvent) => { if (!root.current?.contains(e.target as Node)) setOpen(false); };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    // The popup is position:fixed, so scrolling the page would leave it floating — close instead.
+    // The popup is position:fixed, so scrolling the page would leave it floating, close instead.
     const onScroll = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setOpen(false); };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);

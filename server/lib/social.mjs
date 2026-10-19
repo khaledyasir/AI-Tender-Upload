@@ -85,7 +85,7 @@ export function pickPostLinks(hrefs, platform, limit = MAX_POSTS) {
   return [...out];
 }
 
-/** Same as pickPostLinks, but each result carries the link's visible text ("3d", "Yesterday at 3:15 PM"…) — the post's age. */
+/** Same as pickPostLinks, but each result carries the link's visible text ("3d", "Yesterday at 3:15 PM"…), the post's age. */
 export function pickPostAnchors(anchors, platform, limit = MAX_POSTS) {
   const byUrl = new Map();
   for (const a of anchors) {
@@ -105,7 +105,7 @@ const MONTHS = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b
 
 /**
  * How old a post is, from the text next to its link ("3d", "2 hrs", "Yesterday", "منذ 3 أيام", "October 12"…),
- * as a number of days — the LOWEST it could be, so "the post is at least this old". null when the text is not an age.
+ * as a number of days, the LOWEST it could be, so "the post is at least this old". null when the text is not an age.
  * "3d" means 3 to 4 days, so 3; "2w" means 14 to 20 days, so 14. Hours and minutes are 0.
  */
 export function postAgeDays(rawText, now = new Date()) {
@@ -185,19 +185,19 @@ export function loadAccount(platform) {
 }
 function saveAccount(platform, acct) {
   const key = keyBuf();
-  if (!key) throw new Error('SOCIAL_SESSION_KEY is not set in .env — saved accounts are disabled');
+  if (!key) throw new Error('Saving social accounts is not set up yet. Ask your administrator to finish the setup.');
   fs.mkdirSync(DIR(), { recursive: true });
   fs.writeFileSync(fileFor(platform), encryptJson(acct, key), { mode: 0o600 });
 }
 export function setCredentials(platform, username, password) {
-  if (!PLATFORMS[platform]) throw new Error('unknown platform');
-  if (!username?.trim() || !password) throw new Error('username and password are required');
+  if (!PLATFORMS[platform]) throw new Error('That social platform is not supported.');
+  if (!username?.trim() || !password) throw new Error('Please enter both the username and the password.');
   saveAccount(platform, { username: username.trim(), password, storageState: null, status: 'unknown', lastLoginAt: '', lastError: '', failedAt: 0 });
 }
 export function deleteAccount(platform) {
   try { fs.unlinkSync(fileFor(platform)); } catch { /* already gone */ }
 }
-/** Safe-to-send view of every platform's account — never includes the password or cookies. */
+/** Safe-to-send view of every platform's account, never includes the password or cookies. */
 export function publicStatus() {
   const out = { keyConfigured: socialKeyConfigured(), platforms: {} };
   for (const p of Object.keys(PLATFORMS)) {
@@ -283,12 +283,12 @@ export async function dismissLoginPopup(page, isReadable, log) {
 }
 
 /**
- * Use the cookies of a session the admin logged into by hand in a normal browser — no automated login, so no
+ * Use the cookies of a session the admin logged into by hand in a normal browser, no automated login, so no
  * "new device" checkpoint. Accepts a Cookie-Editor / EditThisCookie JSON export, or a `name=value; name=value` header.
  */
 export function importSessionCookies(platform, raw) {
   const cfg = PLATFORMS[platform];
-  if (!cfg || !loadAccount(platform)) throw new Error('save the account username and password first');
+  if (!cfg || !loadAccount(platform)) throw new Error('Please save the account username and password first.');
   const domain = platform === 'facebook' ? '.facebook.com' : '.instagram.com';
   const same = { no_restriction: 'None', none: 'None', lax: 'Lax', strict: 'Strict' };
   let list;
@@ -309,7 +309,7 @@ export function importSessionCookies(platform, raw) {
     secure: c.secure ?? true,
     sameSite: same[String(c.sameSite || '').toLowerCase()] || 'Lax',
   }));
-  if (!cookies.some((c) => c.name === cfg.sessionCookie)) throw new Error(`no "${cfg.sessionCookie}" cookie found — copy the cookies while logged in to ${cfg.name}`);
+  if (!cookies.some((c) => c.name === cfg.sessionCookie)) throw new Error(`The cookies you pasted do not show a signed-in ${cfg.name} account. Sign in to ${cfg.name} in your browser, then copy the cookies again.`);
   patchAccount(platform, { storageState: { cookies, origins: [] }, status: 'connected', lastLoginAt: new Date().toISOString(), lastError: '', failedAt: 0 });
   return 'connected';
 }
@@ -337,8 +337,8 @@ export async function submitLoginCode(platform, code, deps = {}) {
   const cfg = PLATFORMS[platform];
   const held = pendingLogin.get(platform);
   const digits = String(code || '').replace(/\s+/g, '');
-  if (!cfg || !digits) throw new Error('enter the code');
-  if (!held) throw new Error('That login expired — press Test login again to get a new code.');
+  if (!cfg || !digits) throw new Error('Please type the code you received.');
+  if (!held) throw new Error('That sign-in has expired. Press Test login again to get a new code.');
   const { page, ctx } = held;
   try {
     await page.locator('input[type="text"]:visible, input[type="tel"]:visible, input[type="number"]:visible, input:not([type]):visible').first().fill(digits, { timeout: 8000 });
@@ -356,7 +356,7 @@ export async function submitLoginCode(platform, code, deps = {}) {
       platform,
     });
     if (status === 'needs_verification' && CODE_URL_RE.test(page.url())) {
-      patchAccount(platform, { status: 'code_needed', lastError: 'That code was not accepted — check it and try again (or press Test login for a new one).' });
+      patchAccount(platform, { status: 'code_needed', lastError: 'That code was not accepted, check it and try again (or press Test login for a new one).' });
       return 'code_needed';
     }
     log?.(status === 'connected' ? 'INFO' : 'WARN', `${cfg.name} code entry → ${status}`);
@@ -414,17 +414,16 @@ export async function ensureSession(platform, deps, { force = false } = {}) {
     if (status === 'needs_verification' && CODE_URL_RE.test(page.url())) {
       hold(platform, ctx, page);
       keepOpen = true;
-      patchAccount(platform, { storageState: null, status: 'code_needed', lastError: `${cfg.name} sent a code to the account's phone/email — type it in below (valid for about 10 minutes).`, failedAt: 0 });
+      patchAccount(platform, { storageState: null, status: 'code_needed', lastError: `${cfg.name} sent a code to the account's phone or email. Type it in below. It works for about 10 minutes.`, failedAt: 0 });
       return 'code_needed';
     }
     if (status === 'connected') {
       patchAccount(platform, { storageState: await ctx.storageState(), status, lastLoginAt: new Date().toISOString(), lastError: '', failedAt: 0 });
     } else {
-      const where = (() => { try { const u = new URL(page.url()); return ` [${u.host}${u.pathname}]`; } catch { return ''; } })();
       const msg = {
-        needs_verification: `${cfg.name} asked for verification (checkpoint / 2FA / suspicious-login check). Complete it once in a normal browser with this account, then press Test login.${where}`,
-        bad_credentials: `${cfg.name} rejected the saved username or password.`,
-        error: `${cfg.name} login did not complete (unknown page after submitting).${where}`,
+        needs_verification: `${cfg.name} wants to check that this is really you. Sign in once in a normal browser with this account and confirm it, then press Test login.`,
+        bad_credentials: `${cfg.name} did not accept the saved username or password. Check them and save again.`,
+        error: `The ${cfg.name} sign-in did not finish and we could not tell why. Press Test login to try again.`,
       }[status];
       patchAccount(platform, { storageState: null, status, lastError: msg, failedAt: Date.now() });
     }
@@ -441,12 +440,12 @@ export async function ensureSession(platform, deps, { force = false } = {}) {
 
 const wallError = (platform, status, hadAccount) => {
   const n = PLATFORMS[platform].name;
-  if (!hadAccount) return `${n} requires login — add a ${n} account in Profile → Social accounts, or upload a screenshot of the post`;
-  if (status === 'code_needed') return `${n} is waiting for a login code — enter it in Social accounts (press Test login first if it expired)`;
-  if (status === 'needs_verification') return `${n} needs manual verification (checkpoint / 2FA) — complete it in a normal browser, then press Test login in Social accounts`;
-  if (status === 'bad_credentials') return `${n} rejected the saved password — update it in Social accounts`;
-  if (status === 'connected') return `${n} won't show this page even when signed in (private, members-only or restricted) — open it manually`;
-  return `${n} is still asking for login after signing in — the session may have been flagged; try Test login in Social accounts`;
+  if (!hadAccount) return `${n} only shows this page to signed-in users. Add a ${n} account in your Profile under Social accounts, or upload a screenshot of the post instead.`;
+  if (status === 'code_needed') return `${n} sent a code and is waiting for it. Type the code in Social accounts. If it has expired, press Test login first to get a new one.`;
+  if (status === 'needs_verification') return `${n} wants to check that this is really you. Sign in to ${n} once in a normal browser and confirm it, then press Test login in Social accounts.`;
+  if (status === 'bad_credentials') return `${n} did not accept the saved password. Update it in Social accounts.`;
+  if (status === 'connected') return `${n} will not show this page even when signed in. It may be private or for members only. Open it yourself in your browser.`;
+  return `${n} keeps asking to sign in again. It may have flagged the account. Try Test login in Social accounts, and if that fails wait a while and try again.`;
 };
 
 // ── bounded, parallel post collection ───────────────────────────────────────────────────
@@ -476,7 +475,7 @@ export async function mapPool(items, n, fn) {
 
 /**
  * Collect post rows from a Facebook/Instagram link (one post, or a page/profile).
- * Returns { rows: [{ d, sourceUrl, docLinks, imgs }], errors: [{ url, error }], note? } — the shape
+ * Returns { rows: [{ d, sourceUrl, docLinks, imgs }], errors: [{ url, error }], note? }, the shape
  * extract-url.mjs already post-processes (junk filter, dedupe, date window).
  * deps: { newContext(url, storageState), llmExtract(text, url, blocks), imageBlocks(images), outsideWindow?(time),
  *         cancelled?(), log }
@@ -500,7 +499,7 @@ export async function collectSocial(url, platform, deps) {
       let read = await readPage(page, platform);
       const walled = () => isLoginWall({ url: page.url(), title: read.title, bodyText: read.bodyText, hasPostContent: read.hasContent });
       if (walled()) {
-        log?.('INFO', 'login wall detected — trying to dismiss it');
+        log?.('INFO', 'login wall detected, trying to dismiss it');
         const ok = await dismissLoginPopup(page, async () => {
           read = await readPage(page, platform);
           return read.hasContent && !walled();
@@ -549,8 +548,8 @@ export async function collectSocial(url, platform, deps) {
               await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent; }, log);
             }
             if (!r.hasContent) return [];
-            if (deps.beforeWindow?.(r.time)) { older++; return []; } // published before the start date — not read
-            if (deps.outsideWindow?.(r.time)) { outside++; return []; } // published after the end date — not read
+            if (deps.beforeWindow?.(r.time)) { older++; return []; } // published before the start date, not read
+            if (deps.outsideWindow?.(r.time)) { outside++; return []; } // published after the end date, not read
             sawInWindow = true;
             return await rowsFromPost({ permalink: pg.url(), read: r }, deps);
           } finally {
@@ -562,9 +561,9 @@ export async function collectSocial(url, platform, deps) {
           if (r.ok) rows.push(...r.value);
           else log?.('WARN', `post ${links[i]} skipped: ${String(r.error?.message || r.error).split('\n')[0]}`);
         });
-        log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s — ${older} older than the start date (${notOpened} never opened), ${outside} newer than the end date, ${rows.length} row(s)`);
+        log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s, ${older} older than the start date (${notOpened} never opened), ${outside} newer than the end date, ${rows.length} row(s)`);
         const note = skippedForTime
-          ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit — run this link again to read the rest.`
+          ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit, run this link again to read the rest.`
           : undefined;
         return { rows, errors: [], note, stats: { posts: links.length - skippedForTime - notOpened, outside, older, notOpened }, loggedInNow };
       }
@@ -578,8 +577,8 @@ export async function collectSocial(url, platform, deps) {
       // A session signed in recently is not expired, so this wall is specific to the link (private page, members-only group…).
       // Re-logging in for every such link is what makes Facebook raise a checkpoint and wipe the good session.
       const freshSession = acct.status === 'connected' && acct.storageState && Date.now() - Date.parse(acct.lastLoginAt || 0) < COOLDOWN_MS;
-      if (!cooling && !freshSession && acct.status !== 'code_needed') { // code_needed: a login is waiting for its code — don't start another
-        log?.('INFO', `${PLATFORMS[platform].name} login required — signing in with the saved account`);
+      if (!cooling && !freshSession && acct.status !== 'code_needed') { // code_needed: a login is waiting for its code, don't start another
+        log?.('INFO', `${PLATFORMS[platform].name} login required, signing in with the saved account`);
         const status = await ensureSession(platform, deps, { force: true });
         loggedInNow = true;
         acct = loadAccount(platform);
@@ -599,7 +598,7 @@ async function rowsFromPost({ permalink, read }, deps) {
   let found = [];
   if (read.caption.length >= 40) found = await deps.llmExtract(read.caption, permalink, []);
   if (found.length) { tag(found, read.images.slice(0, 1).map((i) => i.src)); return rows; }
-  // No usable caption (or no tender in it): a picture-only post — read the images themselves.
+  // No usable caption (or no tender in it): a picture-only post, read the images themselves.
   const blocks = await deps.imageBlocks(read.images.slice(0, 3));
   for (const { block, src } of blocks) {
     if (deps.cancelled?.()) break;

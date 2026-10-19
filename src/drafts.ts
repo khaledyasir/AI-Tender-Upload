@@ -8,7 +8,7 @@ export function saveDraft(tenderId: number, edits: Record<string, unknown>) {
   try {
     localStorage.setItem(PREFIX + tenderId, JSON.stringify(edits));
   } catch {
-    /* storage blocked / quota exceeded — draft just won't survive a crash */
+    /* storage blocked / quota exceeded, draft just won't survive a crash */
   }
 }
 

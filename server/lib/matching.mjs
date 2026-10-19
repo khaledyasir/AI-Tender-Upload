@@ -10,9 +10,10 @@
 //  - applyRefs():  fills entityId / adTypeId / categoryIds on an extracted tender.
 //  - promptLists(): the closed ID lists handed to Claude so it picks real IDs.
 //
-// Reference rows are cached in memory (5 min) — 8k publishers must not be
+// Reference rows are cached in memory (5 min), 8k publishers must not be
 // re-read per tender. Anything that writes reference rows calls invalidateRefs().
 
+import { isMiscCategory } from './misc-categories.mjs';
 import sql from 'mssql/msnodesqlv8.js';
 
 // ── Normalisation ──────────────────────────────────────────────────────────
@@ -165,7 +166,7 @@ export function searchRows(rows, q, region = '', limit = 30) {
 // ── Prompt lists (closed vocabularies for Claude) ──────────────────────────
 export function promptLists(refs) {
   const ad = refs.adTypes.map((a) => `${a.id}|${a.en}|${a.ar}`).join('\n');
-  const parents = refs.categories.filter((c) => !c.parentId);
+  const parents = refs.categories.filter((c) => !c.parentId && !isMiscCategory(c.id)); // Claude is never offered "Miscellaneous"
   const cat = parents
     .map((p) => {
       const subs = refs.categories.filter((c) => c.parentId === p.id).map((c) => `  ${c.id}|${c.en}|${c.ar}`);
@@ -173,9 +174,9 @@ export function promptLists(refs) {
     })
     .join('\n');
   return (
-    `\n\nREFERENCE LISTS — answer with the numeric IDs from these lists only (format id|English|Arabic).\n` +
-    `AD TYPES (adTypeId — pick exactly one; the notice's kind, e.g. tender/RFQ/RFP/auction/award):\n${ad}\n\n` +
-    `CATEGORIES (categoryIds — pick 1 to 5 of the most specific matches; use an indented sub-category whenever one fits, ` +
+    `\n\nREFERENCE LISTS, answer with the numeric IDs from these lists only (format id|English|Arabic).\n` +
+    `AD TYPES (adTypeId, pick exactly one; the notice's kind, e.g. tender/RFQ/RFP/auction/award):\n${ad}\n\n` +
+    `CATEGORIES (categoryIds, pick 1 to 5 of the most specific matches; use an indented sub-category whenever one fits, ` +
     `a top-level id only when no sub-category does; never invent an id):\n${cat}\n`
   );
 }
@@ -184,7 +185,7 @@ export function promptLists(refs) {
 const ids = (v) => (Array.isArray(v) ? v : []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
 
 // Validate/complete the reference fields on `t` in place. Never throws on a
-// miss — a name that can't be matched stays unlinked for a human to pick.
+// miss, a name that can't be matched stays unlinked for a human to pick.
 export function applyRefs(refs, t) {
   const region = (t.country || '').toUpperCase();
 
@@ -220,7 +221,7 @@ export function applyRefs(refs, t) {
   const cats = new Set(refs.categories.map((c) => c.id));
   // An explicit list (even empty) is authoritative; categoryId is only a fallback for older callers.
   const wanted = Array.isArray(t.categoryIds) ? t.categoryIds : [t.categoryId];
-  const list = [...new Set(ids(wanted))].filter((c) => cats.has(c)).slice(0, 10);
+  const list = [...new Set(ids(wanted))].filter((c) => cats.has(c) && !isMiscCategory(c)).slice(0, 10);
   t.categoryIds = list;
   t.categoryId = list[0] || 0;
   return t;

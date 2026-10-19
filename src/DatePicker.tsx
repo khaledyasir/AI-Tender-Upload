@@ -14,7 +14,7 @@ const parse = (s: string) => {
 const addDays = (d: Date, n: number) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
 const monthStart = (d: Date) => new Date(d.getFullYear(), d.getMonth(), 1);
 
-export function DatePicker({ value, onChange, language, max, min, placeholder, className = "", disabled, dataField, align = "start" }: {
+export function DatePicker({ value, onChange, language, max, min, placeholder, className = "", disabled, dataField, align = "start", format }: {
   value: string;
   onChange: (iso: string) => void;
   language: "en" | "ar";
@@ -25,6 +25,7 @@ export function DatePicker({ value, onChange, language, max, min, placeholder, c
   disabled?: boolean;
   dataField?: string;
   align?: "start" | "end";
+  format?: (formatted: string) => string; // wording around the chosen date, e.g. "From 10 Oct until now"
 }) {
   const v = toISODate(value); // accepts the many text formats stored on tenders
   const [open, setOpen] = useState(false);
@@ -98,7 +99,7 @@ export function DatePicker({ value, onChange, language, max, min, placeholder, c
         aria-expanded={open}
       >
         <CalendarDays size={15} />
-        <b className="dp-text">{shown || <span className="dp-ph">{placeholder ?? tr("Pick a date", "اختر تاريخاً")}</span>}</b>
+        <b className="dp-text">{shown ? (format ? format(shown) : shown) : <span className="dp-ph">{placeholder ?? tr("Pick a date", "اختر تاريخاً")}</span>}</b>
         {v && !disabled && (
           <span role="button" tabIndex={0} className="drp-clear" title={tr("Clear", "مسح")} onClick={(e) => { e.stopPropagation(); onChange(""); }} onKeyDown={(e) => { if (e.key === "Enter") { e.stopPropagation(); onChange(""); } }}>
             <X size={13} />

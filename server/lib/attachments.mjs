@@ -27,7 +27,7 @@ export function saveAttachment(country, buf, ext) {
 
 /**
  * Localise t.attachmentUrls (remote → /data/...), set t.attachment to the first
- * file, and — when `enrich` — read the first PDF/Word file with Claude to fill
+ * file, and, when `enrich`, read the first PDF/Word file with Claude to fill
  * missing fields. A file that can't be fetched keeps its remote URL; never throws.
  */
 export async function processTenderFiles(t, { country, anthropic, model, enrich = false, log = () => {} } = {}) {

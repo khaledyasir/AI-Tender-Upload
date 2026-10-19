@@ -3,7 +3,7 @@
 //
 //   npm run db:setup        (or: node scripts/db/setup.mjs)
 //
-// You normally DON'T need this — `npm run dev:all` creates the DB, schema and
+// You normally DON'T need this, `npm run dev:all` creates the DB, schema and
 // demo rows on first boot. Use it only to wipe and start clean.
 
 import 'dotenv/config';

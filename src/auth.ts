@@ -1,10 +1,10 @@
-/* Auth — multi-user, DB-backed (server/index.mjs + server/lib/user-auth.mjs). Importing
+/* Auth, multi-user, DB-backed (server/index.mjs + server/lib/user-auth.mjs). Importing
    this module also installs the fetch interceptor, so it must be imported
    before any /api call. */
 
 export type Role = "viewer" | "editor" | "admin";
 const ROLE_RANK: Record<Role, number> = { viewer: 1, editor: 2, admin: 3 };
-// Client-side gating is UX only (hide buttons that would just 403) — the
+// Client-side gating is UX only (hide buttons that would just 403), the
 // server enforces the real boundary on every write/delete/admin route.
 export const hasRole = (role: Role | "", min: Role) => ROLE_RANK[(role || "viewer") as Role] >= ROLE_RANK[min];
 
@@ -66,7 +66,7 @@ export const setRole = (r: string, remember: boolean) => {
 const AVATAR_KEY = "tjo_avatar";
 
 // Until real company accounts (with real profile photos) are connected, a
-// picture set here is a local stand-in stored client-side — not sent anywhere.
+// picture set here is a local stand-in stored client-side, not sent anywhere.
 export const getAvatar = (): string => {
   try {
     return localStorage.getItem(AVATAR_KEY) || "";
@@ -84,7 +84,7 @@ export const setAvatar = (dataUrl: string) => {
 };
 
 // Downscale + re-encode a chosen photo client-side so it stores as a few KB
-// instead of a multi-MB phone photo. No dependency — canvas is native.
+// instead of a multi-MB phone photo. No dependency, canvas is native.
 export function readAvatarFile(file: File, maxSize = 160): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

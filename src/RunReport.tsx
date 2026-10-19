@@ -22,7 +22,7 @@ export type RunReportData = {
   duplicates: number; // already on file
   durationMs: number;
   stopped?: boolean;
-  ids: number[]; // saved tender ids — drives the Review tab's "This run" filter
+  ids: number[]; // saved tender ids, drives the Review tab's "This run" filter
   entries: RunReportEntry[];
 };
 
@@ -48,12 +48,12 @@ export function RunReport({ report, language, onClose, onRerunFailed }: {
       )
     : text(language, "No new tenders this time", "لا عطاءات جديدة هذه المرة");
   const sub = report.stopped
-    ? text(language, "You stopped the run early — everything found before that is saved.", "أوقفت التشغيل مبكراً — كل ما وُجد قبل ذلك محفوظ.")
+    ? text(language, "You stopped the run early, everything found before that is saved.", "أوقفت التشغيل مبكراً، كل ما وُجد قبل ذلك محفوظ.")
     : report.failed
-      ? text(language, `${report.failed} of ${report.checked} ${unit} had a problem — details below.`, `${report.failed} من ${report.checked} ${unit} واجهت مشكلة — التفاصيل أدناه.`)
+      ? text(language, `${report.failed} of ${report.checked} ${unit} had a problem, details below.`, `${report.failed} من ${report.checked} ${unit} واجهت مشكلة، التفاصيل أدناه.`)
       : report.added
         ? text(language, "Everything was checked without problems.", "تم فحص كل شيء دون مشاكل.")
-        : text(language, "Nothing new was found — the pages may simply have no new tenders.", "لم يُعثر على جديد — قد لا تحتوي الصفحات على عطاءات جديدة.");
+        : text(language, "Nothing new was found, the pages may simply have no new tenders.", "لم يُعثر على جديد، قد لا تحتوي الصفحات على عطاءات جديدة.");
 
   const copyFailed = () => {
     const body = failed.map((e) => `${e.label}\t${e.reason}`).join("\n");

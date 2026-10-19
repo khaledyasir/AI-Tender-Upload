@@ -12,14 +12,14 @@ import zlib from 'node:zlib';
 
 const MAX_LINKS = 5000;
 const MAX_ENTRY_BYTES = 25 * 1024 * 1024; // one decompressed ZIP entry / PDF stream
-const MAX_TOTAL_BYTES = 64 * 1024 * 1024; // ALL decompression for one file — a per-entry cap alone lets 400 entries add up to 10 GB
+const MAX_TOTAL_BYTES = 64 * 1024 * 1024; // ALL decompression for one file, a per-entry cap alone lets 400 entries add up to 10 GB
 const MAX_ENTRIES = 400;
-const MAX_MATCHES = 100_000; // URL-looking strings examined per text, duplicates included — repeats must not buy unlimited CPU
+const MAX_MATCHES = 100_000; // URL-looking strings examined per text, duplicates included, repeats must not buy unlimited CPU
 const MAX_PDF_STREAMS = 3000;
 const budgetOf = () => ({ left: MAX_TOTAL_BYTES });
 
 // Deflate cannot expand data more than ~1032:1, so when an inflate FAILS partway (truncated stream, corrupt tail, over the
-// limit) this is an upper bound on the work it did. Failures are charged this much — they must never be free.
+// limit) this is an upper bound on the work it did. Failures are charged this much, they must never be free.
 const MAX_DEFLATE_RATIO = 1032;
 const failedWork = (compressedBytes, limit) => Math.min(limit, compressedBytes * MAX_DEFLATE_RATIO);
 // A zlib stream starts with a 2-byte header: method 8 in the low nibble and (CMF*256+FLG) divisible by 31.
@@ -63,7 +63,7 @@ export function linksInText(text) {
 }
 
 // ── ZIP (OOXML / ODF) ───────────────────────────────────────────────────────────────────
-/** Names of the entries, read from the central directory only — nothing is decompressed. */
+/** Names of the entries, read from the central directory only, nothing is decompressed. */
 export function zipNames(buf) {
   return [...zipEntries(buf, { want: () => false, names: true })].map((e) => e.name);
 }
@@ -104,7 +104,7 @@ export function* zipEntries(buf, { want = () => true, names = false, budget = bu
       data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: limit }) : null;
     } catch {
       // Corrupt, truncated, or it inflated past `limit` despite a small declared size: some work was done, so it is
-      // charged — otherwise 400 lying entries would each cost 25 MB for free.
+      // charged, otherwise 400 lying entries would each cost 25 MB for free.
       budget.left -= failedWork(raw.length, limit);
       continue;
     }
@@ -144,7 +144,7 @@ function linksFromPdf(buf) {
       budget.left -= inflated.length;
       for (const u of linksInText(inflated.toString('latin1'))) out.add(u);
     } catch {
-      // truncated / corrupt / over the limit — whatever it managed to inflate before failing is charged
+      // truncated / corrupt / over the limit, whatever it managed to inflate before failing is charged
       budget.left -= failedWork(body.length, limit);
     }
   }

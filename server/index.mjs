@@ -7,7 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { extractTenderFromUrl, testSocialLogin, submitSocialCode } from './extract-url.mjs';
+import { extractTenderFromUrl, testSocialLogin, submitSocialCode, categorizeError } from './extract-url.mjs';
 import { inspectFile } from './lib/links-from-file.mjs';
 import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
 import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
@@ -68,11 +68,11 @@ app.use((req, res, next) => {
 // admin's "Manage users" page and lives only in the database. Sessions map a
 // bearer token to {id, username, role} so routes can check permission level,
 // not just "is logged in".
-const sessions = new Map(); // token -> { id, username, role, createdAt } — cleared on restart
+const sessions = new Map(); // token -> { id, username, role, createdAt }, cleared on restart
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // a leaked token shouldn't work forever
 
 // Brute-force guard: 5 bad passwords for a username locks it out for 5
-// minutes. In-memory (resets on restart) — enough for a small internal team,
+// minutes. In-memory (resets on restart), enough for a small internal team,
 // not a substitute for a real WAF if this ever faces the open internet.
 const loginAttempts = new Map(); // lowercased username -> { count, lockedUntil }
 const LOGIN_MAX_ATTEMPTS = 5;
@@ -111,7 +111,7 @@ app.use('/api', (req, res, next) => {
   const session = sessions.get(token);
   if (!session || Date.now() - session.createdAt > SESSION_TTL_MS) {
     sessions.delete(token);
-    return res.status(401).json({ error: 'Authentication required' });
+    return res.status(401).json({ error: 'Your session has ended. Please sign in again' });
   }
   req.user = session;
   next();
@@ -129,7 +129,7 @@ app.post('/api/login', async (req, res) => {
     const r = await conn.request().input('u', sql.NVarChar(50), String(username).trim())
       .query('SELECT id, username, password_hash, password_salt, role, active FROM users WHERE username = @u');
     const row = r.recordset[0];
-    // Run the same scrypt-cost check either way — if a missing user short-
+    // Run the same scrypt-cost check either way, if a missing user short-
     // circuited before ever hashing, response time would leak which
     // usernames exist (a real, measurable side channel).
     const ok = row
@@ -154,7 +154,7 @@ app.post('/api/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-// Lets the frontend re-check its own role without a fresh login — e.g. after
+// Lets the frontend re-check its own role without a fresh login, e.g. after
 // an admin changes this user's permissions, the NEXT request will 403 and the
 // UI can re-fetch this to explain why, instead of just failing silently.
 app.get('/api/me', (req, res) => {
@@ -198,7 +198,7 @@ app.post('/api/me/password', async (req, res) => {
 });
 
 // ── User management (admin-only) ────────────────────────────────────────
-// Three fixed roles — viewer (read-only), editor (read+write), admin
+// Three fixed roles, viewer (read-only), editor (read+write), admin
 // (+ delete, + manage users, + the danger-zone DB reset). Never returns a
 // password hash/salt to the client, under any role.
 app.get('/api/users', requireRole('admin'), async (req, res) => {
@@ -248,10 +248,10 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
 });
 
 // Change a user's role, active flag and/or reset their password. Can't demote/deactivate
-// the last active admin — that would lock everyone out of user management for good.
+// the last active admin, that would lock everyone out of user management for good.
 app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'That item could not be found. Refresh the page and try again' });
   const { role, active } = req.body || {};
   const password = req.body?.password == null ? null : String(req.body.password);
   if (role != null && !ROLES.includes(role))
@@ -280,7 +280,7 @@ app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
       sets.push('password_hash = @h', 'password_salt = @s');
       rq.input('h', sql.NVarChar(200), hash).input('s', sql.NVarChar(64), salt);
     }
-    if (!sets.length) return res.status(400).json({ error: 'nothing to update' });
+    if (!sets.length) return res.status(400).json({ error: 'There was nothing to change' });
     await rq.query(`UPDATE users SET ${sets.join(', ')} WHERE id = @id`);
     // A deactivated/demoted user's existing sessions should stop working now,
     // not whenever they happen to expire.
@@ -294,7 +294,7 @@ app.patch('/api/users/:id', requireRole('admin'), async (req, res) => {
 
 app.delete('/api/users/:id', requireRole('admin'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'That item could not be found. Refresh the page and try again' });
   if (id === Number(req.user.id)) return res.status(400).json({ error: "You can't delete your own account" });
   try {
     const conn = await getConnection();
@@ -316,7 +316,7 @@ app.delete('/api/users/:id', requireRole('admin'), async (req, res) => {
   }
 });
 
-// 20 MB/file — a base64 PDF must still fit Anthropic's 32 MB request limit.
+// 20 MB/file, a base64 PDF must still fit Anthropic's 32 MB request limit.
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 const anthropic = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5';
@@ -345,7 +345,7 @@ async function callClaudeWithRetry(params, tries = 3, kind = 'image_extract') {
   for (let attempt = 1; attempt <= tries; attempt++) {
     try {
       const resp = await anthropic.messages.create(params);
-      logUsage(kind, params.model, resp.usage); // fire-and-forget — never block the response on a logging write
+      logUsage(kind, params.model, resp.usage); // fire-and-forget, never block the response on a logging write
       return resp;
     } catch (err) {
       lastErr = err;
@@ -377,7 +377,7 @@ async function extractImageTenders(mediaType, buffer, currentDate, label, refs) 
     const resp = await callClaudeWithRetry({
       model: CLAUDE_MODEL,
       max_tokens: 8192,
-      // The ID lists are large and identical for every file in a batch — cache them.
+      // The ID lists are large and identical for every file in a batch, cache them.
       system: [{ type: 'text', text: systemPrompt(refs), cache_control: { type: 'ephemeral' } }],
       messages: [
         { role: 'user', content: [imageBlock, { type: 'text', text: extractionPrompt(currentDate, refs) + extra }] },
@@ -425,7 +425,7 @@ async function extractImageTenders(mediaType, buffer, currentDate, label, refs) 
 
 app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), async (request, response) => {
   if (!request.files || request.files.length === 0)
-    return response.status(400).json({ error: 'No files uploaded' });
+    return response.status(400).json({ error: 'Please choose at least one file first' });
 
   const accepted = [...IMAGE_TYPES, 'application/pdf', DOCX_TYPE, 'text/plain'];
   const bad = request.files.find((f) => !accepted.includes(f.mimetype));
@@ -433,14 +433,14 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
     return response.status(400).json({
       error:
         bad.mimetype === 'application/msword'
-          ? 'Old .doc files are not supported — save as PDF or .docx and re-upload'
+          ? 'Old .doc files are not supported, save as PDF or .docx and re-upload'
           : `Unsupported file "${bad.originalname}". Use an image (JPG/PNG/WEBP), PDF, .docx, or .txt`,
     });
 
-  // `country` is used to build a filesystem path — must be a plain 2-letter code.
+  // `country` is used to build a filesystem path, must be a plain 2-letter code.
   const countryCode = (request.body.country || 'JO').toUpperCase();
   if (!/^[A-Z]{2}$/.test(countryCode))
-    return response.status(400).json({ error: 'country must be a 2-letter ISO code' });
+    return response.status(400).json({ error: 'Please choose a country first' });
   const sourceId = request.body.sourceId ? parseInt(request.body.sourceId, 10) : null;
   const currentDate = todayISO();
   const many = request.files.length > 1;
@@ -507,7 +507,7 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
 //
 // Shares scrape_url_state with the scheduled scraper (lib/url-state.mjs): if
 // the page's content is byte-identical to the last time THIS url was
-// successfully checked — via this endpoint or the scheduled job, either one —
+// successfully checked, via this endpoint or the scheduled job, either one -
 // it's skipped without a Claude call. This is what makes re-uploading the same
 // bookmarks file (or re-running "Import from URL" on a link you already did)
 // not silently redo work you already have.
@@ -526,18 +526,18 @@ app.post('/api/url-state/check', async (req, res) => {
   }
 });
 
-// Bookmark-batch queue (URL tab) — saved per country so it survives a reload.
+// Bookmark-batch queue (URL tab), saved per country so it survives a reload.
 // No link cap in the UI; this only refuses to persist something absurdly large.
 app.get('/api/bookmark-queue', async (req, res) => {
   const country = String(req.query.country || '').toUpperCase();
-  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
   try {
     const conn = await getConnection();
     const r = await conn.request().input('c', sql.NVarChar(10), country)
       .query('SELECT items_json FROM bookmark_queue WHERE country_code = @c');
     let items = [];
     try { items = JSON.parse(r.recordset[0]?.items_json || '[]'); } catch { items = []; }
-    // a link saved as "running" (the page was closed / restarted mid-run) is not running any more — it is waiting again
+    // a link saved as "running" (the page was closed / restarted mid-run) is not running any more, it is waiting again
     res.json({ items: Array.isArray(items) ? items.map((it) => (it?.status === 'running' ? { ...it, status: 'pending' } : it)) : [] });
   } catch (err) {
     console.error('Error loading bookmark queue', err);
@@ -547,10 +547,10 @@ app.get('/api/bookmark-queue', async (req, res) => {
 
 app.put('/api/bookmark-queue', requireRole('editor'), async (req, res) => {
   const country = String(req.body?.country || '').toUpperCase();
-  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
   const items = Array.isArray(req.body?.items) ? req.body.items.map((it) => (it?.status === 'running' ? { ...it, status: 'pending' } : it)) : null;
-  if (!items) return res.status(400).json({ error: 'expected { items: [...] }' });
-  if (items.length > 20000) return res.status(400).json({ error: 'at most 20000 items' });
+  if (!items) return res.status(400).json({ error: 'Something was missing from that request. Refresh the page and try again' });
+  if (items.length > 20000) return res.status(400).json({ error: 'That is too many links at once. The limit is 20,000' });
   try {
     const conn = await getConnection();
     await conn.request()
@@ -575,7 +575,7 @@ const LINK_FILE_PROBLEMS = {
   image: 'This is a picture, not a document with links.',
   media: 'Audio and video files cannot contain links to import.',
   executable: 'Programs cannot be imported.',
-  archive: 'Archives are not supported — open it and load the file inside.',
+  archive: 'Archives are not supported, open it and load the file inside.',
   encrypted: 'The file is password-protected.',
   corrupt: 'The file looks damaged and could not be opened.',
   unsupported: 'This file type is not supported.',
@@ -603,14 +603,14 @@ app.post(
   },
 );
 
-// Recent bookmark files — the last RECENT_FILES uploads PER COUNTRY (name + links), shared by every user.
-// The country rides in the stored name ("JO::file.csv") so no table change is needed — an existing
+// Recent bookmark files, the last RECENT_FILES uploads PER COUNTRY (name + links), shared by every user.
+// The country rides in the stored name ("JO::file.csv") so no table change is needed, an existing
 // database (or a DB account that may not ALTER tables) works as-is. Rows without the prefix predate this.
 const RECENT_FILES = 10;
 const countryParam = (v) => { const c = String(v || '').toUpperCase(); return /^[A-Z]{2}$/.test(c) ? c : ''; };
 app.get('/api/bookmark-files', async (req, res) => {
   const country = countryParam(req.query.country);
-  if (!country) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  if (!country) return res.status(400).json({ error: 'Please choose a country first' });
   try {
     const conn = await getConnection();
     // Pinned files (name starts with "*", a character no file name can contain) are always listed, first, and never trimmed.
@@ -639,7 +639,7 @@ app.post('/api/bookmark-files', requireRole('editor'), async (req, res) => {
   const links = Array.isArray(req.body?.links)
     ? req.body.links.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 20000)
     : [];
-  if (!name || !country || !links.length) return res.status(400).json({ error: 'expected { name, country, links: [...] }' });
+  if (!name || !country || !links.length) return res.status(400).json({ error: 'Something was missing from that request. Refresh the page and try again' });
   try {
     const conn = await getConnection();
     const plain = `${country}::${name.slice(0, 190)}`;
@@ -661,13 +661,13 @@ app.post('/api/bookmark-files', requireRole('editor'), async (req, res) => {
 // Pin / unpin a recent file: pinned files stay in the list instead of being pushed out by newer uploads.
 app.patch('/api/bookmark-files/:id/pin', requireRole('editor'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'That item could not be found. Refresh the page and try again' });
   try {
     const conn = await getConnection();
     const row = (await conn.request().input('id', sql.Int, id).query('SELECT name FROM bookmark_files WHERE id = @id')).recordset[0];
-    if (!row) return res.status(404).json({ error: 'No such file' });
+    if (!row) return res.status(404).json({ error: 'That file no longer exists. Refresh the page and try again' });
     const m = /^([A-Z]{2})::(\*?)(.*)$/s.exec(row.name);
-    if (!m) return res.status(400).json({ error: 'This older file has no region and cannot be pinned — load it again first.' });
+    if (!m) return res.status(400).json({ error: 'This older file is not tied to a country, so it cannot be pinned. Load the file again first' });
     const next = `${m[1]}::${req.body?.pinned ? '*' : ''}${m[3]}`;
     await conn.request().input('id', sql.Int, id).input('n', sql.NVarChar(200), next).query(
       'DELETE FROM bookmark_files WHERE name = @n AND id <> @id; UPDATE bookmark_files SET name = @n WHERE id = @id;');
@@ -681,7 +681,7 @@ app.patch('/api/bookmark-files/:id/pin', requireRole('editor'), async (req, res)
 // Remove a file from the recent list.
 app.delete('/api/bookmark-files/:id', requireRole('editor'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'That item could not be found. Refresh the page and try again' });
   try {
     const conn = await getConnection();
     await conn.request().input('id', sql.Int, id).query('DELETE FROM bookmark_files WHERE id = @id');
@@ -697,12 +697,12 @@ app.delete('/api/bookmark-files/:id', requireRole('editor'), async (req, res) =>
 app.get('/api/run-logs', requireRole('admin'), (req, res) => res.json({ retentionDays: LOG_RETENTION_DAYS, logs: listLogs() }));
 app.get('/api/run-logs/:name', requireRole('admin'), (req, res) => {
   const p = logPath(req.params.name);
-  if (!p) return res.status(404).json({ error: 'No such log' });
+  if (!p) return res.status(404).json({ error: 'That log file no longer exists' });
   res.download(p, req.params.name); // attachment, so the browser saves it
 });
 app.post('/api/run-logs/summary', requireRole('editor'), (req, res) => {
   const { runId, summary } = req.body || {};
-  if (typeof runId !== 'string' || !runId || !summary || typeof summary !== 'object') return res.status(400).json({ error: 'expected { runId, summary }' });
+  if (typeof runId !== 'string' || !runId || !summary || typeof summary !== 'object') return res.status(400).json({ error: 'Something was missing from that request. Refresh the page and try again' });
   res.json({ name: saveRunSummary(runId, summary) });
 });
 
@@ -710,14 +710,14 @@ app.post('/api/run-logs/summary', requireRole('editor'), (req, res) => {
 // write-only: no route ever returns them. See server/lib/social.mjs.
 const socialPlatformOr404 = (req, res) => {
   const p = String(req.params.platform || '').toLowerCase();
-  if (!SOCIAL_PLATFORMS[p]) { res.status(404).json({ error: 'unknown platform' }); return null; }
+  if (!SOCIAL_PLATFORMS[p]) { res.status(404).json({ error: 'That social platform is not supported' }); return null; }
   return p;
 };
 app.get('/api/social', requireRole('admin'), (req, res) => res.json(socialStatus()));
 app.put('/api/social/:platform', requireRole('admin'), (req, res) => {
   const p = socialPlatformOr404(req, res);
   if (!p) return;
-  if (!socialKeyConfigured()) return res.status(400).json({ error: 'Set SOCIAL_SESSION_KEY in .env first (64 hex characters) and restart the server.' });
+  if (!socialKeyConfigured()) return res.status(400).json({ error: 'Saving social accounts is not set up yet. Ask your administrator to finish the setup' });
   try {
     setSocialCredentials(p, req.body?.username, req.body?.password);
     res.json(socialStatus());
@@ -733,7 +733,7 @@ app.post('/api/social/:platform/test', requireRole('admin'), async (req, res) =>
     res.json({ status, ...socialStatus() });
   } catch (err) {
     console.error('[social] test login failed:', err);
-    res.status(500).json({ error: 'Login test failed — see the server log.' });
+    res.status(500).json({ error: 'The test sign-in did not work. Check the username and password and try again. If it keeps failing, tell your administrator' });
   }
 });
 app.post('/api/social/:platform/cookies', requireRole('admin'), (req, res) => {
@@ -773,12 +773,12 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.slice(0, 80) : '';
   const dayOk = (d) => (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined);
   if (!url || !/^https?:\/\//i.test(url))
-    return res.status(400).json({ error: 'A valid http(s) tender URL is required' });
+    return res.status(400).json({ error: 'Please enter a full web link that starts with http:// or https://' });
   // One file per UI batch (the browser sends the same runId for every link of a run);
   // a lone import without a runId gets its own file.
   const log = openRunLog('batch', typeof runId === 'string' ? runId : '');
   const t0 = Date.now();
-  // Stop pressed / tab closed: the response socket closes before we have answered — cancel the browser and Claude work.
+  // Stop pressed / tab closed: the response socket closes before we have answered, cancel the browser and Claude work.
   const cancel = new AbortController();
   res.on('close', () => { if (!res.writableFinished) cancel.abort(); finishJob(jobId); });
   registerJob(jobId, cancel);
@@ -810,7 +810,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     await processAllTenderFiles(out.tenders, { anthropic, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log });
     // Remember the page only when it actually produced tenders (or was already
     // known unchanged). Hashing a page that yielded nothing / was date-filtered
-    // would make every re-run say "unchanged — skipped" and hide a real failure.
+    // would make every re-run say "unchanged, skipped" and hide a real failure.
     if (rootHash && (out.tenders.length || out.unchanged)) await saveUrlState(conn, url, rootHash, out.unchanged ? 'unchanged' : 'ok');
     log('DONE', `${url} → ${out.tenders.length} tender(s)${out.unchanged ? ' (unchanged)' : ''}${out.skipped ? ` (skipped: ${out.message})` : ''}${out.errors?.length ? ` · errors: ${out.errors.map((e) => e.error).join('; ')}` : ''} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     // skipped/unchanged (nothing new) is a normal 200 outcome, not an error.
@@ -822,7 +822,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     log('FATAL', `${url} → ${err.stack || err.message}`);
     const conn = await getConnection().catch(() => null);
     if (conn) await bumpFail(conn, url).catch(() => {});
-    res.status(500).json({ error: `URL extraction failed: ${err.message}` });
+    res.status(500).json({ error: categorizeError(err) });
   }
 });
 
@@ -836,19 +836,19 @@ app.post('/api/translate', requireRole('editor'), async (req, res) => {
       max_tokens: 1024,
       system:
         `Translate the user's text into ${to === 'en' ? 'clear professional English' : 'Modern Standard Arabic'}. ` +
-        'It is a government tender field. Reply with ONLY the translation — no quotes, no notes, no transliteration.',
+        'It is a government tender field. Reply with ONLY the translation, no quotes, no notes, no transliteration.',
       messages: [{ role: 'user', content: src.slice(0, 4000) }],
     }, 3, 'translate');
     res.json({ text: r.content.find((c) => c.type === 'text')?.text?.trim() || '' });
   } catch (err) {
     console.error('[translate] failed:', err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'The translation did not work' });
   }
 });
 
 // ── Reference data ─────────────────────────────────────────────────────────
 // Type-ahead lists for the review-modal / upload dropdowns. `q` matches Arabic or
-// English (normalised — hamza/alef/taa-marbuta insensitive); no `q` = alphabetical
+// English (normalised, hamza/alef/taa-marbuta insensitive); no `q` = alphabetical
 // page. Scoped to a country when `countryCode` is given (+ country-less rows).
 const refRowOut = (r) => ({ id: r.id, name_en: r.en, name_ar: r.ar, region: r.region, live_id: r.liveId });
 const searchEndpoint = (key) => async (req, res) => {
@@ -867,7 +867,7 @@ const searchEndpoint = (key) => async (req, res) => {
 app.get('/api/entities', searchEndpoint('publishers'));
 app.get('/api/sources', searchEndpoint('resources'));
 
-// Reviewer: "Pending" — the right source isn't in the list yet. Creates (or reuses) a
+// Reviewer: "Pending", the right source isn't in the list yet. Creates (or reuses) a
 // pending source for the country so the tender can still be saved and approved.
 app.post('/api/sources', requireRole('editor'), async (req, res) => {
   try {
@@ -889,8 +889,8 @@ app.post('/api/sources/import', requireRole('admin'), async (req, res) => {
       if (parsed.error) return res.status(400).json({ error: parsed.error });
       rows = parsed.rows;
     }
-    if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows to import' });
-    if (rows.length > 2000) return res.status(400).json({ error: 'At most 2000 rows per upload' });
+    if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'The file has no rows to import' });
+    if (rows.length > 2000) return res.status(400).json({ error: 'That file has too many rows. Please upload 2,000 or fewer at a time' });
     res.json(await importSources(await getConnection(), rows));
   } catch (err) {
     console.error('Error importing sources', err);
@@ -964,8 +964,8 @@ app.post('/api/watchlists', requireRole('editor'), async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
     const country = String(req.body?.country || '').toUpperCase();
-    if (!name) return res.status(400).json({ error: 'name is required' });
-    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    if (!name) return res.status(400).json({ error: 'Please enter a name' });
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
     const urls = cleanUrlList(req.body?.urls);
     const conn = await getConnection();
     const r = await conn.request()
@@ -988,9 +988,9 @@ app.post('/api/watchlists', requireRole('editor'), async (req, res) => {
 app.post('/api/watchlists/append', requireRole('editor'), async (req, res) => {
   try {
     const country = String(req.body?.country || '').toUpperCase();
-    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
     const incoming = cleanUrlList(req.body?.urls != null ? req.body.urls : req.body?.url);
-    if (!incoming.length) return res.status(400).json({ error: 'no valid http(s) URL provided' });
+    if (!incoming.length) return res.status(400).json({ error: 'No valid web links were found. A link must start with http:// or https://' });
     const conn = await getConnection();
     const row = (await conn.request().input('c', sql.NVarChar(10), country)
       .query('SELECT TOP 1 * FROM watchlists WHERE country_code = @c ORDER BY active DESC, id ASC')).recordset[0];
@@ -1034,8 +1034,8 @@ app.post('/api/watchlists/remove-url', requireRole('editor'), async (req, res) =
   try {
     const country = String(req.body?.country || '').toUpperCase();
     const url = String(req.body?.url || '').trim();
-    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
-    if (!url) return res.status(400).json({ error: 'url is required' });
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
+    if (!url) return res.status(400).json({ error: 'Please enter a web link' });
     const conn = await getConnection();
     const rows = (await conn.request().input('c', sql.NVarChar(10), country)
       .query('SELECT id, urls FROM watchlists WHERE country_code = @c')).recordset;
@@ -1062,7 +1062,7 @@ app.post('/api/watchlists/remove-url', requireRole('editor'), async (req, res) =
 app.post('/api/watchlists/set-active', requireRole('editor'), async (req, res) => {
   try {
     const country = String(req.body?.country || '').toUpperCase();
-    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+    if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
     const active = req.body?.active ? 1 : 0;
     const conn = await getConnection();
     const r = await conn.request()
@@ -1079,19 +1079,19 @@ app.post('/api/watchlists/set-active', requireRole('editor'), async (req, res) =
 app.put('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'That item could not be found. Refresh the page and try again' });
     const conn = await getConnection();
     const rq = conn.request().input('id', sql.Int, id);
     const sets = [];
     if (req.body?.name != null) { sets.push('name = @name'); rq.input('name', sql.NVarChar(200), String(req.body.name).trim()); }
     if (req.body?.country != null) {
       const c = String(req.body.country).toUpperCase();
-      if (!/^[A-Z]{2}$/.test(c)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+      if (!/^[A-Z]{2}$/.test(c)) return res.status(400).json({ error: 'Please choose a country first' });
       sets.push('country_code = @c'); rq.input('c', sql.NVarChar(10), c);
     }
     if (req.body?.urls != null) { sets.push('urls = @u'); rq.input('u', sql.NVarChar(sql.MAX), JSON.stringify(cleanUrlList(req.body.urls))); }
     if (req.body?.active != null) { sets.push('active = @a'); rq.input('a', sql.Bit, req.body.active ? 1 : 0); }
-    if (!sets.length) return res.status(400).json({ error: 'nothing to update' });
+    if (!sets.length) return res.status(400).json({ error: 'There was nothing to change' });
     await rq.query(`UPDATE watchlists SET ${sets.join(', ')} WHERE id = @id`);
     res.json({ ok: true });
   } catch (err) {
@@ -1114,12 +1114,12 @@ app.delete('/api/watchlists/:id', requireRole('editor'), async (req, res) => {
 
 // Manual trigger for the scheduled scraper ("Run Now" in the Scheduled tab).
 // Spawns the same server/scrape-job.mjs the Windows Task Scheduler runs, detached, so
-// the HTTP request returns immediately — progress shows up via the existing
+// the HTTP request returns immediately, progress shows up via the existing
 // scrape_runs polling. scrape-job.mjs's own "already running" guard still
 // applies, so double-clicking Run Now is harmless.
 app.post('/api/scrape-runs/run-now', requireRole('editor'), async (req, res) => {
   const country = String(req.body?.country || '').toUpperCase();
-  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'country must be a 2-letter code' });
+  if (!/^[A-Z]{2}$/.test(country)) return res.status(400).json({ error: 'Please choose a country first' });
   try {
     const child = spawn(process.execPath, ['server/scrape-job.mjs', '--country', country], {
       cwd: process.cwd(),
@@ -1135,7 +1135,7 @@ app.post('/api/scrape-runs/run-now', requireRole('editor'), async (req, res) => 
 });
 
 // Self-tracked Claude API spend for the "Usage" dashboard (Profile menu).
-// See lib/usage.mjs — everything here is derived from api_usage, which every
+// See lib/usage.mjs, everything here is derived from api_usage, which every
 // Claude call in the app writes to.
 app.get('/api/usage', requireRole('admin'), async (req, res) => {
   try {
@@ -1273,12 +1273,12 @@ app.get('/api/tenders', async (req, res) => {
   }
 });
 
-// Bulk create — one transaction, per-row dedupe, returns [{id, duplicate}] in
+// Bulk create, one transaction, per-row dedupe, returns [{id, duplicate}] in
 // the same order as the input. Replaces N sequential POST /api/tenders calls.
 app.post('/api/tenders/bulk', requireRole('editor'), async (req, res) => {
   const list = Array.isArray(req.body?.tenders) ? req.body.tenders : null;
-  if (!list) return res.status(400).json({ error: 'expected { tenders: [...] }' });
-  if (list.length > 500) return res.status(400).json({ error: 'at most 500 tenders per call' });
+  if (!list) return res.status(400).json({ error: 'Something was missing from that request. Refresh the page and try again' });
+  if (list.length > 500) return res.status(400).json({ error: 'That is too many tenders at once. Please do 500 or fewer at a time' });
 
   const conn = await getConnection();
   const refs = await loadRefs(conn);
@@ -1306,16 +1306,16 @@ app.post('/api/tenders/bulk', requireRole('editor'), async (req, res) => {
   }
 });
 
-// Supplementary attachments (PDF/PNG/JPG) added in the review modal — separate
+// Supplementary attachments (PDF/PNG/JPG) added in the review modal, separate
 // from the auto-extracted `attachment` image/doc, stored as a list on the tender.
 const ATTACHMENT_TYPES = [...IMAGE_TYPES, 'application/pdf'];
 app.post('/api/upload-attachment', requireRole('editor'), upload.single('file'), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+  if (!req.file) return res.status(400).json({ error: 'Please choose a file first' });
   if (!ATTACHMENT_TYPES.includes(req.file.mimetype))
     return res.status(400).json({ error: 'Use an image (JPG/PNG/WEBP) or PDF' });
   const countryCode = (req.body.country || 'JO').toUpperCase();
   if (!/^[A-Z]{2}$/.test(countryCode))
-    return res.status(400).json({ error: 'country must be a 2-letter ISO code' });
+    return res.status(400).json({ error: 'Please choose a country first' });
   const dir = path.join(dataBaseDir, countryCode, 'attachments');
   fs.mkdirSync(dir, { recursive: true });
   const ext = EXT_BY_TYPE[req.file.mimetype] || 'bin';
@@ -1336,13 +1336,13 @@ app.post('/api/tenders', requireRole('editor'), async (req, res) => {
     if (!t.entityId && t.entityName && t.entityName.trim()) {
       t.entityId = await resolveEntityId(conn, t.entityName, t.country);
     }
-    // Approval is the gate to the TenderJo handoff — refuse it while a field the
+    // Approval is the gate to the TenderJo handoff, refuse it while a field the
     // Field Standard marks Required is missing, instead of exporting a broken row.
     t.approvedBy = req.user.username;
     if (t.reviewState === 'Approved') {
       const missing = approvalProblems(t);
       if (missing.length)
-        return res.status(400).json({ error: `Cannot approve — missing or invalid: ${missing.join(', ')}`, missing });
+        return res.status(400).json({ error: `Cannot approve, missing or invalid: ${missing.join(', ')}`, missing });
     }
 
     // Update in place when the row still exists.
@@ -1376,11 +1376,11 @@ app.delete('/api/tenders/:id', requireRole('admin'), async (req, res) => {
 });
 
 // Admin picks specific rows (checkboxes + "select all") and deletes just
-// those — replaces the old all-or-nothing database wipe with a precise tool.
+// those, replaces the old all-or-nothing database wipe with a precise tool.
 app.post('/api/tenders/bulk-delete', requireRole('admin'), async (req, res) => {
   const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((n) => parseInt(n, 10)).filter(Number.isInteger) : null;
-  if (!ids || !ids.length) return res.status(400).json({ error: 'expected { ids: [...] }' });
-  if (ids.length > 500) return res.status(400).json({ error: 'at most 500 tenders per call' });
+  if (!ids || !ids.length) return res.status(400).json({ error: 'Something was missing from that request. Refresh the page and try again' });
+  if (ids.length > 500) return res.status(400).json({ error: 'That is too many tenders at once. Please do 500 or fewer at a time' });
   try {
     const conn = await getConnection();
     const request = conn.request();
@@ -1465,7 +1465,7 @@ app.get('/api/export/tenders', requireRole('editor'), async (req, res) => {
     const skipped = [];
     for (const t of rows) {
       const problems = approvalProblems(t);
-      // A pending source has no live resource id yet — hold the tender back (it is
+      // A pending source has no live resource id yet, hold the tender back (it is
       // released automatically once an admin gives that source its live id).
       if (!t.sourceLiveId) problems.push('sourcePending');
       if (problems.length) skipped.push({ tender_id: t.id, problems });
@@ -1480,8 +1480,8 @@ app.get('/api/export/tenders', requireRole('editor'), async (req, res) => {
 
 app.post('/api/export/ack', requireRole('editor'), async (req, res) => {
   const items = Array.isArray(req.body?.items) ? req.body.items : null;
-  if (!items) return res.status(400).json({ error: 'expected { items: [{ tender_id, live_tender_id? }] }' });
-  if (items.length > 500) return res.status(400).json({ error: 'at most 500 items per call' });
+  if (!items) return res.status(400).json({ error: 'Something was missing from that request. Refresh the page and try again' });
+  if (items.length > 500) return res.status(400).json({ error: 'That is too many at once. Please do 500 or fewer at a time' });
   try {
     const conn = await getConnection();
     let acknowledged = 0;
@@ -1528,5 +1528,5 @@ app.listen(port, () => {
   // the FIRST admin account; every account after that lives in the users table.
   console.log(`First-run admin username: ${process.env.ADMIN_USER || 'admin'} (password: ADMIN_PASS in .env)`);
   if (!process.env.ADMIN_PASS)
-    console.warn('WARNING: ADMIN_PASS is not set — a first admin created now would use the built-in default password. Set ADMIN_PASS in .env BEFORE the first boot.');
+    console.warn('WARNING: ADMIN_PASS is not set, a first admin created now would use the built-in default password. Set ADMIN_PASS in .env BEFORE the first boot.');
 });

@@ -1,5 +1,5 @@
 {
-  "_comment": "Real sources + entities to load with:  npm run db:import scripts/db/reference-data.example.json   (add --replace to wipe the demo rows first). Categories are NOT here — edit shared/category-tree.json.",
+  "_comment": "Real sources + entities to load with:  npm run db:import scripts/db/reference-data.example.json   (add --replace to wipe the demo rows first). Categories are NOT here, edit shared/category-tree.json.",
   "sources": [
     { "name_en": "Libya Public Procurement Board", "name_ar": "مجلس المناقصات العامة", "region": "LY" },
     { "name_en": "National Oil Corporation", "name_ar": "المؤسسة الوطنية للنفط", "region": "LY" },

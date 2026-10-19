@@ -2,7 +2,7 @@
 //
 //  - Connection settings come from .env (sensible localhost / Windows-auth
 //    defaults), so a fresh machine only edits DB_* if its setup differs.
-//  - The database, schema and demo data are created on first connect — no
+//  - The database, schema and demo data are created on first connect, no
 //    separate setup step for a plain `git clone && npm install && npm run dev:all`.
 //  - The pool is cached as a PROMISE (no first-call race) and dropped if it ever
 //    errors, so a SQL Server restart self-heals on the next request instead of
@@ -34,7 +34,7 @@ async function connectOrCreateDb() {
     return await new sql.ConnectionPool(cfg).connect();
   } catch (err) {
     if (!/Cannot open database/i.test(err?.message || '')) throw err;
-    // DB missing on a fresh SQL Server — create it via master, then retry.
+    // DB missing on a fresh SQL Server, create it via master, then retry.
     const master = await new sql.ConnectionPool({ ...cfg, connectionString: connString('master') }).connect();
     try {
       await master.request().batch(`IF DB_ID('${DB_NAME}') IS NULL CREATE DATABASE [${DB_NAME}];`);
@@ -62,7 +62,7 @@ export async function getPool() {
   }
   const pool = await poolPromise;
   if (!pool.connected && !pool.connecting) {
-    poolPromise = null; // stale after a disconnect — rebuild once
+    poolPromise = null; // stale after a disconnect, rebuild once
     return getPool();
   }
   return pool;

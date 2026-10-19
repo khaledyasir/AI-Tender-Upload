@@ -1,4 +1,4 @@
-// URL tender extraction — the sibling of the image pipeline in server/index.mjs.
+// URL tender extraction, the sibling of the image pipeline in server/index.mjs.
 //
 // Flow: Playwright renders the page (handles ASP.NET postbacks / SharePoint /
 //   React portals) → prune boilerplate, read body text → if the page is an
@@ -65,7 +65,7 @@ const getBrowser = async () => {
   // and far harder for bot-detection to spot than the stripped-down "headless
   // shell" Playwright uses by default. Falls back to the default if unavailable.
   // All browser traffic goes through the local egress proxy (lib/safe-net.mjs), which
-  // connects only to DNS answers it has validated — closing the DNS-rebinding gap.
+  // connects only to DNS answers it has validated, closing the DNS-rebinding gap.
   // '<-loopback>' makes Chromium send even localhost requests through it (to be refused).
   proxyPromise ??= startEgressProxy();
   const proxy = await proxyPromise;
@@ -80,15 +80,15 @@ const getBrowser = async () => {
   try { return await browserPromise; } catch (e) { browserPromise = null; throw e; }
 };
 
-// Tags that never carry tender content — removed before we read innerText so the
+// Tags that never carry tender content, removed before we read innerText so the
 // token payload is the notice, not the portal chrome. NB: no <form> / <header>
-// here — ASP.NET WebForms & SharePoint wrap the whole page in one <form>.
+// here, ASP.NET WebForms & SharePoint wrap the whole page in one <form>.
 const STRIP_SELECTOR =
   'script,style,noscript,nav,footer,aside,iframe,svg,' +
   '[role="navigation"],[role="banner"],[role="contentinfo"],.menu,.sidebar,.breadcrumb,.ms-core-navigation';
 
 export const DOC_RE = /\.(pdf|docx?|xlsx?|rar|zip)(\?|#|$)/i;
-// Extensionless file endpoints (jafdop /home/DownloadPdf/1234) — spec docs, but
+// Extensionless file endpoints (jafdop /home/DownloadPdf/1234), spec docs, but
 // navigating to them triggers a download, so never crawl them; treat as attachments.
 export const DOC_URL_RE = /(downloadpdf|\/download\/|getfile|getattachment|\/file\/\d|\/attachment)/i;
 // Links we must never open as a page.
@@ -144,17 +144,25 @@ export const sameHost = (a, b) => { try { return new URL(a).host === new URL(b).
 // non-technical reviewer can act on (shown on hover over a "failed" link).
 export function categorizeError(err) {
   const msg = String(err?.message || err || '');
-  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(msg)) return 'Domain not found — dead link';
-  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(msg)) return 'Server refused the connection';
-  if (/ERR_CONNECTION_(TIMED_OUT|CLOSED|RESET)|Timeout.*exceeded|ETIMEDOUT/i.test(msg)) return 'Page took too long to load (timeout)';
-  if (/ERR_CERT|CERT_/i.test(msg)) return 'Invalid SSL certificate on that site (to read it anyway, add its host to TLS_INSECURE_HOSTS)';
-  if (/blocked address|not allowed|internal host/i.test(msg)) return 'Blocked for safety (points at an internal/private address)';
-  if (/download is starting|direct file/i.test(msg)) return 'Link is a file download, not a page';
-  if (/could not resolve host/i.test(msg)) return 'Domain not found — dead link';
-  return msg.split('\n')[0] || 'Unknown error';
+  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED|could not resolve host/i.test(msg)) return 'This website address does not exist. The link is probably dead or mistyped.';
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(msg)) return 'The website refused to connect. It may be down right now. Try again later.';
+  if (/ERR_CONNECTION_(TIMED_OUT|CLOSED|RESET)|Timeout.*exceeded|ETIMEDOUT|^timeout$/i.test(msg)) return 'The website took too long to answer. Try again later.';
+  if (/ERR_CERT|CERT_/i.test(msg)) return 'This website has a security certificate problem, so we could not open it safely. Ask your administrator if it should be allowed anyway.';
+  if (/blocked address|not allowed|internal host/i.test(msg)) return 'We blocked this link for safety because it points to a private address.';
+  if (/download is starting|direct file/i.test(msg)) return 'This link downloads a file instead of showing a page.';
+  const http = msg.match(/^HTTP (\d{3})/);
+  if (http) {
+    const c = Number(http[1]);
+    if (c === 401 || c === 403) return 'The website refused our visit. It may need a login or block automatic readers.';
+    if (c === 404 || c === 410) return 'This page does not exist any more. The link is dead or the tender was removed.';
+    if (c === 429) return 'The website said we are asking too often. Try again in a while.';
+    if (c >= 500) return 'The website itself is having problems right now. Try again later.';
+    return 'The website did not let us open this page.';
+  }
+  return 'This link could not be read. Open it in your browser to check it works, then try again.';
 }
 
-// Cheap reachability check for guessed paths — status < 400 and an HTML body.
+// Cheap reachability check for guessed paths, status < 400 and an HTML body.
 async function probeUrl(u) {
   try {
     await assertFetchableUrl(u);
@@ -167,7 +175,7 @@ async function probeUrl(u) {
 //   1. links on the page we already loaded (sub-tabs like "Open tenders"),
 //   2. links on the site's home page (menus),
 //   3. common paths (/tenders, /ar/tenders, …) that actually answer.
-// Cap of 5 candidates — each one costs a render and a Claude call.
+// Cap of 5 candidates, each one costs a render and a Claude call.
 async function discoverCandidates(url, pageAnchors, log, signal) {
   const cands = [];
   const seen = new Set([bare(url)]);
@@ -196,7 +204,7 @@ async function discoverCandidates(url, pageAnchors, log, signal) {
   return cands.slice(0, 5);
 }
 
-// A single tender's spec docs, not a whole portal's document archive — and a
+// A single tender's spec docs, not a whole portal's document archive, and a
 // listing page's doc links can't be reliably attributed to one row among
 // several. Real bug this guards against: a Libyan portal listing page handed
 // every one of its 30 PDF links to each tender extracted from it. Attach the
@@ -206,7 +214,7 @@ async function discoverCandidates(url, pageAnchors, log, signal) {
 const MAX_DOC_LINKS_PER_TENDER = 5;
 // `allowFullSet` gates the single-row case: only trust "every doc link on this
 // page belongs to this one tender" when the page's own URL looks like a single
-// tender's permalink (CHILD_RE) — an index/listing URL (e.g. "?start=45") that
+// tender's permalink (CHILD_RE), an index/listing URL (e.g. "?start=45") that
 // happened to yield just one confidently-extracted row is still a listing page
 // with other, unrelated documents scattered on it.
 function attributeDocLinks(rows, docLinks, allowFullSet = true) {
@@ -241,7 +249,7 @@ async function pool(items, n, fn) {
 }
 
 // Sort a results grid newest-first: click a "published / date / تاريخ" column
-// header, and a second time if the first click sorted ascending. Best-effort —
+// header, and a second time if the first click sorted ascending. Best-effort -
 // silent no-op when there is no such header (single-tender pages, SharePoint).
 async function sortByDateDesc(page) {
   try {
@@ -266,7 +274,7 @@ async function sortByDateDesc(page) {
       await page.waitForTimeout(1200);
     }
   } catch {
-    /* not a sortable grid — ignore */
+    /* not a sortable grid, ignore */
   }
 }
 
@@ -296,17 +304,17 @@ const MORE_TEXT_RE = /^\s*(load more|show more|view more|more|المزيد|عر�
 
 // Open `url` in `page`. Chromium refuses some responses (Content-Disposition:
 // attachment on an HTML body, HTTP/2 resets, odd TLS) that a plain HTTP client
-// reads fine — so on a navigation error we re-fetch the bytes ourselves and, if
+// reads fine, so on a navigation error we re-fetch the bytes ourselves and, if
 // they're really HTML, render them with setContent. Returns the final URL.
 async function openPage(context, page, url, timeoutMs, log, signal) {
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
     return page.url();
   } catch (err) {
-    if (signal?.aborted) throw err; // cancelled: the context was closed under us — don't retry over HTTP
+    if (signal?.aborted) throw err; // cancelled: the context was closed under us, don't retry over HTTP
     const msg = String(err?.message || err);
     if (/ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED/i.test(msg)) throw err; // genuinely dead
-    log?.('WARN', `browser navigation failed (${msg.split('\n')[0]}) — retrying over plain HTTP`);
+    log?.('WARN', `browser navigation failed (${msg.split('\n')[0]}), retrying over plain HTTP`);
     let finalUrl = url;
     let resp;
     for (let hop = 0; hop < 8; hop++) {
@@ -331,7 +339,7 @@ async function openPage(context, page, url, timeoutMs, log, signal) {
 
 // Click tab-like controls that look tender-related (e.g. "Current tenders" next
 // to "Archive") and return any text the page shows that wasn't there before.
-// Only controls that don't navigate away (no real href) — a tab, not a link.
+// Only controls that don't navigate away (no real href), a tab, not a link.
 async function expandTabs(page, baseText, log) {
   const extra = [];
   const known = new Set(baseText.split('\n').map((l) => l.trim()).filter(Boolean));
@@ -547,12 +555,12 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
 
     // Bot wall (Cloudflare "Just a moment", Access Denied, CAPTCHA)? Challenges that
-    // are only a JS check often clear on their own — give it one patient wait. We do
+    // are only a JS check often clear on their own, give it one patient wait. We do
     // NOT try to solve CAPTCHAs; a page that stays blocked is reported as such.
     if (await isBlocked(page)) {
-      log?.('WARN', 'looks like a bot-protection page — waiting 8s to see if it clears');
+      log?.('WARN', 'looks like a bot-protection page, waiting 8s to see if it clears');
       await page.waitForTimeout(8000);
-      if (await isBlocked(page)) throw new Error('Blocked by bot protection (Cloudflare / CAPTCHA) — open this link manually');
+      if (await isBlocked(page)) throw new Error('Blocked by bot protection (Cloudflare / CAPTCHA), open this link manually');
     }
 
     // Listings that show nothing until you search: pick "open tenders" in status
@@ -574,7 +582,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     // an off-screen CLONE), so the live page keeps its pagination controls for the
     // next page. `first` also expands tabs and can undo a filter that wiped the page.
     const capture = async (first) => {
-      // Listings embedded in an <iframe> are invisible to innerText on the parent —
+      // Listings embedded in an <iframe> are invisible to innerText on the parent -
       // read same-page child frames too (cross-origin is fine for Playwright).
       let frameText = '';
       const frameAnchors = [];
@@ -596,7 +604,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
         ...(first ? preAnchors : []),
       ].filter((a) => /^https?:/i.test(a.href));
 
-      // Big content images (flyers / scanned notices) — used only when the page has no
+      // Big content images (flyers / scanned notices), used only when the page has no
       // readable tender text. Logos, icons and thin banners are filtered out by size.
       const images = await page.evaluate(() => {
         const seen = new Set();
@@ -615,7 +623,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
 
       let text = await page.evaluate((sel) => {
         const total = (document.body.innerText || '').length;
-        // First "main-looking" element that actually holds most of the page — some
+        // First "main-looking" element that actually holds most of the page, some
         // sites mark a tiny widget `.content` and put the real list elsewhere.
         const main =
           [...document.querySelectorAll('main,[role="main"],#content,.content,article,.ms-rtestate-field')]
@@ -631,9 +639,9 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
         return out;
       }, STRIP_SELECTOR);
 
-      // A filter that emptied the page was the wrong guess — fall back to what it showed before.
+      // A filter that emptied the page was the wrong guess, fall back to what it showed before.
       if (first && preText && text.length < 400 && text.length < preText.length * 0.3) {
-        log?.('WARN', `search filter shrank the page (${preText.length} → ${text.length} chars) — using the unfiltered text`);
+        log?.('WARN', `search filter shrank the page (${preText.length} → ${text.length} chars), using the unfiltered text`);
         text = preText;
       }
 
@@ -642,11 +650,11 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
       const anchors = rawAnchors.filter((a) => (seenHref.has(a.href) ? false : (seenHref.add(a.href), true)));
       const full = [text, tabText, frameText].filter(Boolean).join('\n\n');
       const here = /^about:/.test(page.url()) ? finalUrl : page.url();
-      log?.('INFO', `rendered ${here} — ${full.length} chars of text, ${anchors.length} links${frameText ? ', +iframe' : ''}${tabText ? ', +tabs' : ''}`);
+      log?.('INFO', `rendered ${here}, ${full.length} chars of text, ${anchors.length} links${frameText ? ', +iframe' : ''}${tabText ? ', +tabs' : ''}`);
       return {
         text: full,
         links,
-        anchors, // {href, text}[], deduped — feeds child-link and tender-section discovery
+        anchors, // {href, text}[], deduped, feeds child-link and tender-section discovery
         docLinks: links.filter((h) => DOC_RE.test(h) || DOC_URL_RE.test(h)), // DOM order
         images, // {src,w,h}[] big <img>s, largest first
         finalUrl: here,
@@ -665,7 +673,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
         if (!(await goNextPage(page, n, log))) break;
         if (scroll) await autoScroll(page);
         const pg = await capture(false);
-        if (pg.text === prev) { log?.('INFO', `page ${n} identical to the previous one — stopping`); break; }
+        if (pg.text === prev) { log?.('INFO', `page ${n} identical to the previous one, stopping`); break; }
         prev = pg.text;
         result.extraPages.push(pg);
         go = paginate.shouldContinue(pg.text, n);
@@ -694,7 +702,7 @@ const TENDER_ITEM = {
       type: 'array',
       items: { type: 'integer' },
       maxItems: 5,
-      description: 'IDs from the CATEGORIES list in the system prompt — the most specific sub-categories describing what is procured. Never invent an id. [] if no list was given.',
+      description: 'IDs from the CATEGORIES list in the system prompt, the most specific sub-categories describing what is procured. Never invent an id. [] if no list was given.',
     },
     documentFeeAmount: {
       type: ['number', 'null'],
@@ -736,17 +744,17 @@ const SYSTEM_PROMPT = `You extract tender notices from the scraped text of a Lev
 
 Regional variation you MUST handle:
 - Countries: Jordan (JOD), Saudi Arabia / Etimad (SAR), UAE (AED), Qatar (QAR), Iraq (IQD), Palestine, Kuwait, Oman, Bahrain. Infer countryOfOrigin from the text, the entity, currency words, or the domain in the URL.
-- Terminology differs by region for the same concept — treat as synonyms:
+- Terminology differs by region for the same concept, treat as synonyms:
   · Tender: عطاء / مناقصة / منافسة (GCC) / كراسة الشروط / دعوة عطاء
   · Bid bond: كفالة دخول العطاء / التأمين الابتدائي / ضمان دخول العطاء / الضمان الابتدائي
   · Document fee: ثمن نسخة العطاء / قيمة وثائق العطاء / رسم شراء الكراسة / ثمن المستندات
   · Deadline: آخر موعد لتقديم العروض / تاريخ الإقفال / موعد الإيداع / آخر موعد للبيع
   · Opening: موعد فتح المظاريف / جلسة فتح العروض / فض العطاءات
-- Numbers may be spelled out in Arabic — convert to digits (خمسة وعشرون = 25، مائة = 100، ألفان = 2000). Arabic-Indic digits (٠١٢…) → Western.
+- Numbers may be spelled out in Arabic, convert to digits (خمسة وعشرون = 25، مائة = 100، ألفان = 2000). Arabic-Indic digits (٠١٢…) → Western.
 - Dates may be Hijri (هـ) or Gregorian (م), often dd/mm/yyyy. Prefer Gregorian; output ISO 8601. Convert if only Hijri is given.
-- publishDate is important: look hard for the announcement/publication date — a "تاريخ الإعلان / تاريخ النشر / نشر بتاريخ / تاريخ الطرح" label, a date column in a listing table, or the newspaper/page issue date (which then applies to every tender on that page). Only use null if there is truly no date anywhere on the page. Do NOT put today's date as a guess.
-- entity: copy the issuing organisation's official name exactly as the page writes it (never abbreviate or summarise) — it is matched against a registry of ~8,000 publishers by name, so exact wording matters.
-- If a field is genuinely absent, use null / "" — never guess.
+- publishDate is important: look hard for the announcement/publication date, a "تاريخ الإعلان / تاريخ النشر / نشر بتاريخ / تاريخ الطرح" label, a date column in a listing table, or the newspaper/page issue date (which then applies to every tender on that page). Only use null if there is truly no date anywhere on the page. Do NOT put today's date as a guess.
+- entity: copy the issuing organisation's official name exactly as the page writes it (never abbreviate or summarise), it is matched against a registry of ~8,000 publishers by name, so exact wording matters.
+- If a field is genuinely absent, use null / "", never guess.
 - A page listing many tenders with only titles + numbers: still return one entry each, leaving unknown fields null.
 - rowKind: classify every row. Awards, intent-to-award, cancellations and prequalification notices are real notices (procurement_notice). Job ads (even with an application deadline), interview/exam announcements, news, events, promotions and service announcements are NOT tenders: use job_vacancy / news / promo. Also not_a_notice for policy pages, menu headings and bare pointers to another page. When genuinely unsure, procurement_notice.
 - Image input: the image may be an advertisement, banner or social-media post rather than a notice. If it is not a procurement notice, return an empty tenders array.
@@ -757,7 +765,7 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
   const resp = await anthropic.messages.create({
     model,
     max_tokens: 4096,
-    // The ID lists are big and identical for every page of a crawl — cache them.
+    // The ID lists are big and identical for every page of a crawl, cache them.
     system: [{ type: 'text', text: SYSTEM_PROMPT + (refs ? promptLists(refs) : ''), cache_control: { type: 'ephemeral' } }],
     tools: [TENDERS_TOOL],
     tool_choice: { type: 'tool', name: 'record_tenders' },
@@ -778,9 +786,9 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
       },
     ],
   }, signal ? { signal } : undefined);
-  logUsage('url_extract', model, resp.usage); // fire-and-forget — never block extraction on a logging write
+  logUsage('url_extract', model, resp.usage); // fire-and-forget, never block extraction on a logging write
   const call = resp.content.find((c) => c.type === 'tool_use');
-  // Claude occasionally returns the array as a JSON string — accept that, reject anything else.
+  // Claude occasionally returns the array as a JSON string, accept that, reject anything else.
   let rows = call?.input?.tenders;
   if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { rows = []; } }
   return Array.isArray(rows) ? rows : [];
@@ -793,7 +801,7 @@ export function toTender(d, { sourceUrl, docLinks, fallbackCountry }) {
     tenderNumber: d.tenderNumber || '',
     tndrNameEn: d.tndrNameEn || '',
     tndrNameAr: d.tndrNameAr || '',
-    // Keep the real extracted date (or empty) — do NOT default to today here, the
+    // Keep the real extracted date (or empty), do NOT default to today here, the
     // sinceDate filter needs to tell "undated" apart from "published now".
     publishDate: (d.publishDate || '').slice(0, 10),
     deadline: d.submissionDeadline || '',
@@ -957,18 +965,18 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
     }
     tenders = kept;
     const range = `${sinceDate || '…'} → ${untilDate || '…'}`;
-    if (!kept.length && older) return { tenders: [], errors: [], skipped: true, message: `Nothing published in ${range} — ${older} post(s) are outside it.` };
+    if (!kept.length && older) return { tenders: [], errors: [], skipped: true, message: `Nothing published in ${range}, ${older} post(s) are outside it.` };
     if (older || undated) note = [collectNote, `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`].filter(Boolean).join(' · ');
   }
   if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender post(s) skipped`;
   if (!tenders.length) {
     const why = stats
-      ? `Read ${stats.posts} post(s)${stats.older ? `; ${stats.older} older than the start date were not read${stats.notOpened ? ` (${stats.notOpened} not even opened)` : ''}` : ''}${stats.outside ? `; ${stats.outside} newer than the end date were not read` : ''} — no tender in the rest.`
+      ? `Read ${stats.posts} post(s)${stats.older ? `; ${stats.older} older than the start date were not read${stats.notOpened ? ` (${stats.notOpened} not even opened)` : ''}` : ''}${stats.outside ? `; ${stats.outside} newer than the end date were not read` : ''}, no tender in the rest.`
       : 'No tender found in this post (it may not be a tender, or the images were unreadable).';
-    // the page WAS read — there is simply nothing to save, so it counts as "nothing new", not a failure (Re-run failed skips it)
+    // the page WAS read, there is simply nothing to save, so it counts as "nothing new", not a failure (Re-run failed skips it)
     return { tenders: [], errors: [], skipped: true, message: [why, collectNote].filter(Boolean).join(' ') };
   }
-  log('OK', `social result: ${tenders.length} tender(s)${note ? ` — ${note}` : ''}`);
+  log('OK', `social result: ${tenders.length} tender(s)${note ? `, ${note}` : ''}`);
   return { tenders, errors: [], note };
 }
 
@@ -983,7 +991,7 @@ export const submitSocialCode = (platform, code, log = () => {}) => submitLoginC
 /**
  * Extract every tender reachable from `url`.
  * `anthropic` is the shared SDK client from server/index.mjs.
- * Returns { tenders: [...], errors: [...] } — same contract as /api/extract-tenders.
+ * Returns { tenders: [...], errors: [...] }, same contract as /api/extract-tenders.
  */
 export async function extractTenderFromUrl(
   url,
@@ -991,7 +999,7 @@ export async function extractTenderFromUrl(
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
   { maxDetailPages = 25, fallbackCountry, sinceDate, untilDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender, signal } = {},
 ) {
-  // A "dead" link is often NOT a network failure — most portals serve a normal
+  // A "dead" link is often NOT a network failure, most portals serve a normal
   // 200 for a moved/retired page (soft-404, generic homepage), which loads
   // fine but yields zero tenders. So the discovery below is tried both on an
   // outright load failure AND, later, when the page loaded but nothing was
@@ -1003,7 +1011,7 @@ export async function extractTenderFromUrl(
   const stopIfCancelled = () => { if (cancelled()) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' }); };
   const runFallback = async (why, pageAnchors) => {
     if (isFallback || cancelled()) return null;
-    log('INFO', `${why} — looking for the site's tender section`);
+    log('INFO', `${why}, looking for the site's tender section`);
     const cands = await discoverCandidates(url, pageAnchors, log, signal);
     log('INFO', `candidates: ${cands.length ? cands.map((c) => `${c.href} (${c.via})`).join(' | ') : 'none found'}`);
     let tried = 0;
@@ -1016,7 +1024,7 @@ export async function extractTenderFromUrl(
         maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log, signal,
       });
       if (result.tenders.length || result.skipped) {
-        const fbNote = `${why} — found the tenders at ${c.href} (${c.via})`;
+        const fbNote = `${why}, found the tenders at ${c.href} (${c.via})`;
         return { ...result, note: result.note ? `${fbNote} · ${result.note}` : fbNote, fallbackVia: c.href };
       }
     }
@@ -1039,9 +1047,9 @@ export async function extractTenderFromUrl(
   try {
     await assertFetchableUrl(url);
     // The landing page may be a lazy-loading, non-date-sorted results grid
-    // (e.g. ungm.org/Public/Notice) — sort newest-first and scroll to load rows.
+    // (e.g. ungm.org/Public/Notice), sort newest-first and scroll to load rows.
     // Pagination rule: keep turning pages while EVERY dated row on the page is at or after
-    // the cutoff (the since-date, or — with none — the newest date seen on page 1, i.e. "today's").
+    // the cutoff (the since-date, or, with none, the newest date seen on page 1, i.e. "today's").
     let pivot = sinceDate ? Date.parse(sinceDate) : NaN;
     const paginate = {
       maxPages: Math.max(1, Math.min(10, parseInt(process.env.LIST_PAGES || '5', 10) || 5)),
@@ -1059,7 +1067,7 @@ export async function extractTenderFromUrl(
     root = await renderPage(url, { sort: true, scroll: true, log, sinceDate, paginate, signal });
   } catch (err) {
     log('ERROR', `load failed: ${String(err?.message || err).split('\n')[0]}`);
-    // A bot wall on this page is on the whole site — hunting for other pages won't help.
+    // A bot wall on this page is on the whole site, hunting for other pages won't help.
     const fb = /Blocked by bot/.test(String(err?.message)) ? null : await runFallback('Original link failed to load');
     if (fb) return fb;
     return { tenders: [], errors: [{ url, error: categorizeError(err) }] };
@@ -1067,16 +1075,16 @@ export async function extractTenderFromUrl(
 
   // Content fingerprint of the rendered listing text. A scheduled re-scrape
   // passes the last run's hash as `priorHash`; if the page reads the same we
-  // return here WITHOUT calling Claude — this is what keeps a 1000-link nightly
+  // return here WITHOUT calling Claude, this is what keeps a 1000-link nightly
   // sweep cheap when most portals published nothing.
   const rootHash = crypto.createHash('sha256').update(root.text || '').digest('hex');
   if (typeof onRootHash === 'function') onRootHash(rootHash);
   if (priorHash && priorHash === rootHash) {
-    log('INFO', 'page text unchanged since last successful visit — skipped (no Claude call)');
-    return { tenders: [], errors: [], unchanged: true, message: 'Page text unchanged since last visit — skipped.' };
+    log('INFO', 'page text unchanged since last successful visit, skipped (no Claude call)');
+    return { tenders: [], errors: [], unchanged: true, message: 'Page text unchanged since last visit, skipped.' };
   }
 
-  // Always parse the page we were handed. docLinks starts empty — final
+  // Always parse the page we were handed. docLinks starts empty, final
   // attribution happens once every page in this crawl has been rendered (see
   // the recurrence pass below `isIndex`), not here.
   stopIfCancelled();
@@ -1094,7 +1102,7 @@ export async function extractTenderFromUrl(
   }
   // Image-only listing: no tender in the text of ANY listing page, but real content images.
   if (!pages.some((p) => p.rows.length) && root.images?.length) {
-    log('INFO', `no tenders in the text but ${root.images.length} content image(s) on the page — reading them with Claude`);
+    log('INFO', `no tenders in the text but ${root.images.length} content image(s) on the page, reading them with Claude`);
     rootRows = await extractFromImages(anthropic, model, root, refs, log, 3, signal);
     pages[0].rows = rootRows;
   }
@@ -1112,7 +1120,7 @@ export async function extractTenderFromUrl(
         tenders: [],
         errors: [],
         skipped: true,
-        message: `Newest tender on the page was published ${new Date(Math.max(...stamps)).toISOString().slice(0, 10)}, before ${sinceDate} — nothing new.`,
+        message: `Newest tender on the page was published ${new Date(Math.max(...stamps)).toISOString().slice(0, 10)}, before ${sinceDate}, nothing new.`,
       };
     }
   }
@@ -1131,11 +1139,11 @@ export async function extractTenderFromUrl(
       .map((a) => a.href),
   )].slice(0, maxDetailPages);
 
-  // ponytail: crawl heuristic — an index page is one whose OWN url isn't a single
+  // ponytail: crawl heuristic, an index page is one whose OWN url isn't a single
   // tender (no ItemId/id=…) yet links to 3+ that are. One level deep, hard-capped,
   // no pagination follow.
   // Skip the crawl when the listing grid ALREADY gave rich rows (number + a date
-  // for most of them) — big grids like ungm.org would otherwise crawl dozens of
+  // for most of them), big grids like ungm.org would otherwise crawl dozens of
   // detail pages for data we already have.
   const listingRows = pages.flatMap((p) => p.rows);
   const rootRich =
@@ -1146,7 +1154,7 @@ export async function extractTenderFromUrl(
   // One detail link is enough: thin portals (a news item per tender) have just one
   // or two, and the date / number often lives only on that page.
   const isIndex = !CHILD_RE.test(url) && detailLinks.length >= 1 && !rootRich;
-  log('INFO', `detail links: ${detailLinks.length}${isIndex ? ' → crawling them' : rootRich ? ' (listing already rich — not crawling)' : ' (none / url is itself a detail page)'}`);
+  log('INFO', `detail links: ${detailLinks.length}${isIndex ? ' → crawling them' : rootRich ? ' (listing already rich, not crawling)' : ' (none / url is itself a detail page)'}`);
 
   if (isIndex) {
     const results = await pool(detailLinks, 3, async (link) => {
@@ -1180,7 +1188,7 @@ export async function extractTenderFromUrl(
 
   // A document link that shows up on 2+ distinct pages within this one crawl
   // is a persistent widget (sidebar "circulars" archive, footer "forms" list),
-  // not something specific to any one tender — real example: a Libyan ports
+  // not something specific to any one tender, real example: a Libyan ports
   // authority site with no isolable main-content region, where every tender
   // page carried the same ~59-link circulars sidebar, each one independently
   // "confidently" attached (single tender, own detail page) before this check
@@ -1230,7 +1238,7 @@ export async function extractTenderFromUrl(
   if ((!Number.isNaN(cutoff) || !Number.isNaN(cutoffEnd)) && enrichTender) {
     const undated = tenders.filter((t) => pubMs(t.publishDate) == null && (t.attachmentUrls || []).length);
     if (undated.length) {
-      log('INFO', `${undated.length} tender(s) have no publish date — reading their documents to find it`);
+      log('INFO', `${undated.length} tender(s) have no publish date, reading their documents to find it`);
       await pool(undated, 4, (t) => (cancelled() ? null : enrichTender(t)));
     }
   }
@@ -1257,7 +1265,7 @@ export async function extractTenderFromUrl(
         tenders: [],
         errors: [],
         skipped: true,
-        message: `Nothing published in ${range} — ${older} tender(s) on the page are outside it.`,
+        message: `Nothing published in ${range}, ${older} tender(s) on the page are outside it.`,
       };
     }
     if (older || undated) {
@@ -1265,7 +1273,7 @@ export async function extractTenderFromUrl(
     }
   }
 
-  // A portal's front door ("Defence Procurement — Enter the service") can yield a
+  // A portal's front door ("Defence Procurement, Enter the service") can yield a
   // row or two that are really just its menu cards. Those carry no number or date,
   // so look for the real tender section instead of settling for them.
   const hollow = isHollowResult(tenders);
@@ -1275,7 +1283,7 @@ export async function extractTenderFromUrl(
     if (!errors.length) errors.push({ url, error: 'Page loaded but no tender could be extracted (login wall or unusual layout?).' });
   }
   if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender row(s) skipped`;
-  log(tenders.length ? 'OK' : 'EMPTY', `result: ${tenders.length} tender(s), ${errors.length} error(s)${note ? ` — ${note}` : ''}`);
+  log(tenders.length ? 'OK' : 'EMPTY', `result: ${tenders.length} tender(s), ${errors.length} error(s)${note ? `, ${note}` : ''}`);
   return { tenders, errors, note };
 }
 

@@ -313,7 +313,7 @@
 .cat-tree-list::-webkit-scrollbar { width: 5px; }
 .cat-tree-list::-webkit-scrollbar-thumb { background: #bdd4d4; border-radius: 3px; }
 
-/* Parent row — acts as expand toggle, not a selector */
+/* Parent row, acts as expand toggle, not a selector */
 .cat-tree-parent-row {
   display: flex; align-items: center; gap: 8px; width: 100%;
   padding: 8px 12px 8px 10px; border: none; background: none;
@@ -348,7 +348,7 @@
   padding: 2px 0 4px; border-bottom: 1px solid #ecf5f5;
 }
 
-/* Sub row — these are selectable */
+/* Sub row, these are selectable */
 .cat-tree-sub-row {
   display: flex; align-items: center; gap: 9px; width: 100%;
   padding: 7px 14px 7px 28px; border: none; background: none;
@@ -464,7 +464,7 @@
 .status.review { color: #a66b3e; background: #fff1e5; }
 
 /*
- * Publish button — incomplete state.
+ * Publish button, incomplete state.
  * The button keeps its full size and stays clickable; an empty required field
  * is highlighted in the form (edit-field-warn) and the button gets a yellow
  * outline as a soft warning instead of a separate blocker message.
@@ -479,7 +479,7 @@
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
-   Design refresh — polish pass (visual only, no layout/DOM changes)
+   Design refresh, polish pass (visual only, no layout/DOM changes)
    ══════════════════════════════════════════════════════════════════════════ */
 :root {
   --tj-shadow-sm: 0 2px 8px rgba(23, 72, 74, .08);
@@ -647,7 +647,7 @@
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
-   VISUAL SYSTEM v2  —  cohesive polish pass (visual only, no DOM changes)
+   VISUAL SYSTEM v2 ,  cohesive polish pass (visual only, no DOM changes)
    Keeps the teal / dark / orange identity; adds a real depth + type system.
    Ordered: tokens → primitives → shell → data surfaces → modals → misc.
    ══════════════════════════════════════════════════════════════════════════ */
@@ -1206,7 +1206,7 @@ body {
    ti-mark.png ≈ 682×631, ti-logo.png ≈ 1651×548                            */
 .topbar { height: 86px; padding-top: 6px; padding-bottom: 6px; }
 .page-layout { min-height: calc(100vh - 86px); }
-/* .logo sits in a fixed 260px topbar column (line 102) — mark + brand name +
+/* .logo sits in a fixed 260px topbar column (line 102), mark + brand name +
    beta badge together are too wide for one row at some brand-name lengths
    ("TenderJordan" etc.), and without flex-wrap the badge's own text wrapped
    mid-word ("BE" / "TA"). Let the badge drop to its own line instead. */
@@ -1227,7 +1227,7 @@ body {
 
 /* ── Watchlists (scheduled scraper) ───────────────────────────────────── */
 .watchlists .hero { align-items: flex-start; }
-/* a global rule hides .hero > .primary-button (the old Upload button) — re-show ours */
+/* a global rule hides .hero > .primary-button (the old Upload button), re-show ours */
 .watchlists .hero > .primary-button { display: inline-flex; }
 .users .hero > .primary-button { display: inline-flex; }
 .wl-form { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 640px; }
@@ -1305,25 +1305,25 @@ body {
 .sched-links .wl-del { margin-inline-start: auto; }
 
 /* ── Topbar rearrange: menu centered, account controls in the corner ─────
-   (.topbar-nav / .topbar-center keep all their existing rules above — this
+   (.topbar-nav / .topbar-center keep all their existing rules above, this
    just relocates them within the 3-column topbar grid.) */
 .topbar-nav { justify-self: center; }
 .topbar-center { justify-self: end; display: flex; align-items: center; gap: 10px; }
 /* The region dropdown (430px) used to open from the button's left edge, which
    worked when the picker sat centered in the topbar. Now that it's in the
-   right corner, that pushed most of the menu off-screen — anchor it to the
+   right corner, that pushed most of the menu off-screen, anchor it to the
    button's right edge instead so it opens inward. */
 /* .country-picker forces direction:ltr on itself (country names stay in
-   English regardless of app language — see line 43), so inset-inline-end
+   English regardless of app language, see line 43), so inset-inline-end
    here resolves against ITS OWN ltr direction, not the page's, and never
    flips for Arabic. Anchor explicitly off the page's [dir] instead: in LTR
    the button sits at the topbar's right edge (menu opens leftward); in RTL
    the whole topbar-center column mirrors to the left edge (menu opens
-   rightward) — confirmed against the live DOM, not guessed. */
+   rightward), confirmed against the live DOM, not guessed. */
 .topbar-center .country-picker-menu { left: auto; right: 0; }
 [dir="rtl"] .topbar-center .country-picker-menu { right: auto; left: 0; }
 
-/* ── Profile menu (topbar) — matches the region pill's height/shape so the
+/* ── Profile menu (topbar), matches the region pill's height/shape so the
    two controls read as one account cluster, not two mismatched buttons. ── */
 .profile-menu { position: relative; }
 .profile-menu-button {
@@ -1400,7 +1400,7 @@ body {
 
 /* ── Background: grid overlay across the whole page ───────────────────────
    Lives on .app-shell (min-height:100vh, no max-width) so it tiles edge-to-
-   edge and for the full page length — not just behind the centered
+   edge and for the full page length, not just behind the centered
    max-width:1440px content column. .content-wrap stays transparent over it,
    keeping only its corner glow; solid cards (.hero, .table-panel, …) paint
    over the grid as normal. */
@@ -1455,7 +1455,7 @@ body {
 
 /* ── Document viewer panel: toolbar (quick-open links + a picker when there's
    more than one attachment) above a stage dedicated purely to rendering the
-   selected item. PDFs render via the browser's own viewer — zoom/rotate/Ctrl+F
+   selected item. PDFs render via the browser's own viewer, zoom/rotate/Ctrl+F
    come for free, no pdf.js needed. ─────────────────────────────────────── */
 .modal-image.has-viewer { display: flex; flex-direction: column; place-items: stretch; min-height: 480px; }
 .viewer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; background: rgba(255,255,255,.85); border-bottom: 1px solid var(--tj-border, #e2e8e8); flex: 0 0 auto; }
@@ -1537,7 +1537,7 @@ body {
 
 /* ── Beta badge (next to the logo) ───────────────────────────────────── */
 /* .logo > span (line 4, legacy) blanket-styles any direct <span> child of
-   .logo as the old letter-mark (display:grid, 35x35, dark box) — it beats a
+   .logo as the old letter-mark (display:grid, 35x35, dark box), it beats a
    bare .beta-badge class on specificity, so the selector here must scope
    through .logo too (2 classes > 1 class + 1 tag) and explicitly reset every
    property that rule sets. */
@@ -1547,7 +1547,7 @@ body {
 /* ── Region abbreviation (e.g. "JO", "WW" for Global) ───────────────────── */
 .country-abbr { flex: 0 0 auto; padding: 1px 5px; border-radius: 4px; background: #eef4f4; color: #7c9698; font: 700 9.5px monospace; letter-spacing: .3px; }
 /* .topbar-center span { display: none; } (line 245, legacy) blanket-hides any
-   bare <span> under .topbar-center — beats a single-class selector on
+   bare <span> under .topbar-center, beats a single-class selector on
    specificity, so the override must match or exceed it (2 classes here). */
 .topbar-center .country-abbr, .topbar-center .profile-menu-role { display: inline-block; }
 .topbar-center .country-picker-button .country-abbr { margin-inline-end: 2px; }
@@ -1576,7 +1576,7 @@ body {
 .user-row-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .wl-table select { padding: 5px 8px; border: 1px solid var(--tj-border, #e2e8e8); border-radius: 6px; background: #fff; font-size: 11.5px; font-family: inherit; }
 
-/* ═══ Responsive pass — phone / split window / tablet. Keep this block LAST. ═══ */
+/* ═══ Responsive pass, phone / split window / tablet. Keep this block LAST. ═══ */
 html, body { overflow-x: hidden; }
 .main-content, .content-wrap, .table-panel { min-width: 0; max-width: 100%; }
 
@@ -1992,7 +1992,7 @@ html, body { overflow-x: hidden; }
 .tx-cols--edit .attach-chips { margin-top: 6px; max-height: 64px; overflow-y: auto; }
 .tx-cols--edit .confidence { margin-top: 6px; }
 .tender-expand .modal-action-bar { margin-top: 10px; padding-top: 10px; }
-/* while a row is open its editor already shows the titles/fields — keep just the header strip */
+/* while a row is open its editor already shows the titles/fields, keep just the header strip */
 .tender-row--open .tender-card--compact .card-titles, .tender-row--open .tender-card--compact .card-fields { display: none; }
 .tender-row--open .tender-card--compact { padding-bottom: 12px; }
 
@@ -2068,7 +2068,7 @@ html, body { overflow-x: hidden; }
 .content-wrap:has(.img-center) { padding-top: 14px; }
 .img-center:not(.has-files) { margin-top: 40px; }
 
-/* Bookmarks row: one compact line — load button, then recent files inline */
+/* Bookmarks row: one compact line, load button, then recent files inline */
 .url-center .step-card--add .bm-batch { box-shadow: none; background: transparent; border: 0; padding: 0; }
 .url-center .bm-filerow { order: 2; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .url-center .bm-filerow .bm-upload { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; }
@@ -2232,14 +2232,14 @@ html, body { overflow-x: hidden; }
   .topbar .profile-menu-button { max-width: none !important; padding: 0 8px 0 6px !important; }
 }
 
-/* The old `.topbar-center span { display: none }` also hid the avatar letters — show them */
+/* The old `.topbar-center span { display: none }` also hid the avatar letters, show them */
 .topbar-center span.profile-avatar, .topbar span.profile-avatar { display: grid !important; }
 .topbar .profile-menu-button { gap: 8px; }
 
 /* Panel subtitles sit inside the panel padding, level with the heading */
 .table-panel > .profile-note { margin: 4px 0 0; padding: 0 16px 12px; max-width: none; }
 
-/* Why a file could not be imported — right under the file box */
+/* Why a file could not be imported, right under the file box */
 .url-center .bm-error { order: 1; display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; border: 1px solid #f0c6b2; border-radius: 10px; background: #fff3ec; color: #a8481f; }
 .url-center .bm-error > svg { flex: 0 0 auto; margin-top: 1px; }
 .url-center .bm-error > div { flex: 1; min-width: 0; display: grid; gap: 2px; }

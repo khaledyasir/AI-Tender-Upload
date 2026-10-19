@@ -2,7 +2,7 @@ import { FormEvent, Fragment, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, KeyRound, Loader, Plus, ShieldCheck, ShieldAlert, Eye, UserX, UserCheck, Trash2 } from "lucide-react";
 import { Select } from "./Select";
 import { askConfirm } from "./dialogs";
-import { text } from "./lib";
+import { text, problemText, friendlyError } from "./lib";
 import { getUser } from "./auth";
 
 type Lang = "en" | "ar";
@@ -18,7 +18,7 @@ interface UserRow {
 }
 
 // Short label for dropdowns/badges, plus what each role can and can't
-// actually do — spelled out as concrete actions, not "read/write" jargon.
+// actually do, spelled out as concrete actions, not "read/write" jargon.
 const ROLE_LABEL: Record<Role, { en: string; ar: string; icon: typeof Eye }> = {
   viewer: { en: "Viewer", ar: "مشاهد", icon: Eye },
   editor: { en: "Editor", ar: "محرر", icon: ShieldAlert },
@@ -26,8 +26,8 @@ const ROLE_LABEL: Record<Role, { en: string; ar: string; icon: typeof Eye }> = {
 };
 const ROLE_CAN: Record<Role, { en: string; ar: string }> = {
   viewer: {
-    en: "Can only look around: see every tender, source, and category. Cannot upload, edit, approve, or delete anything — every button that would change something is hidden or blocked.",
-    ar: "يمكنه التصفح فقط: مشاهدة كل العطاءات والمصادر والفئات. لا يمكنه الرفع أو التعديل أو الاعتماد أو الحذف — كل زر قد يغيّر شيئاً مخفي أو ممنوع.",
+    en: "Can only look around: see every tender, source, and category. Cannot upload, edit, approve, or delete anything, every button that would change something is hidden or blocked.",
+    ar: "يمكنه التصفح فقط: مشاهدة كل العطاءات والمصادر والفئات. لا يمكنه الرفع أو التعديل أو الاعتماد أو الحذف، كل زر قد يغيّر شيئاً مخفي أو ممنوع.",
   },
   editor: {
     en: "Everything a Viewer can, plus: upload images/documents, extract tenders from links, edit tender details, and publish/approve tenders. Cannot delete tenders, manage other users, or touch the API-usage / database-reset tools.",
@@ -57,7 +57,7 @@ export function Users({ language }: { language: Lang }) {
   const load = () => {
     fetch("/api/users")
       .then((r) => {
-        if (!r.ok) throw new Error(r.status === 403 ? "forbidden" : `HTTP ${r.status}`);
+        if (!r.ok) throw new Error(r.status === 403 ? "forbidden" : problemText(r.status, undefined, language));
         return r.json();
       })
       .then((d: UserRow[]) => setUsers(d))
@@ -76,14 +76,14 @@ export function Users({ language }: { language: Lang }) {
         body: JSON.stringify({ username: newUsername.trim(), password: newPassword, role: newRole }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       setNewUsername("");
       setNewPassword("");
       setNewRole("viewer");
       setFormOpen(false);
       load();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Failed to create user");
+      setFormError(friendlyError(err, language));
     } finally {
       setBusy(false);
     }
@@ -98,11 +98,11 @@ export function Users({ language }: { language: Lang }) {
         body: JSON.stringify(body),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       load();
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update user");
+      setError(friendlyError(err, language));
       return false;
     }
   };
@@ -122,10 +122,10 @@ export function Users({ language }: { language: Lang }) {
     try {
       const res = await fetch(`/api/users/${id}`, { method: "DELETE" });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete user");
+      setError(friendlyError(err, language));
     }
   };
 

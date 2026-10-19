@@ -1,5 +1,6 @@
 import { FormEvent, useState } from "react";
 import { AlertCircle, Lock } from "lucide-react";
+import { friendlyError } from "./lib";
 import { setToken, setUser, setRole } from "./auth";
 
 export function Login({ onAuth }: { onAuth: () => void }) {
@@ -27,7 +28,7 @@ export function Login({ onAuth }: { onAuth: () => void }) {
       setRole(data.role || "viewer", remember);
       onAuth();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      setError(friendlyError(err, "en", "Sign in did not work. Please try again."));
     } finally {
       setBusy(false);
     }

@@ -29,7 +29,7 @@ export function purgeOldLogs() {
 /**
  * Open (or append to) a run log. `id` makes the file name stable so every
  * request of one UI batch lands in the same file; omit it for a fresh file.
- * Returns log(level, msg, data?) — never throws, logging must not break a run.
+ * Returns log(level, msg, data?), never throws, logging must not break a run.
  */
 export function openRunLog(kind, id = '') {
   const name = id

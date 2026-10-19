@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, DollarSign, Loader, Zap } from "lucide-react";
-import { text } from "./lib";
+import { text, problemText } from "./lib";
 
 type Lang = "en" | "ar";
 
@@ -56,7 +56,7 @@ export function Usage({ language }: { language: Lang }) {
     fetch("/api/usage?days=30")
       .then((r) => {
         if (r.status === 403) throw new Error("forbidden");
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        if (!r.ok) throw new Error(problemText(r.status, undefined, language));
         return r.json();
       })
       .then(setData)
@@ -99,8 +99,8 @@ export function Usage({ language }: { language: Lang }) {
           <p>
             {text(
               language,
-              "What this portal has spent calling Claude — tracked locally from every extraction, translation, and scheduled scrape. Not an official Anthropic billing statement.",
-              "ما أنفقته هذه البوابة على استدعاءات Claude — يُحتسب محلياً من كل عملية استخراج وترجمة وفحص مجدول. ليس كشف فوترة رسمي من Anthropic.",
+              "What this portal has spent calling Claude, tracked locally from every extraction, translation, and scheduled scrape. Not an official Anthropic billing statement.",
+              "ما أنفقته هذه البوابة على استدعاءات Claude, يُحتسب محلياً من كل عملية استخراج وترجمة وفحص مجدول. ليس كشف فوترة رسمي من Anthropic.",
             )}
           </p>
         </div>
@@ -126,7 +126,7 @@ export function Usage({ language }: { language: Lang }) {
 
       <section className="table-panel">
         <div className="wl-head">
-          <h2>{text(language, "Daily spend — last 30 days", "الإنفاق اليومي — آخر 30 يوماً")}</h2>
+          <h2>{text(language, "Daily spend, last 30 days", "الإنفاق اليومي، آخر 30 يوماً")}</h2>
         </div>
         <div className="usage-chart-wrap">
           <svg

@@ -1,4 +1,4 @@
-// Self-tracked Claude API spend — the Anthropic API has no per-request "cost so
+// Self-tracked Claude API spend, the Anthropic API has no per-request "cost so
 // far" endpoint scoped to this app, so every call logs its own token usage
 // here and we price it ourselves. Not a full org billing reconciliation, just
 // an honest running total of what THIS portal has spent.
@@ -7,7 +7,7 @@ import { getPool } from './db.mjs';
 
 // $ per 1 million tokens. Source: Anthropic's published API pricing.
 // ponytail: only the models this app actually uses; an unlisted model (a
-// CLAUDE_MODEL override to something new) logs $0 rather than guess wrong —
+// CLAUDE_MODEL override to something new) logs $0 rather than guess wrong -
 // add a row here when that happens.
 const PRICING = {
   'claude-sonnet-5': { input: 2.00, output: 10.00 },

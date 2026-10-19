@@ -1,7 +1,7 @@
 // Approved tender -> TENDERGlobal "Tender Source API" payload (Field Standard v1.1).
 //
 // The handoff is keyed by ID: every payload carries `tender_id` (our tenders.id)
-// and the LIVE ids the TenderJo site already knows — publisher_id, resource_id,
+// and the LIVE ids the TenderJo site already knows, publisher_id, resource_id,
 // ad_type_id, category_ids, tender_type_id. The live site acknowledges a pull with
 // its own TND_ID (`live_tender_id`), which is stored and echoed back afterwards,
 // so the two databases can be crossed on either id.
@@ -87,7 +87,7 @@ export function toExportPayload(t, baseUrl, countryIds = {}) {
     country_code: liveCountryCode(t.country),
     country_id: Number(countryId),
     ad_type_id: t.adTypeId,
-    // Live AI-imported rows all have tnd_ttp_id = 0 (optional) — don't derive it from the publisher.
+    // Live AI-imported rows all have tnd_ttp_id = 0 (optional), don't derive it from the publisher.
     tender_type_id: null,
     resource_id: t.sourceLiveId || null,
     resource_name: t.sourceNameAr || t.sourceName,

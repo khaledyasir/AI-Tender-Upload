@@ -54,7 +54,7 @@ type Props = {
   language: "en" | "ar";
   /** Multi mode: ids already chosen. Clicking a row calls onChange(id) to toggle it and the panel stays open. */
   selected?: number[];
-  full?: boolean; // multi mode: the cap is reached — the trigger says so, rows can still be un-toggled
+  full?: boolean; // multi mode: the cap is reached, the trigger says so, rows can still be un-toggled
 };
 
 export function CategoryTreeSelect({ value, onChange, language, selected, full }: Props) {
@@ -136,7 +136,7 @@ export function CategoryTreeSelect({ value, onChange, language, selected, full }
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
-                // Esc closes only this dropdown — not the review popup behind it.
+                // Esc closes only this dropdown, not the review popup behind it.
                 if (e.key === "Escape") { e.stopPropagation(); setOpen(false); }
               }}
             />
@@ -149,6 +149,7 @@ export function CategoryTreeSelect({ value, onChange, language, selected, full }
 
           <div className="cat-tree-list">
             {categoryTree.map((parent, idx) => {
+              if (multi && parent.id === 22) return null; // "Miscellaneous" is not a valid answer for a published tender
               const matchedSubs = q
                 ? parent.subs.filter(
                     (s) => s.nameEn.toLowerCase().includes(q) || s.nameAr.includes(q)
@@ -164,7 +165,7 @@ export function CategoryTreeSelect({ value, onChange, language, selected, full }
 
               return (
                 <div key={parent.id} className="cat-tree-parent">
-                  {/* Parent row — clicking toggles expand only */}
+                  {/* Parent row, clicking toggles expand only */}
                   <button
                     type="button"
                     className="cat-tree-parent-row"

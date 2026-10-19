@@ -2,7 +2,7 @@
 //
 // The old check ("resolve the host, reject private IPs, THEN let the library
 // connect") has a gap: the library resolves the name again, and a hostile DNS
-// server can answer differently the second time (DNS rebinding) — public IP for
+// server can answer differently the second time (DNS rebinding), public IP for
 // the check, 127.0.0.1 / 169.254.169.254 for the connection. The fix is to do the
 // check INSIDE the connection's own DNS lookup (safeLookup), so the address that
 // was validated is the address that is connected to.
@@ -57,7 +57,7 @@ export function isBlockedIp(ip) {
   );
 }
 
-/** Early, friendly check on a URL (good error messages). NOT sufficient alone — see safeLookup. */
+/** Early, friendly check on a URL (good error messages). NOT sufficient alone, see safeLookup. */
 export async function assertFetchableUrl(raw) {
   let u;
   try { u = new URL(raw); } catch { throw new Error('not a valid URL'); }
@@ -84,7 +84,7 @@ const literalBlocked = (host) => {
 
 /**
  * Drop-in `lookup` for net / http(s): resolves, rejects any private/loopback/
- * link-local answer, and hands back only validated addresses — so the socket can
+ * link-local answer, and hands back only validated addresses, so the socket can
  * never connect to something other than what was checked.
  */
 export function safeLookup(hostname, options, cb) {
@@ -107,7 +107,7 @@ export function safeLookup(hostname, options, cb) {
 const insecureHosts = () => new Set((process.env.TLS_INSECURE_HOSTS || '').toLowerCase().split(',').map((h) => h.trim()).filter(Boolean));
 export const isInsecureHost = (url) => { try { return insecureHosts().has(new URL(url).hostname.toLowerCase()); } catch { return false; } };
 
-/** GET with pinned DNS (no redirects — the caller loops, re-checking each hop). */
+/** GET with pinned DNS (no redirects, the caller loops, re-checking each hop). */
 export function safeGet(url, opts = {}) {
   return safeGetOnce(url, { ...opts, insecure: isInsecureHost(url) });
 }
@@ -152,7 +152,7 @@ const BLOCKED_PORTS = new Set([22, 23, 25, 110, 135, 139, 143, 445, 1433, 3306, 
 
 export function startEgressProxy() {
   return new Promise((resolve, reject) => {
-    let open = 0; // concurrent tunnels/requests — a runaway page must not exhaust sockets
+    let open = 0; // concurrent tunnels/requests, a runaway page must not exhaust sockets
     const MAX_OPEN = 256;
     const server = http.createServer((req, res) => {
       if (open >= MAX_OPEN) { res.writeHead(503).end(); return; }
@@ -171,7 +171,7 @@ export function startEgressProxy() {
       up.on('error', () => { if (!res.headersSent) res.writeHead(403); res.end('blocked'); });
       req.pipe(up);
     });
-    server.on('upgrade', (req, socket) => socket.destroy()); // plain ws:// — not needed for tender pages
+    server.on('upgrade', (req, socket) => socket.destroy()); // plain ws://, not needed for tender pages
     server.on('connect', (req, client, head) => {
       const m = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(req.url || '');
       if (open >= MAX_OPEN) { client.end('HTTP/1.1 503 Service Unavailable\r\n\r\n'); return; }

@@ -21,7 +21,7 @@ test('parseTendersJson: ```json fenced', () => {
 });
 
 test('parseTendersJson: prose before/after the object', () => {
-  const txt = 'The result is {"tenders":[{"n":"2024/7"}]} — done.';
+  const txt = 'The result is {"tenders":[{"n":"2024/7"}]}, done.';
   assert.deepEqual(parseTendersJson(txt), { tenders: [{ n: '2024/7' }] });
 });
 

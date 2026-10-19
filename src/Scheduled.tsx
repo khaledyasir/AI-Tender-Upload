@@ -24,7 +24,7 @@ interface Watchlist {
   urls: string[];
 }
 
-// Social pages don't list machine-readable tenders — keep them on the manual /
+// Social pages don't list machine-readable tenders, keep them on the manual /
 // image-upload flow, so drop them when importing a bookmarks file.
 const SOCIAL_RE =
   /(facebook\.com|fb\.com|instagram\.com|twitter\.com|\bx\.com|t\.me|linkedin\.com|youtube\.com|tiktok\.com)/i;

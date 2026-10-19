@@ -28,7 +28,7 @@ async function insertSource(conn, en, ar, region, liveId) {
   return Number(r.recordset[0].id);
 }
 
-// Reviewer: create (or reuse) a pending source for a country. Never duplicates —
+// Reviewer: create (or reuse) a pending source for a country. Never duplicates -
 // a near-identical source already in that country is returned instead.
 export async function addPendingSource(conn, { nameEn, nameAr, region }) {
   const en = cut(nameEn || nameAr);

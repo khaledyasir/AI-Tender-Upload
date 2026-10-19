@@ -60,6 +60,7 @@ import { askAlert, askConfirm, askTyped, DialogHost } from "./dialogs";
 import { CategoryMultiSelect, getCategoryLabel, getParentId } from "./CategoryTreeSelect";
 import { SearchSelect, SearchItem } from "./SearchSelect";
 import { DatePicker } from "./DatePicker";
+import { installTooltips } from "./tooltips";
 import { ReviewCard } from "./ReviewCard";
 import { clearToken, getToken, getUser, getAvatar, setAvatar, getRole, hasRole } from "./auth";
 import { loadDraft, saveDraft, clearDraft } from "./drafts";
@@ -102,6 +103,8 @@ import {
   isImageSrc,
   REQUIRED_FIELDS,
   reviewMissing,
+  problemText,
+  friendlyError,
   formatUploadDate,
   timeAgo,
 } from "./lib";
@@ -178,7 +181,7 @@ function App() {
   const [adTypes, setAdTypeList] = useState<AdType[]>([]);
   const [sourcesVersion, setSourcesVersion] = useState(0); // bumped when an admin changes sources
 
-  // The live ad-type list (IFB, RFQ, RFP, …) — once; the tender stores the id.
+  // The live ad-type list (IFB, RFQ, RFP, …), once; the tender stores the id.
   useEffect(() => {
     fetch("/api/ad-types")
       .then((res) => res.json())
@@ -242,20 +245,20 @@ function App() {
     if (!Array.isArray(rows)) return [];
     return rows.map((r) => ({
       id: r.id,
-      primary: (language === "ar" ? r.name_ar || r.name_en : r.name_en || r.name_ar) || "—",
+      primary: (language === "ar" ? r.name_ar || r.name_en : r.name_en || r.name_ar) || "-",
       secondary: language === "ar" ? r.name_en : r.name_ar,
       badge: r.live_id ? undefined : text(language, "pending", "معلّق"),
       data: r,
     }));
   };
-  // Portals/newspapers are a short per-country list (already loaded) — filter locally.
+  // Portals/newspapers are a short per-country list (already loaded), filter locally.
   const searchSources = async (q: string): Promise<SearchItem[]> => {
     const n = q.trim().toLowerCase();
     return sources
       .filter((s) => !n || `${s.name_en} ${s.name_ar}`.toLowerCase().includes(n))
       .map((s) => ({
         id: s.id,
-        primary: (language === "ar" ? s.name_ar || s.name_en : s.name_en || s.name_ar) || "—",
+        primary: (language === "ar" ? s.name_ar || s.name_en : s.name_en || s.name_ar) || "-",
         secondary: language === "ar" ? s.name_en : s.name_ar,
         badge: s.live_id ? undefined : text(language, "pending", "معلّق"),
       }));
@@ -271,11 +274,11 @@ function App() {
         body: JSON.stringify({ name_en: nameEn, name_ar: nameAr, region }),
       });
       const row = (await res.json().catch(() => ({}))) as SourceRow & { error?: string };
-      if (!res.ok || !row.id) throw new Error(row.error || `HTTP ${res.status}`);
+      if (!res.ok || !row.id) throw new Error(problemText(res.status, row.error, language));
       setSources((cur) => (cur.some((s) => s.id === row.id) ? cur : [...cur, row]));
       return row;
     } catch (err) {
-      void askAlert(`${text(language, "Could not add the source", "تعذرت إضافة المصدر")}: ${err instanceof Error ? err.message : "error"}`);
+      void askAlert(`${text(language, "Could not add the source", "تعذرت إضافة المصدر")}: ${friendlyError(err, language)}`);
       return null;
     }
   };
@@ -301,7 +304,7 @@ function App() {
           dataField={o.dataField}
           value={o.value}
           label={o.label}
-          placeholder={text(language, "— Pick a source —", "— اختر مصدراً —")}
+          placeholder={text(language, "Pick a source", "اختر مصدراً")}
           language={language}
           search={searchSources}
           onPick={(item) => o.chosen(item.id)}
@@ -365,7 +368,7 @@ function App() {
   const [ingestMode, setIngestMode] = useState<"home" | "images" | "url" | "review" | "approved" | "scheduled" | "profile" | "usage" | "users">("home");
   const username = getUser();
   const role = getRole();
-  const canWrite = hasRole(role, "editor"); // client-side UX only — server is the real gate on every write route
+  const canWrite = hasRole(role, "editor"); // client-side UX only, server is the real gate on every write route
   const [avatarUrl, setAvatarUrl] = useState(() => getAvatar());
   const signOut = async () => {
     try {
@@ -404,7 +407,7 @@ function App() {
   } | null>(null);
   // Saved bookmarks: the queue persists per country, so uploading a bookmarks
   // file today and coming back tomorrow shows the same list, still clickable
-  // — it's not just in-memory state that a reload throws away.
+  //, it's not just in-memory state that a reload throws away.
   const queueLoadedForRef = useRef<string | null>(null); // which country's queue is currently in `queue`
   useEffect(() => {
     queueLoadedForRef.current = null;
@@ -489,7 +492,7 @@ function App() {
         origin: originFilter, source: sourceFilter, entity: entityFilter, notice: noticeFilter, status: statusFilter,
         completeness, deadFrom, deadTo, sortBy,
       } satisfies SavedFilters));
-    } catch { /* private window / storage blocked — filters just won't persist */ }
+    } catch { /* private window / storage blocked, filters just won't persist */ }
   }, [FILTER_KEY, originFilter, sourceFilter, entityFilter, noticeFilter, statusFilter, completeness, deadFrom, deadTo, sortBy]);
   const [report, setReport] = useState<RunReportData | null>(null); // end-of-run popup
   const [runProgress, setRunProgress] = useState<{ done: number; total: number } | null>(null);
@@ -586,7 +589,7 @@ function App() {
   const tabTenders = ingestMode === "approved" ? approvedTenders : reviewTenders;
 
   // Admin-only: pick specific tenders (checkboxes + "select all") and delete
-  // just those — replaces the old all-or-nothing database wipe.
+  // just those, replaces the old all-or-nothing database wipe.
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [deletingSelected, setDeletingSelected] = useState(false);
   useEffect(() => { setSelectedIds(new Set()); }, [ingestMode, countryCode]); // stale picks would point at rows no longer on screen
@@ -611,7 +614,7 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: Array.from(selectedIds) }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, undefined, language));
       setSelectedIds(new Set());
       await refreshTenders();
     } catch (err) {
@@ -621,7 +624,7 @@ function App() {
       setDeletingSelected(false);
     }
   };
-  // Nav badge — a stable country-wide count, unaffected by the category/search
+  // Nav badge, a stable country-wide count, unaffected by the category/search
   // filters (those only apply to whichever list is currently on screen).
   const approvedCount = useMemo(
     () => tenders.filter((t) => t.country === countryCode && t.reviewState === "Approved").length,
@@ -663,7 +666,7 @@ function App() {
   };
 
   const selectFiles = (nextFiles: File[], append = false) => {
-    // images, PDFs, .docx and .txt — the server accepts all of these
+    // images, PDFs, .docx and .txt, the server accepts all of these
     const ok = nextFiles.filter(
       (f) =>
         /^(image\/(jpeg|png|webp|gif)|application\/pdf|text\/plain)$/.test(f.type) ||
@@ -731,9 +734,7 @@ function App() {
           message?: string;
         } | null;
         throw new Error(
-          errorPayload?.error ||
-          errorPayload?.message ||
-          `API responded with ${response.status}`,
+          problemText(response.status, errorPayload?.error || errorPayload?.message, language),
         );
       }
       setProgress(72);
@@ -817,15 +818,14 @@ function App() {
       });
       setTimeout(() => setProgress(0), 400);
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Unknown API error";
+      const message = friendlyError(error, language);
       setUploadError(
-        `Extraction failed: ${message}. No tender was added to the database.`,
+        `${text(language, "We could not read these files.", "تعذرت قراءة هذه الملفات.")} ${message} ${text(language, "No tender was added.", "لم تتم إضافة أي عطاء.")}`,
       );
       setProgress(100);
     }
   };
-  // Extract one portal URL. Never throws — returns tenders, a skip reason, or an
+  // Extract one portal URL. Never throws, returns tenders, a skip reason, or an
   // error string, so a batch can keep going.
   const extractOneUrl = async (
     url: string,
@@ -845,7 +845,7 @@ function App() {
         errors?: { url: string; error: string }[];
         error?: string;
         skipped?: boolean;
-        unchanged?: boolean; // page is byte-identical to the last successful check — see lib/url-state.mjs
+        unchanged?: boolean; // page is byte-identical to the last successful check, see lib/url-state.mjs
         message?: string;
         note?: string;
       } | null;
@@ -854,17 +854,17 @@ function App() {
       if (!res.ok || !data?.tenders?.length)
         return {
           tenders: [],
-          error: data?.error || data?.errors?.map((e) => e.error).join("; ") || `HTTP ${res.status}`,
+          error: data?.error || data?.errors?.map((e) => e.error).join("; ") || problemText(res.status, undefined, language),
         };
       return { tenders: data.tenders, note: data.note };
     } catch (err) {
       if (signal?.aborted) return { tenders: [], aborted: true };
-      return { tenders: [], error: err instanceof Error ? err.message : "network error" };
+      return { tenders: [], error: friendlyError(err, language) };
     }
   };
 
   // Save extracted rows in one bulk transaction. Returns the completed rows
-  // (with DB ids). No dedupe against what's already on file — every tender
+  // (with DB ids). No dedupe against what's already on file, every tender
   // found gets saved as its own row, duplicates included; clean-up is manual.
   const saveExtracted = async (raw: Partial<Tender>[]) => {
     const rows = raw.map((t) =>
@@ -897,7 +897,7 @@ function App() {
         results?: { id?: number; duplicate?: boolean }[];
         error?: string;
       };
-      if (!res.ok) throw new Error(data.error || `Bulk save failed (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       results.push(...(Array.isArray(data.results) ? data.results : []));
     }
     return { results };
@@ -905,9 +905,10 @@ function App() {
 
   // Parse an exported browser bookmarks file into a link queue. Appends onto
   // whatever's already queued (dedup'd) instead of replacing it, so a second
-  // file — or the same file re-exported with a few more bookmarks — can be
+  // file, or the same file re-exported with a few more bookmarks, can be
   // dropped in while a batch is already running.
   const [linkText, setLinkText] = useState("");
+  const [pasteNote, setPasteNote] = useState<{ kind: "dupe" | "partial" | "ok"; text: string } | null>(null);
   const [bmDrag, setBmDrag] = useState(false);
   const [bmReading, setBmReading] = useState(false);
   const [bmError, setBmError] = useState<{ title: string; hint?: string } | null>(null); // why the last file could not be imported
@@ -915,14 +916,14 @@ function App() {
   const [recentFiles, setRecentFiles] = useState<{ id: number; name: string; pinned?: boolean; createdAt: string; links: string[] }[]>([]);
   const togglePin = (f: { id: number; pinned?: boolean }) =>
     fetch(`/api/bookmark-files/${f.id}/pin`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pinned: !f.pinned }) })
-      .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${r.status}`); })
+      .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || problemText(r.status, undefined, language)); })
       .then(refreshRecentFiles)
-      .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
+      .catch((e) => setRecentError(friendlyError(e, language)));
   const removeRecent = (f: { id: number }) =>
     fetch(`/api/bookmark-files/${f.id}`, { method: "DELETE" })
-      .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${r.status}`); })
+      .then(async (r) => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error || problemText(r.status, undefined, language)); })
       .then(refreshRecentFiles)
-      .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
+      .catch((e) => setRecentError(friendlyError(e, language)));
   // A list is already loaded and another file arrives: ask whether to merge or switch to the new file.
   const [pendingAdd, setPendingAdd] = useState<{ name: string; links: string[] } | null>(null);
   const offerLinks = (name: string, links: string[]) => {
@@ -933,11 +934,11 @@ function App() {
     fetch(`/api/bookmark-files?country=${countryCode}`)
       .then(async (r) => {
         const d = (await r.json().catch(() => ({}))) as { files?: typeof recentFiles; error?: string };
-        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        if (!r.ok) throw new Error(problemText(r.status, d.error, language));
         setRecentError("");
         setRecentFiles(Array.isArray(d.files) ? d.files : []);
       })
-      .catch((e) => setRecentError(e instanceof Error ? e.message : "error"));
+      .catch((e) => setRecentError(friendlyError(e, language)));
   useEffect(() => { setRecentFiles([]); refreshRecentFiles(); }, [countryCode]);
 
   // Plain-language reason for a file that could not be imported (codes come from /api/extract-links).
@@ -954,7 +955,7 @@ function App() {
       case "corrupt": return { title: t("That file looks damaged and could not be opened.", "يبدو هذا الملف تالفاً ولا يمكن فتحه."), hint: t("Re-save or re-export it from the original program and try again.", "أعد حفظه أو تصديره من البرنامج الأصلي وحاول مجدداً.") };
       case "unsupported": return { title: t("That file type isn't supported.", "نوع هذا الملف غير مدعوم."), hint: kinds };
       case "too_large": return { title: t("That file is too large (over 20 MB).", "حجم الملف كبير جداً (أكثر من 20 ميغابايت)."), hint: t("Split it into smaller files, or paste the links instead.", "قسّمه إلى ملفات أصغر، أو الصق الروابط بدلاً من ذلك.") };
-      case "no_links": return { title: t("No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."), hint: t("Links must start with http:// or https:// — plain site names like example.com aren't picked up.", "يجب أن تبدأ الروابط بـ http:// أو https:// — أسماء المواقع المجردة مثل example.com لا تُقرأ.") };
+      case "no_links": return { title: t("No web links found in that file.", "لم يتم العثور على روابط في هذا الملف."), hint: t("Links must start with http:// or https://, plain site names like example.com aren't picked up.", "يجب أن تبدأ الروابط بـ http:// أو https://, أسماء المواقع المجردة مثل example.com لا تُقرأ.") };
       default: return { title: t("That file could not be imported.", "تعذر استيراد هذا الملف."), hint: t("Try again, or paste the links instead.", "حاول مجدداً أو الصق الروابط بدلاً من ذلك.") };
     }
   };
@@ -969,7 +970,7 @@ function App() {
     if (file.size === 0) { setBmError(fileProblem("empty")); return; }
     let found: string[];
     if (/\.html?$/i.test(file.name) || file.type === "text/html") {
-      // a browser bookmarks export — read right here
+      // a browser bookmarks export, read right here
       const doc = new DOMParser().parseFromString(await file.text(), "text/html");
       found = Array.from(
         new Set(
@@ -979,7 +980,7 @@ function App() {
         ),
       );
     } else {
-      // CSV, Excel, Word, PDF, text… — the server pulls the links out
+      // CSV, Excel, Word, PDF, text…, the server pulls the links out
       setBmReading(true);
       try {
         const body = new FormData();
@@ -987,7 +988,7 @@ function App() {
         const res = await fetch("/api/extract-links", { method: "POST", body });
         const d = (await res.json().catch(() => ({}))) as { links?: string[]; error?: string; code?: string };
         if (!res.ok) {
-          setBmError(d.code ? fileProblem(d.code) : { title: text(language, "Could not read that file.", "تعذرت قراءة هذا الملف."), hint: d.error || `HTTP ${res.status}` });
+          setBmError(d.code ? fileProblem(d.code) : { title: text(language, "Could not read that file.", "تعذرت قراءة هذا الملف."), hint: problemText(res.status, d.error, language) });
           return;
         }
         found = d.links ?? [];
@@ -1016,26 +1017,27 @@ function App() {
   // Append links to the queue (dedupe'd). Used by the bookmarks file,
   // the "Recent files" picker, the paste box and the single-link "Add to list".
   // `replace` swaps the whole list for these links (picking a recent file) instead of appending.
-  const addLinksToQueue = (found: string[], replace = false) => {
+  // Returns how many links were really added and how many were already in the list.
+  const addLinksToQueue = (found: string[], replace = false): { added: number; dupes: number } => {
     setUrlError("");
     setUrlNotice("");
     if (!found.length) {
       setUrlError(text(language, "No web links found.", "لم يتم العثور على روابط."));
-      return;
+      return { added: 0, dupes: 0 };
     }
     if (replace) {
-      if (queueRunning) { setUrlNotice(text(language, "Stop the current run before switching lists.", "أوقف التشغيل الحالي قبل تبديل القائمة.")); return; }
+      if (queueRunning) { setUrlNotice(text(language, "Stop the current run before switching lists.", "أوقف التشغيل الحالي قبل تبديل القائمة.")); return { added: 0, dupes: 0 }; }
       setQueue([]);
     }
     const existing = new Set((replace ? [] : queue).map((it) => it.url));
     const added = found.filter((u) => !existing.has(u));
     if (!added.length) {
       setUrlNotice(text(language, "Those links are already in the queue.", "هذه الروابط موجودة بالفعل في القائمة."));
-      return;
+      return { added: 0, dupes: found.length };
     }
     setQueue((q) => [...(replace ? [] : q), ...added.map((url) => ({ url, status: "pending" as const, found: 0 }))]);
     // new links arrive ticked, so the button's count simply grows.
-    // Look up which of these were already checked before (any earlier run —
+    // Look up which of these were already checked before (any earlier run -
     // this session or not), so the list shows it and "Start from here" has
     // something to go on. Best-effort: a failed lookup just leaves items
     // showing as never-checked, nothing breaks.
@@ -1052,9 +1054,10 @@ function App() {
         );
       })
       .catch(() => {});
+    return { added: added.length, dupes: found.length - added.length };
   };
 
-  // Check just this one link, whatever its state — the quick way to test a single portal.
+  // Check just this one link, whatever its state, the quick way to test a single portal.
   const runOnly = (idx: number) => {
     if (queueRunning) return;
     const next = queue.map((it, i) => (i === idx ? { ...it, status: "pending" as const, selected: true } : it));
@@ -1110,7 +1113,7 @@ function App() {
       }
       let next: QueueItem;
       let tendersSaved = 0;
-      // No dedupe against what's already on file — every tender this link
+      // No dedupe against what's already on file, every tender this link
       // yields gets saved as its own row.
       if (out.skipped) {
         noNew++;
@@ -1177,7 +1180,7 @@ function App() {
     setReport({ via: "batch", added: savedCount, checked: logEntries.length, noNew, failed, duplicates: dupCount, durationMs: totalMs, stopped, ids: savedIds, entries });
   };
 
-  // Full detail of the most recently finished batch — feeds the "Download log"
+  // Full detail of the most recently finished batch, feeds the "Download log"
   // button. Kept in memory only; nothing is written to disk automatically.
   const downloadRunLog = () => {
     if (!lastRun) return;
@@ -1224,7 +1227,7 @@ function App() {
     setQueue((q) => q.map((it, i) => (rows.includes(i) ? { ...it, selected: on } : it)));
   const [errTip, setErrTip] = useState<{ text: string; x: number; y: number } | null>(null);
 
-  // This queue runs in the browser tab, not on the server — a reload or closed
+  // This queue runs in the browser tab, not on the server, a reload or closed
   // tab genuinely stops it (unlike the scheduled scraper, which runs server-
   // side). Per-item saving above means you lose at most the one link that was
   // mid-flight, not the whole batch, but warn before it happens regardless.
@@ -1281,7 +1284,7 @@ function App() {
       tender.confidence,
       formatUploadDate(tender.uploadedAt),
     ]);
-    // Quote every cell; also neutralise spreadsheet formula injection — a scraped
+    // Quote every cell; also neutralise spreadsheet formula injection, a scraped
     // value starting with = + - @ would execute when the CSV is opened in Excel.
     const cell = (value: unknown) => {
       let s = String(value ?? "");
@@ -1363,7 +1366,7 @@ function App() {
       dirtyRef.current.delete(id); // edits made while this request is in flight re-mark it
       try {
         const res = await fetch("/api/tenders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(t) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw new Error(problemText(res.status, undefined, language));
       } catch (err) {
         console.error("Autosave failed:", err);
         dirtyRef.current.add(id); // retried on the next edit / publish
@@ -1386,6 +1389,7 @@ function App() {
     if (field === "adTypeId") patch.noticeType = adTypes.find((a) => a.id === v)?.name_ar ?? "";
     patchReview(id, patch as Partial<Tender>);
   };
+  const NO_PRICE = "999999999"; // stored when a tender is published without a price
   const [rvPage, setRvPage] = useState(0);
   const [rvDupOnly, setRvDupOnly] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -1397,6 +1401,7 @@ function App() {
     setTimeout(() => setRefreshing(false), Math.max(0, 600 - (Date.now() - started)));
   };
   const [rvSize, setRvSize] = useState(10);
+  const [rvSizeText, setRvSizeText] = useState("10"); // what is typed; rvSize is the last valid number
   const [publishingIds, setPublishingIds] = useState<Set<number>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   // Publish one tender. Returns an error message, or "" on success.
@@ -1406,14 +1411,14 @@ function App() {
     setPublishingIds((s) => new Set(s).add(id));
     try {
       dirtyRef.current.delete(id);
-      const approved: Tender = { ...t, reviewState: "Approved" };
+      const approved: Tender = { ...t, reviewState: "Approved", tenderPrice: t.tenderPrice.trim() ? t.tenderPrice : NO_PRICE };
       const res = await fetch("/api/tenders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(approved) });
-      if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error || problemText(res.status, undefined, language));
       await fetch("/api/approve-tender", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...approved, approvedAt: new Date().toISOString() }) }).catch(() => undefined);
       setTenders((cur) => cur.map((x) => (x.id === id ? approved : x)));
       return "";
     } catch (err) {
-      return err instanceof Error ? err.message : "unknown error";
+      return friendlyError(err, language);
     } finally {
       setPublishingIds((s) => { const n = new Set(s); n.delete(id); return n; });
     }
@@ -1453,7 +1458,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
     }
     try {
       const res = await fetch("/api/tenders/bulk-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, undefined, language));
       ids.forEach((id) => dirtyRef.current.delete(id));
       setSelectedIds((s) => { const n = new Set(s); ids.forEach((id) => n.delete(id)); return n; });
       await refreshTenders();
@@ -1495,7 +1500,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || `Save failed (HTTP ${res.status})`);
+        throw new Error(problemText(res.status, body.error, language));
       }
       await fetch("/api/approve-tender", {
         method: "POST",
@@ -1523,7 +1528,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
       }
     } catch (err) {
       console.error("Approval failed:", err);
-      const detail = err instanceof Error ? err.message : "unknown error";
+      const detail = friendlyError(err, language);
       void askAlert(
         `${text(language, "Could not publish this tender", "تعذر نشر هذا العطاء")}: ${detail}`,
       );
@@ -1551,13 +1556,13 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
           body: JSON.stringify({ text: src, to: "ar" }),
         });
         const body = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
-        if (!res.ok || !body.text) throw new Error(body.error || `HTTP ${res.status}`);
+        if (!res.ok || !body.text) throw new Error(problemText(res.status, body.error, language));
         updateTender(selected.id, field as string, body.text);
       }
     } catch (err) {
       void askAlert(
         `${text(language, "Translation failed", "فشلت الترجمة")}: ${
-          err instanceof Error ? err.message : "unknown error"
+          friendlyError(err, language)
         }`,
       );
     } finally {
@@ -1585,12 +1590,12 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
         body.append("country", selected.country || countryCode);
         const res = await fetch("/api/upload-attachment", { method: "POST", body });
         const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
-        if (!res.ok || !data.url) throw new Error(data.error || `HTTP ${res.status}`);
+        if (!res.ok || !data.url) throw new Error(problemText(res.status, data.error, language));
         urls.push(data.url);
       }
       updateTender(selected.id, "attachmentUrls", [...(selected.attachmentUrls ?? []), ...urls]);
     } catch (err) {
-      setAttachError(err instanceof Error ? err.message : text(language, "Upload failed", "فشل الرفع"));
+      setAttachError(friendlyError(err, language, "Upload failed", "فشل الرفع"));
     } finally {
       setAttachBusy(false);
     }
@@ -1749,7 +1754,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                           {selected.entityId && selected.entityLiveId ? (
                             <><CheckCircle2 size={12} /> {text(language, `Matched to TenderJo publisher #${selected.entityLiveId}`, `مطابقة لجهة تندرجو رقم ${selected.entityLiveId}`)}</>
                           ) : (
-                            <><AlertCircle size={12} /> {text(language, "Not matched to the TenderJo list — pick one above, or it is saved as pending", "غير مطابقة لقائمة تندرجو — اختر جهة من الأعلى وإلا ستُحفظ كمعلّقة")}</>
+                            <><AlertCircle size={12} /> {text(language, "Not matched to the TenderJo list, pick one above, or it is saved as pending", "غير مطابقة لقائمة تندرجو، اختر جهة من الأعلى وإلا ستُحفظ كمعلّقة")}</>
                           )}
                         </div>
                       )}
@@ -1760,10 +1765,10 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                         {!selected.adTypeId && <span className="field-warn-badge"><AlertCircle size={11} /> {text(language, "Required", "مطلوب")}</span>}
                       </label>
                       <Select data-field="adTypeId" value={selected.adTypeId ? String(selected.adTypeId) : "0"} onChange={(e) => updateTender(selected.id, "adTypeId", e.target.value)}>
-                        <option value="0">{text(language, "— Pick a notice type —", "— اختر نوع العطاء —")}</option>
+                        <option value="0">{text(language, "Pick a notice type", "اختر نوع العطاء")}</option>
                         {adTypes.map((n) => (
                           <option key={n.id} value={String(n.id)}>
-                            {language === "ar" ? `${n.name_ar} — ${n.name_en}` : `${n.name_en} — ${n.name_ar}`}
+                            {language === "ar" ? `${n.name_ar}, ${n.name_en}` : `${n.name_en}, ${n.name_ar}`}
                           </option>
                         ))}
                       </Select>
@@ -1773,7 +1778,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                       <Select value={selected.tenderStatus} onChange={(e) => updateTender(selected.id, "tenderStatus", e.target.value)}>
                         {TENDER_STATUSES.map((s) => (
                           <option key={s.value} value={s.value}>
-                            {language === "ar" ? `${s.ar} — ${s.en}` : `${s.en} — ${s.ar}`}
+                            {language === "ar" ? `${s.ar}, ${s.en}` : `${s.en}, ${s.ar}`}
                           </option>
                         ))}
                       </Select>
@@ -1821,7 +1826,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                     <div className="edit-field edit-field-wide">
                       <label>{text(language, "Notes", "ملاحظات")}</label>
                       <textarea
-                        placeholder={text(language, "Internal notes — status, follow-ups, anything worth flagging for the next person reviewing this tender.", "ملاحظات داخلية — الحالة، المتابعات، أي شيء يستحق الإشارة إليه للمراجع التالي.")}
+                        placeholder={text(language, "Internal notes, status, follow-ups, anything worth flagging for the next person reviewing this tender.", "ملاحظات داخلية، الحالة، المتابعات، أي شيء يستحق الإشارة إليه للمراجع التالي.")}
                         value={selected.notes ?? ""}
                         onChange={(e) => updateTender(selected.id, "notes", e.target.value)}
                       />
@@ -1832,10 +1837,10 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
           ) : (
             <div className="tx-col">
               <div className="modal-fields">
-                    <Field label="tender_id" value={selected.id ? `#${selected.id}` : "—"} />
-                    <Field label="tender_number" value={selected.tenderNumber || "—"} />
-                    <Field wide label="tndr_name_en" value={selected.tndrNameEn || "—"} />
-                    <Field wide label="tndr_name_ar" value={selected.tndrNameAr || "—"} />
+                    <Field label="tender_id" value={selected.id ? `#${selected.id}` : "-"} />
+                    <Field label="tender_number" value={selected.tenderNumber || "-"} />
+                    <Field wide label="tndr_name_en" value={selected.tndrNameEn || "-"} />
+                    <Field wide label="tndr_name_ar" value={selected.tndrNameAr || "-"} />
                     {(() => {
                       const entityMissing = !selected.entityName?.trim();
                       return (
@@ -1851,26 +1856,26 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                               </>
                             )}
                           </span>
-                          <strong style={{ color: entityMissing ? "#c0723a" : undefined }}>{entityMissing ? "—" : selected.entityName}</strong>
+                          <strong style={{ color: entityMissing ? "#c0723a" : undefined }}>{entityMissing ? "-" : selected.entityName}</strong>
                         </div>
                       );
                     })()}
                     <Field label="tender_status" value={tenderStatusText(language, selected.tenderStatus)} />
                     <Field label="notice_type" value={noticeTypeText(language, selected.noticeType, selected.adTypeId)} />
-                    <Field label="publish_date" value={selected.publishDate || "—"} />
-                    <Field label="deadline" value={selected.deadline || "—"} />
-                    <Field label="tender_price" value={selected.tenderPrice || "—"} />
+                    <Field label="publish_date" value={selected.publishDate || "-"} />
+                    <Field label="deadline" value={selected.deadline || "-"} />
+                    <Field label="tender_price" value={selected.tenderPrice || "-"} />
                     <Field
                       wide
                       label="category_id"
                       value={
                         selected.categoryIds.length
                           ? selected.categoryIds.map((c) => `${c} · ${getCategoryLabel(c, language)}`).join("\n")
-                          : "—"
+                          : "-"
                       }
                     />
-                    <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "—"} />
-                    {selected.sourceUrl && (
+                    <Field label="source" value={selected.sourceName || sourceLabel(selected.sourceId) || "-"} />
+                    {selected.sourceUrl && /^https?:\/\//i.test(selected.sourceUrl) && (
                       <div className="detail-wide">
                         <span>{columnLabel("source_url")}</span>
                         <strong>
@@ -1880,14 +1885,14 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                         </strong>
                       </div>
                     )}
-                    <Field label="country" value={selected.country || "—"} />
+                    <Field label="country" value={selected.country || "-"} />
                     <Field label="review_state" value={reviewStateText(language, selected.reviewState)} />
-                    <Field label="bid_bond" value={selected.bidBond || "—"} />
-                    <Field wide label="qualifications" value={selected.qualifications || "—"} />
-                    <Field wide label="submission_location" value={selected.submissionLocation || "—"} />
-                    <Field wide label="description_en" value={selected.descriptionEn || "—"} />
-                    <Field wide label="description_ar" value={selected.descriptionAr || "—"} />
-                    <Field wide label="notes" value={selected.notes || "—"} />
+                    <Field label="bid_bond" value={selected.bidBond || "-"} />
+                    <Field wide label="qualifications" value={selected.qualifications || "-"} />
+                    <Field wide label="submission_location" value={selected.submissionLocation || "-"} />
+                    <Field wide label="description_en" value={selected.descriptionEn || "-"} />
+                    <Field wide label="description_ar" value={selected.descriptionAr || "-"} />
+                    <Field wide label="notes" value={selected.notes || "-"} />
                     <Field label="uploaded_at" value={formatUploadDate(selected.uploadedAt)} />
               </div>
             </div>
@@ -2031,7 +2036,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
             onError={(e) => { e.currentTarget.style.display = "none"; }}
           />
           <strong>{brandName}</strong>
-          <span className="beta-badge" title={text(language, "Pre-launch build — expect rough edges", "نسخة ما قبل الإطلاق — قد تظهر بعض المشاكل")}>
+          <span className="beta-badge" title={text(language, "Pre-launch build, expect rough edges", "نسخة ما قبل الإطلاق، قد تظهر بعض المشاكل")}>
             {text(language, "BETA", "تجريبي")} <span className="beta-version">v{pkg.version}</span>
           </span>
         </div>
@@ -2068,7 +2073,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
             <CheckCircle2 size={15} /> {text(language, "Approved", "معتمد")}
             {approvedCount > 0 && <span className="nav-badge">{approvedCount}</span>}
           </button>
-          {/* Scheduled tab hidden for now — backend/watchlists still run, just no nav entry. */}
+          {/* Scheduled tab hidden for now, backend/watchlists still run, just no nav entry. */}
         </nav>
         <div className="topbar-center">
           <CountryPicker
@@ -2147,8 +2152,8 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                   <p>
                     {text(
                       language,
-                      "Add links, pick dates, press Check — everything found goes to the Review tab.",
-                      "أضف الروابط، اختر التواريخ، ثم اضغط فحص — كل ما يُعثر عليه ينتقل إلى تبويب المراجعة.",
+                      "Add links, pick dates, press Check, everything found goes to the Review tab.",
+                      "أضف الروابط، اختر التواريخ، ثم اضغط فحص، كل ما يُعثر عليه ينتقل إلى تبويب المراجعة.",
                     )}
                   </p>
                 </div>
@@ -2183,7 +2188,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                     {bmReading ? <Loader size={26} className="spin" /> : <FileText size={26} />}
                     <span className="bm-drop-text">
                       <strong>{bmReading ? text(language, "Reading the file…", "جارٍ قراءة الملف…") : text(language, "Load a file with your links", "حمّل ملفاً يحتوي روابطك")}</strong>
-                      <small>{text(language, "Bookmarks .html, CSV, Excel, Word, PDF or text — drop it here, or click to choose", "إشارات مرجعية .html أو CSV أو Excel أو Word أو PDF أو نص — أفلته هنا أو انقر للاختيار")}</small>
+                      <small>{text(language, "Bookmarks .html, CSV, Excel, Word, PDF or text, drop it here, or click to choose", "إشارات مرجعية .html أو CSV أو Excel أو Word أو PDF أو نص، أفلته هنا أو انقر للاختيار")}</small>
                     </span>
                   </label>
                   {bmError && (
@@ -2196,6 +2201,48 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                       <button type="button" onClick={() => setBmError(null)} aria-label={text(language, "Dismiss", "إغلاق")}><X size={14} /></button>
                     </div>
                   )}
+                  <div className="bm-paste-wrap">
+                  <div className="bm-paste">
+                    <textarea
+                      dir="ltr"
+                      rows={2}
+                      placeholder={text(language, "Paste one or many links (new line, space or comma separated)", "الصق رابطاً أو عدة روابط (سطر جديد أو مسافة أو فاصلة)")}
+                      value={linkText}
+                      onChange={(e) => { setLinkText(e.target.value); setPasteNote(null); }}
+                    />
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={!extractLinks(linkText).length}
+                      onClick={() => {
+                        const links = extractLinks(linkText);
+                        const { added, dupes } = addLinksToQueue(links);
+                        if (!added && dupes) {
+                          // keep the text in the box so it is clear which link(s) were refused
+                          setPasteNote({
+                            kind: "dupe",
+                            text: links.length === 1
+                              ? text(language, "This link is already in your list. It was not added again.", "هذا الرابط موجود بالفعل في قائمتك ولم تتم إضافته مرة أخرى.")
+                              : text(language, `All ${links.length} links are already in your list. Nothing was added.`, `كل الروابط (${links.length}) موجودة بالفعل في قائمتك. لم تتم إضافة أي شيء.`),
+                          });
+                          return;
+                        }
+                        setLinkText("");
+                        setPasteNote(dupes ? {
+                          kind: "partial",
+                          text: text(language, `Added ${added} new link${added === 1 ? "" : "s"}. ${dupes} ${dupes === 1 ? "was" : "were"} already in your list and skipped.`, `تمت إضافة ${added} رابط جديد. ${dupes} كانت موجودة بالفعل وتم تخطيها.`),
+                        } : null);
+                      }}
+                    >
+                      {text(language, "Add to list", "إضافة إلى القائمة")}
+                    </button>
+                  </div>
+                  {pasteNote && (
+                    <p className={`bm-paste-note ${pasteNote.kind}`} role="status">
+                      <AlertCircle size={15} /> {pasteNote.text}
+                    </p>
+                  )}
+                  </div>
                   <div className="bm-filerow">
                     <span className="bm-recent-label"><History size={13} /> {text(language, "Recent files", "الملفات الأخيرة")}</span>
                     {recentError ? (
@@ -2204,7 +2251,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                         <button type="button" className="bm-log-link" onClick={refreshRecentFiles}>{text(language, "Retry", "إعادة")}</button>
                       </span>
                     ) : recentFiles.length === 0 ? (
-                      <span className="bm-recent-empty">{text(language, "none yet — files you load are kept here for everyone", "لا يوجد بعد — الملفات التي تحمّلها تُحفظ هنا للجميع")}</span>
+                      <span className="bm-recent-empty">{text(language, "none yet, files you load are kept here for everyone", "لا يوجد بعد، الملفات التي تحمّلها تُحفظ هنا للجميع")}</span>
                     ) : (
                       <div className="bm-recent-list">
                         {recentFiles.map((f) => (
@@ -2212,7 +2259,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                             <button
                               type="button"
                               className="bm-file"
-                              title={`${f.name} — ${f.links.length} ${text(language, "links", "روابط")} — ${text(language, "click to switch the list to this file", "انقر لتبديل القائمة إلى هذا الملف")}`}
+                              title={`${f.name}, ${f.links.length} ${text(language, "links", "روابط")}, ${text(language, "click to switch the list to this file", "انقر لتبديل القائمة إلى هذا الملف")}`}
                               onClick={() => offerLinks(f.name, f.links)}
                             >
                               <FileText size={16} />
@@ -2226,7 +2273,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                               className="bm-pin"
                               disabled={!canWrite}
                               aria-pressed={!!f.pinned}
-                              title={f.pinned ? text(language, "Unpin — it can be pushed out by newer files", "إلغاء التثبيت — قد تحل محله ملفات أحدث") : text(language, "Pin — keep this file here", "تثبيت — إبقاء هذا الملف هنا")}
+                              title={f.pinned ? text(language, "Unpin, it can be pushed out by newer files", "إلغاء التثبيت، قد تحل محله ملفات أحدث") : text(language, "Pin, keep this file here", "تثبيت، إبقاء هذا الملف هنا")}
                               onClick={() => togglePin(f)}
                             >
                               <Pin size={13} />
@@ -2245,31 +2292,11 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                       </div>
                     )}
                   </div>
-                  <details className="bm-pastebox">
-                    <summary>{text(language, "Or paste links instead", "أو الصق الروابط بدلاً من ذلك")}</summary>
-                  <div className="bm-paste">
-                    <textarea
-                      dir="ltr"
-                      rows={2}
-                      placeholder={text(language, "Paste one or many links (new line, space or comma separated)", "الصق رابطاً أو عدة روابط (سطر جديد أو مسافة أو فاصلة)")}
-                      value={linkText}
-                      onChange={(e) => setLinkText(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="primary-button"
-                      disabled={!extractLinks(linkText).length}
-                      onClick={() => { addLinksToQueue(extractLinks(linkText)); setLinkText(""); }}
-                    >
-                      {text(language, "Add to list", "إضافة إلى القائمة")}
-                    </button>
-                  </div>
-                  </details>
                   </div>
                   <div className={`bm-dates${sinceDate || untilDate ? " on" : ""}`}>
                     <div className="bm-dates-head">
                       <CalendarDays size={15} />
-                      <strong>{text(language, "Which dates?", "أي تواريخ؟")}</strong>
+                      <strong>{text(language, "From which day until now?", "من أي يوم حتى الآن؟")}</strong>
                       <small>{text(language, "optional", "اختياري")}</small>
                     </div>
                     <DatePicker
@@ -2277,13 +2304,14 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                       className="bm-day"
                       value={sinceDate}
                       max={dayISO(0)}
-                      placeholder={text(language, "Pick a day", "اختر يوماً")}
+                      placeholder={text(language, "Pick the start day", "اختر يوم البداية")}
+                      format={(d) => text(language, `From ${d} until now`, `من ${d} حتى الآن`)}
                       onChange={(d) => { setSinceDate(d); setUntilDate(""); }}
                     />
                     <p className="bm-dates-hint">
                       {sinceDate
                         ? text(language, "Only tenders published from this day until today are kept.", "يُحتفظ فقط بالعطاءات المنشورة من هذا اليوم حتى اليوم.")
-                        : text(language, "No date filter — every tender found is kept.", "بلا تصفية بالتاريخ — يُحتفظ بكل عطاء يتم العثور عليه.")}
+                        : text(language, "No date filter, every tender found is kept.", "بلا تصفية بالتاريخ، يُحتفظ بكل عطاء يتم العثور عليه.")}
                     </p>
                   </div>
                   </div>
@@ -2296,7 +2324,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                         region: countryCode,
                         chosen: (id) => setUrlSourcePick(id ? String(id) : ""),
                       })}
-                      <small className="step-hint">{text(language, "Optional — no “Search Engine” source exists for this country. You can set the source later in Review.", "اختياري — لا يوجد مصدر «محركات البحث» لهذه الدولة. يمكنك تحديد المصدر لاحقاً في المراجعة.")}</small>
+                      <small className="step-hint">{text(language, "Optional, no “Search Engine” source exists for this country. You can set the source later in Review.", "اختياري، لا يوجد مصدر «محركات البحث» لهذه الدولة. يمكنك تحديد المصدر لاحقاً في المراجعة.")}</small>
                     </div>
                   )}
                 </div>
@@ -2351,7 +2379,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                             <button
                               className="primary-button"
                               disabled={!tickedIdx.length || !canWrite}
-                              title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
+                              title={!canWrite ? text(language, "Read-only access, ask an admin for editor access", "وصول للقراءة فقط، اطلب صلاحية محرر من المسؤول") : undefined}
                               onClick={() => runQueue()}
                             >
                               <Globe2 size={15} />
@@ -2361,7 +2389,11 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                             </button>
                           )}
                           <span className="bm-hint">
-                            {text(language, "Only ticked links are checked. Press ▶ on a row to test just that one.", "تُفحص الروابط المحددة فقط. اضغط ▶ في الصف لاختبار رابط واحد.")}
+                            <AlertCircle size={18} />
+                            <span>
+                              <b>{text(language, "Only ticked links are checked.", "تُفحص الروابط المحددة فقط.")}</b>
+                              {" "}{text(language, "Press ▶ on a row to test just that one.", "اضغط ▶ في الصف لاختبار رابط واحد.")}
+                            </span>
                           </span>
                           {!queueRunning && (
                             <button className="url-since-clear" onClick={() => setQueue([])}>
@@ -2462,7 +2494,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                                   target="_blank"
                                   rel="noreferrer"
                                   onClick={(e) => e.stopPropagation()}
-                                  title={[reason, it.lastSeenAt && `${text(language, "Last checked", "آخر فحص")}: ${new Date(it.lastSeenAt).toLocaleString()}`, it.url].filter(Boolean).join(" — ")}
+                                  title={[reason, it.lastSeenAt && `${text(language, "Last checked", "آخر فحص")}: ${new Date(it.lastSeenAt).toLocaleString()}`, it.url].filter(Boolean).join(", ")}
                                 >
                                   <b>{host}</b><span>{rest}</span>
                                 </a>
@@ -2605,7 +2637,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                             ) : (
                               <div className="viewer-unsupported">
                                 <FileText size={30} />
-                                <span>{text(language, "No inline preview for this file type — it will still be read when you extract.", "لا تتوفر معاينة لهذا النوع من الملفات — سيتم قراءته عند الاستخراج.")}</span>
+                                <span>{text(language, "No inline preview for this file type, it will still be read when you extract.", "لا تتوفر معاينة لهذا النوع من الملفات، سيتم قراءته عند الاستخراج.")}</span>
                               </div>
                             )}
                           </div>
@@ -2677,7 +2709,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                       <button
                         className="primary-button"
                         disabled={!files.length || !sourceId || (progress > 0 && progress < 100) || !canWrite}
-                        title={!canWrite ? text(language, "Read-only access — ask an admin for editor access", "وصول للقراءة فقط — اطلب صلاحية محرر من المسؤول") : undefined}
+                        title={!canWrite ? text(language, "Read-only access, ask an admin for editor access", "وصول للقراءة فقط، اطلب صلاحية محرر من المسؤول") : undefined}
                         onClick={processFiles}
                       >
                         {progress > 0 && progress < 100
@@ -2734,13 +2766,22 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                       </>
                     );
                   })()}
-                  <button type="button" className={`rv-icon${refreshing ? " busy" : ""}`} disabled={refreshing} onClick={reloadList} title={text(language, "Reload the list from the server — shows tenders added by other users or scheduled runs. Edits already typed are kept.", "إعادة تحميل القائمة من الخادم — تظهر العطاءات التي أضافها مستخدمون آخرون أو التشغيلات المجدولة. تعديلاتك المكتوبة تبقى.")}><RefreshCw size={16} className={refreshing ? "spin" : undefined} /></button>
+                  <button type="button" className={`rv-icon${refreshing ? " busy" : ""}`} disabled={refreshing} onClick={reloadList} title={text(language, "Reload the list from the server, shows tenders added by other users or scheduled runs. Edits already typed are kept.", "إعادة تحميل القائمة من الخادم، تظهر العطاءات التي أضافها مستخدمون آخرون أو التشغيلات المجدولة. تعديلاتك المكتوبة تبقى.")}><RefreshCw size={16} className={refreshing ? "spin" : undefined} /></button>
                   <span className="rv-spacer" />
                   <label className="rv-size" title={text(language, "Tenders per page", "عدد العطاءات في الصفحة")}>
                     <List size={14} />
-                    <Select value={rvSize} onChange={(e) => { setRvSize(Number(e.target.value)); setRvPage(0); }}>
-                      {[10, 25, 50].map((n) => <option key={n} value={n}>{n}</option>)}
-                    </Select>
+<input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={rvSizeText}
+                      onChange={(e) => {
+                        setRvSizeText(e.target.value);
+                        const n = parseInt(e.target.value, 10);
+                        if (n >= 1) { setRvSize(Math.min(1000, n)); setRvPage(0); }
+                      }}
+                      onBlur={() => setRvSizeText(String(rvSize))}
+                    />
                   </label>
                   <button className="export-button" onClick={exportCsv}><Download size={14} /> {text(language, "Export CSV", "تصدير CSV")}</button>
                 </div>
@@ -2749,7 +2790,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
               {(() => {
                 const advanced =
                   (sourceFilter ? 1 : 0) + (entityFilter.trim() ? 1 : 0) + (noticeFilter ? 1 : 0) + (statusFilter ? 1 : 0) +
-                  (categoryFilter !== "All" ? 1 : 0) + (pubFrom || pubTo ? 1 : 0) + (addedFrom || addedTo ? 1 : 0);
+                  (categoryFilter !== "All" ? 1 : 0) + (pubFrom || pubTo ? 1 : 0) + (addedFrom || addedTo ? 1 : 0) + (deadFrom || deadTo ? 1 : 0);
                 const todayOn = addedFrom === dayISO(0) && addedTo === dayISO(0);
                 const chips: { key: string; label: string; clear: () => void }[] = [];
                 if (query.trim()) chips.push({ key: "q", label: `“${query.trim()}”`, clear: () => setQuery("") });
@@ -2806,13 +2847,9 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                           <Copy size={13} /> {text(language, "Duplicates", "المكررة")}{dupIds.size > 0 && ` (${dupIds.size})`}
                         </button>
                       )}
-                      <button className={`qchip${completeness === "missing" ? " on" : ""}`} onClick={() => setCompleteness(completeness === "missing" ? "all" : "missing")}>
-                        <AlertCircle size={13} /> {text(language, "Missing fields", "حقول ناقصة")}
-                      </button>
                       <button className={`qchip${completeness === "ready" ? " on" : ""}`} onClick={() => setCompleteness(completeness === "ready" ? "all" : "ready")}>
                         <CheckCircle2 size={13} /> {text(language, "Ready to publish", "جاهز للنشر")}
                       </button>
-                      <DateRangePicker language={language} icon={<CalendarDays size={14} />} label={text(language, "Deadline", "الإغلاق")} from={deadFrom} to={deadTo} onChange={(f, t) => { setDeadFrom(f); setDeadTo(t); }} />
                     </div>
                     {showFilter && (
                       <div className="filter-menu">
@@ -2849,6 +2886,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                           </Select>
                         </label>
                         <div className="filter-dates">
+                          <DateRangePicker language={language} icon={<CalendarDays size={14} />} label={text(language, "Deadline", "الإغلاق")} from={deadFrom} to={deadTo} onChange={(f, t) => { setDeadFrom(f); setDeadTo(t); }} />
                           <DateRangePicker language={language} icon={<CalendarDays size={14} />} label={text(language, "Published", "النشر")} from={pubFrom} to={pubTo} onChange={(f, t) => { setPubFrom(f); setPubTo(t); }} />
                           <DateRangePicker language={language} icon={<CalendarPlus size={14} />} label={text(language, "Added to system", "الإضافة للنظام")} from={addedFrom} to={addedTo} onChange={(f, t) => { setAddedFrom(f); setAddedTo(t); }} />
                         </div>
@@ -2943,7 +2981,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
           )}
         </main>
       </div>
-      {/* Processing Overlay — image upload (has %) or URL extraction (indeterminate) */}
+      {/* Processing Overlay, image upload (has %) or URL extraction (indeterminate) */}
       {progress > 0 && progress < 100 && (
         <div className="processing-overlay">
           <div className="processing-spinner">
@@ -2957,7 +2995,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
         </div>
       )}
 
-      {/* Image / PDF preview — the old document viewer, now opened on demand from a row. */}
+      {/* Image / PDF preview, the old document viewer, now opened on demand from a row. */}
       {previewTender && (() => {
         const pt = previewTender;
         const viewItems = buildViewItems(pt);
@@ -2976,7 +3014,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                         <Download size={13} /> {text(language, "Open document", "فتح المستند")}
                       </a>
                     )}
-                    {pt.sourceUrl && (
+                    {pt.sourceUrl && /^https?:\/\//i.test(pt.sourceUrl) && (
                       <a href={pt.sourceUrl} target="_blank" rel="noreferrer" className="viewer-quicklink" title={text(language, "Open the source page", "فتح صفحة المصدر")}>
                         <Globe2 size={13} /> {text(language, "Source page", "صفحة المصدر")}
                       </a>
@@ -3024,7 +3062,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                   ) : (
                     <div className="viewer-unsupported">
                       <FileText size={30} />
-                      <span>{text(language, "No inline preview for this file — open it above.", "لا تتوفر معاينة لهذا الملف — افتحه من الأعلى.")}</span>
+                      <span>{text(language, "No inline preview for this file, open it above.", "لا تتوفر معاينة لهذا الملف، افتحه من الأعلى.")}</span>
                     </div>
                   )}
                 </div>
@@ -3122,7 +3160,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                 >
                   {text(language, "Go back & edit", "العودة والتعديل")}
                 </button>
-                {/* IDs and real dates are required by the TenderJo handoff — no "publish anyway" while one is missing. */}
+                {/* IDs and real dates are required by the TenderJo handoff, no "publish anyway" while one is missing. */}
                 {!missing.some((f) => HARD_FIELDS.has(String(f.key))) && (
                   <button
                     className="summary-dismiss"
@@ -3211,4 +3249,5 @@ function Root() {
   return checked ? <App /> : null;
 }
 
+installTooltips();
 createRoot(document.getElementById("root")!).render(<><Root /><DialogHost /></>);

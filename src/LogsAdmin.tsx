@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Download, FileText } from "lucide-react";
-import { text } from "./lib";
+import { text, problemText } from "./lib";
 
 type LogFile = { name: string; bytes: number; modified: string };
 
@@ -12,15 +12,15 @@ export function LogsAdmin({ language }: { language: "en" | "ar" }) {
 
   useEffect(() => {
     fetch("/api/run-logs")
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(problemText(r.status, undefined, language)))))
       .then((d: { logs: LogFile[]; retentionDays: number }) => { setLogs(d.logs); setRetention(d.retentionDays); })
       .catch((e) => setError(e.message));
   }, []);
 
-  // The app authenticates fetch() with a bearer token, so a plain <a href> can't download — go through a blob.
+  // The app authenticates fetch() with a bearer token, so a plain <a href> can't download, go through a blob.
   const download = async (name: string) => {
     const res = await fetch(`/api/run-logs/${encodeURIComponent(name)}`);
-    if (!res.ok) return setError(`HTTP ${res.status}`);
+    if (!res.ok) return setError(problemText(res.status, undefined, language));
     const a = document.createElement("a");
     a.href = URL.createObjectURL(await res.blob());
     a.download = name;

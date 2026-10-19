@@ -5,7 +5,7 @@
 //
 // Normally NOT needed: the first API boot loads them automatically. Run it after
 // refreshing shared/reference/*.json (npm run db:convert-live <new dump>).
-// Idempotent upsert by live id — tenders and pending (hand-added) rows are kept.
+// Idempotent upsert by live id, tenders and pending (hand-added) rows are kept.
 
 import 'dotenv/config';
 import { getPool } from '../../server/lib/db.mjs';

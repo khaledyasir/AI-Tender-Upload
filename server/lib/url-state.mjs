@@ -1,4 +1,4 @@
-// Persistent "have we seen this page before, and did it change" fingerprint —
+// Persistent "have we seen this page before, and did it change" fingerprint -
 // shared by the scheduled scraper AND the manual URL tab / bookmark queue, so
 // re-uploading the same bookmarks file (or re-running the same link) skips
 // pages that haven't changed since last time instead of re-spending a Claude
@@ -29,7 +29,7 @@ export async function saveUrlState(pool, url, contentHash, status) {
       WHEN NOT MATCHED THEN INSERT (url_hash, url, content_hash, last_status) VALUES (@h, @u, @c, @s);`);
 }
 
-// Batch lookup — used when a bookmarks file is (re-)loaded, so the queue can
+// Batch lookup, used when a bookmarks file is (re-)loaded, so the queue can
 // show "checked 3 days ago" per link and let the user pick a starting point
 // instead of re-checking links they know are already done.
 export async function getUrlStates(pool, urls) {

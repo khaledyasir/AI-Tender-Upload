@@ -1,5 +1,7 @@
+import categoryRows from "../shared/category-tree.json" with { type: "json" };
+
 /* Types, reference data and pure helpers shared across the UI.
-   No React, no component state — safe to import anywhere. */
+   No React, no component state, safe to import anywhere. */
 
 /** Two-letter avatar text: first letters of the first two words of the name (or its first two characters). */
 export const initials = (name: string) => {
@@ -42,7 +44,7 @@ export type Tender = {
   attachment?: string;
   imageUrl?: string;
   attachmentUrls?: string[]; // spec-doc links when the tender came from a URL
-  notes?: string; // free-text internal note — single shared field until per-employee accounts exist
+  notes?: string; // free-text internal note, single shared field until per-employee accounts exist
   sourceUrl?: string; // the portal page it was extracted from
   openingDate?: string;
   confidence: number;
@@ -59,17 +61,17 @@ export type QueueItem = {
   status: "pending" | "running" | "done" | "skipped" | "failed";
   found: number;
   note?: string;
-  lastSeenAt?: string; // when this exact URL was last checked, any previous run — lets the user pick a starting point
+  lastSeenAt?: string; // when this exact URL was last checked, any previous run, lets the user pick a starting point
   lastStatus?: string;
   durationMs?: number; // how long this link took to check, this run
-  selected?: boolean; // ticked in the list (undefined = ticked) — only ticked links are run / re-run
+  selected?: boolean; // ticked in the list (undefined = ticked), only ticked links are run / re-run
 };
 
 export type SourceRow = { id: number; name_en: string; name_ar: string; region: string; live_id?: number };
 export type EntityRow = { id: number; name_en: string; name_ar: string; region: string; live_id?: number };
 export type AdType = { id: number; name_en: string; name_ar: string };
 
-/* ── Tender status (data attribute) — separate from the review workflow ──── */
+/* ── Tender status (data attribute), separate from the review workflow ──── */
 export const TENDER_STATUSES: { value: TenderStatus; en: string; ar: string }[] = [
   { value: "New", en: "New", ar: "جديد" },
   { value: "Retendering", en: "Retendering", ar: "إعادة طرح" },
@@ -125,12 +127,12 @@ export const reviewStateText = (language: "en" | "ar", state: ReviewState) =>
 
 export const tenderStatusText = (language: "en" | "ar", value: string) => {
   const found = TENDER_STATUSES.find((s) => s.value === value);
-  return found ? text(language, found.en, found.ar) : value || "—";
+  return found ? text(language, found.en, found.ar) : value || "-";
 };
 
 export const noticeTypeText = (language: "en" | "ar", ar: string, adTypeId = 0) => {
   const found = AD_TYPES.find((n) => (adTypeId ? n.id === adTypeId : n.name_ar === ar));
-  if (!found) return ar || "—";
+  if (!found) return ar || "-";
   return language === "ar" ? found.name_ar : found.name_en;
 };
 
@@ -227,9 +229,14 @@ export const emptyTender: Tender = {
 };
 
 // categoryIds is the source of truth (1..10, unique); categoryId mirrors its first entry.
+// The "Miscellaneous" sector (id 22) and everything under it is not a real answer: it is never kept,
+// so a tender that only got a miscellaneous category shows "category" as a missing field.
+const MISC_IDS = new Set<number>((categoryRows as { id: number; parentId: number }[]).filter((r) => r.id === 22 || r.parentId === 22).map((r) => r.id));
+export const isMiscCategory = (id: number) => MISC_IDS.has(id);
+
 const completeCategories = (t: Partial<Tender>) => {
   const raw = Array.isArray(t.categoryIds) ? t.categoryIds : t.categoryId ? [t.categoryId] : [];
-  const categoryIds = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 10);
+  const categoryIds = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0 && !MISC_IDS.has(n)))].slice(0, 10);
   return { categoryIds, categoryId: categoryIds[0] || 0 };
 };
 
@@ -249,13 +256,13 @@ export const completeTender = (tender: Partial<Tender>): Tender => ({
   entityName: tender.entityName || "",
   sourceId: Number(tender.sourceId) || 0,
   sourceName: tender.sourceName || "",
-  // Keep the real extracted/stored date; "" renders as "—" rather than a fake today.
+  // Keep the real extracted/stored date; "" renders as "-" rather than a fake today.
   publishDate: (tender.publishDate || "").trim(),
   uploadedAt: tender.uploadedAt || new Date().toISOString(),
 });
 
 // True only for something we can put in an <img>. A /data/ path can now hold a
-// PDF/docx too, so the extension has to match — not just the prefix.
+// PDF/docx too, so the extension has to match, not just the prefix.
 export const isImageSrc = (u?: string) =>
   !!u && (u.startsWith("data:image") || /\.(png|jpe?g|webp|gif)(\?|#|$)/i.test(u));
 
@@ -276,7 +283,7 @@ export const REQUIRED_FIELDS: { key: keyof Tender; en: string; ar: string }[] = 
   { key: "sourceId", en: "Source", ar: "المصدر" },
 ];
 
-// Fields the server refuses to approve without (ids + real dates) — "Mark N/A" and
+// Fields the server refuses to approve without (ids + real dates), "Mark N/A" and
 // "Publish anyway" don't apply to these.
 export const HARD_FIELDS = new Set<string>(["adTypeId", "categoryIds", "sourceId", "publishDate", "deadline"]);
 
@@ -297,14 +304,15 @@ export const fieldIsEmpty = (t: Tender, key: keyof Tender) => {
 };
 
 // What the review form can actually fill: it has ONE description box, so either language satisfies it.
+// The price is optional: publishing without one stores 999999999.
 export const reviewMissing = (t: Tender) => {
-  const m = REQUIRED_FIELDS.filter((f) => f.key !== "descriptionEn" && f.key !== "descriptionAr" && fieldIsEmpty(t, f.key));
+  const m = REQUIRED_FIELDS.filter((f) => f.key !== "descriptionEn" && f.key !== "descriptionAr" && f.key !== "tenderPrice" && fieldIsEmpty(t, f.key));
   if (fieldIsEmpty(t, "descriptionEn") && fieldIsEmpty(t, "descriptionAr")) m.push({ key: "descriptionAr", en: "Description", ar: "الوصف" });
   return m;
 };
 
 export const formatUploadDate = (value?: string) => {
-  if (!value) return "—";
+  if (!value) return "-";
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? value
@@ -312,7 +320,7 @@ export const formatUploadDate = (value?: string) => {
 };
 
 // Coarse "how long ago" for a link's last-checked timestamp in the bookmark
-// queue — precise-enough for "should I start from here", not a clock.
+// queue, precise-enough for "should I start from here", not a clock.
 export const timeAgo = (iso: string, language: "en" | "ar") => {
   const ms = Date.now() - new Date(iso).getTime();
   if (!Number.isFinite(ms) || ms < 0) return text(language, "just now", "الآن");
@@ -323,4 +331,68 @@ export const timeAgo = (iso: string, language: "en" | "ar") => {
   if (hours < 24) return text(language, `${hours}h ago`, `قبل ${hours} س`);
   const days = Math.floor(hours / 24);
   return text(language, `${days}d ago`, `قبل ${days} يوم`);
+};
+
+/* ── Plain-language problems ────────────────────────────────────────────────
+   Anything shown to a person after something fails goes through these two, so nobody
+   ever reads "HTTP 500" or "Failed to fetch". */
+export const problemText = (status: number, serverMsg: string | undefined, language: "en" | "ar") => {
+  const t = (en: string, ar: string) => text(language, en, ar);
+  const retry = status >= 500 ? t(" Please try again in a moment. If it keeps happening, tell your administrator.", " حاول مرة أخرى بعد قليل. إذا تكرر الأمر فأخبر المسؤول.") : "";
+  const msg = (serverMsg || "").trim().replace(/\.+$/, "");
+  if (msg) return `${msg}.${retry}`;
+  if (status === 400 || status === 422) return t("Something was wrong with that request. Refresh the page and try again.", "حدثت مشكلة في الطلب. حدّث الصفحة وحاول مرة أخرى.");
+  if (status === 401) return t("Your session has ended. Please sign in again.", "انتهت جلستك. سجّل الدخول من جديد.");
+  if (status === 403) return t("You do not have permission to do this. Ask an administrator if you need access.", "ليست لديك صلاحية لهذا الإجراء. اطلب الصلاحية من المسؤول إن لزم.");
+  if (status === 404) return t("We could not find what you asked for. It may have been removed. Refresh the page and try again.", "تعذر العثور على المطلوب. ربما تمت إزالته. حدّث الصفحة وحاول مرة أخرى.");
+  if (status === 408 || status === 504) return t("This took too long. Please try again.", "استغرق الأمر وقتاً طويلاً. حاول مرة أخرى.");
+  if (status === 413) return t("That file is too big. Try a smaller one.", "الملف كبير جداً. جرّب ملفاً أصغر.");
+  if (status === 429) return t("Too many requests at once. Wait a minute and try again.", "طلبات كثيرة دفعة واحدة. انتظر دقيقة ثم حاول مرة أخرى.");
+  if (status >= 500) return t("Something went wrong on our side." + retry, "حدث خطأ من جانبنا." + retry);
+  return t("Something went wrong. Please try again.", "حدث خطأ ما. حاول مرة أخرى.");
+};
+
+/** Turn whatever was thrown into a sentence a non-technical person can act on. */
+export const friendlyError = (err: unknown, language: "en" | "ar", fallbackEn = "Something went wrong. Please try again.", fallbackAr = "حدث خطأ ما. حاول مرة أخرى.") => {
+  const msg = err instanceof Error ? err.message.trim() : "";
+  if (err instanceof TypeError || /failed to fetch|networkerror|load failed|network request failed|network error/i.test(msg))
+    return text(language, "Could not reach the server. Check your internet connection and try again.", "تعذر الاتصال بالخادم. تحقق من اتصالك بالإنترنت وحاول مرة أخرى.");
+  const http = msg.match(/^HTTP (\d{3})/);
+  if (http) return problemText(Number(http[1]), undefined, language);
+  if (!msg || /^(unknown( api)? error|error|undefined)$/i.test(msg)) return text(language, fallbackEn, fallbackAr);
+  return msg;
+};
+
+/* ── Title clean-up ─────────────────────────────────────────────────────────
+   English: Title Case that keeps short joining words lowercase ("of", "the", "for") and keeps
+   acronyms as they are. A title typed in ALL CAPS is lowered first (known acronyms like UAE stay up).
+   Arabic: only stray spaces are tidied (Arabic has no capital letters). */
+const SMALL_WORDS = new Set("a an the and or nor but for so yet of in on at by to up as per via with from into onto over than vs".split(" "));
+const KEEP_UPPER = new Set("UAE KSA USA UK EU UN GCC RFQ RFP RFI EOI IT ICT HVAC LED PVC UPS CCTV GPS GIS ERP SAP HR PC TV AC ID IP LAN WAN VOIP SCADA EPC BOQ MEP HSE QA QC PPE IPC CT MRI ECG KG KW MW KV SMS API PDF IV II III IV VI VII VIII IX LLC PLC".split(" "));
+
+const capWord = (w: string) => w.replace(/[A-Za-zÀ-ɏ]/, (c) => c.toUpperCase());
+
+export const cleanTitle = (input: string) => {
+  let t = (input || "").replace(/[​-‍﻿]/g, "").replace(/\s+/g, " ").trim();
+  t = t.replace(/\s+([,;:.!?)])/g, "$1").replace(/([(])\s+/g, "$1").replace(/([,;:])(?=[^\s\d])/g, "$1 ");
+  if (!/[A-Za-z]/.test(t)) return t; // Arabic / numbers only: spacing was the only fix
+  const allCaps = !/[a-z]/.test(t);
+  let startOfPhrase = true;
+  const out = t.split(" ").map((token, i, all) => {
+    const fixed = token.split(/(-|\/)/).map((part, pi) => {
+      if (!/[A-Za-z]/.test(part)) return part;
+      const core = part.replace(/[^A-Za-z]/g, "");
+      if (KEEP_UPPER.has(core.toUpperCase()) && (allCaps || core === core.toUpperCase())) return part.toUpperCase();
+      const lowerOnly = part === part.toLowerCase();
+      if (!allCaps && !lowerOnly) return part; // already has its own capitals: acronym, brand, camelCase
+      const word = part.toLowerCase();
+      const first = startOfPhrase && pi === 0;
+      const last = i === all.length - 1;
+      if (!first && !last && SMALL_WORDS.has(core.toLowerCase())) return word;
+      return capWord(word);
+    }).join("");
+    startOfPhrase = /[:.–-]$/.test(token) || token === "-";
+    return fixed;
+  });
+  return out.join(" ");
 };

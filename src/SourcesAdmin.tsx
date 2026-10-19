@@ -1,7 +1,7 @@
 import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Download, Plus, Upload, Clock, CheckCircle2, AlertCircle } from "lucide-react";
 import { Select } from "./Select";
-import { countries, text, SourceRow } from "./lib";
+import { countries, text, SourceRow, problemText, friendlyError } from "./lib";
 
 /* Admin-only (Profile → Sources). Add sources the live list is missing, upload a CSV of
    them, and finish the "pending" ones that reviewers created by giving them their live id. */
@@ -41,13 +41,13 @@ export function SourcesAdmin({ language, onChanged }: { language: "en" | "ar"; o
         body: JSON.stringify(body),
       });
       const data = (await res.json().catch(() => ({}))) as ImportResult & { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, data.error, language));
       setResult(data);
       loadPending();
       onChanged();
       return data;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      setError(friendlyError(err, language));
       return null;
     } finally {
       setBusy(false);
@@ -99,8 +99,8 @@ export function SourcesAdmin({ language, onChanged }: { language: "en" | "ar"; o
         <p className="profile-note" style={{ margin: 0 }}>
           {text(
             language,
-            "Add sources that are missing from the live list. Leave live id empty to add a source as pending; fill it when the live TenderJo list has it — tenders already using the pending source are linked automatically. Tenders with a pending source can be approved but are held back from the TenderJo handoff until it has a live id.",
-            "أضف المصادر الناقصة في القائمة المباشرة. اترك المعرّف المباشر فارغاً لإضافة المصدر كمعلّق، واملأه عندما يصبح موجوداً في قائمة تندرجو — فتُربط العطاءات التي تستخدمه تلقائياً. يمكن اعتماد العطاءات ذات المصدر المعلّق لكنها تبقى خارج التسليم إلى تندرجو حتى يحصل على معرّف مباشر.",
+            "Add sources that are missing from the live list. Leave live id empty to add a source as pending; fill it when the live TenderJo list has it, tenders already using the pending source are linked automatically. Tenders with a pending source can be approved but are held back from the TenderJo handoff until it has a live id.",
+            "أضف المصادر الناقصة في القائمة المباشرة. اترك المعرّف المباشر فارغاً لإضافة المصدر كمعلّق، واملأه عندما يصبح موجوداً في قائمة تندرجو، فتُربط العطاءات التي تستخدمه تلقائياً. يمكن اعتماد العطاءات ذات المصدر المعلّق لكنها تبقى خارج التسليم إلى تندرجو حتى يحصل على معرّف مباشر.",
           )}
         </p>
 

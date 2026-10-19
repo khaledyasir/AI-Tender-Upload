@@ -83,7 +83,7 @@ test('account store: encrypted at rest, password never in the public status', ()
     process.env.SOCIAL_DIR = dir;
     delete process.env.SOCIAL_SESSION_KEY;
     assert.equal(socialKeyConfigured(), false);
-    assert.throws(() => setCredentials('facebook', 'me@x.com', 'pw'), /SOCIAL_SESSION_KEY/);
+    assert.throws(() => setCredentials('facebook', 'me@x.com', 'pw'), /not set up yet/);
 
     process.env.SOCIAL_SESSION_KEY = 'ab'.repeat(32);
     assert.equal(socialKeyConfigured(), true);
@@ -98,8 +98,8 @@ test('account store: encrypted at rest, password never in the public status', ()
     assert.equal(JSON.stringify(st).includes('hunter2'), false);
     assert.equal(st.platforms.instagram.status, 'none');
 
-    assert.throws(() => setCredentials('myspace', 'a', 'b'), /unknown platform/);
-    assert.throws(() => setCredentials('facebook', '', 'b'), /required/);
+    assert.throws(() => setCredentials('myspace', 'a', 'b'), /not supported/);
+    assert.throws(() => setCredentials('facebook', '', 'b'), /enter both/);
     deleteAccount('facebook');
     assert.equal(loadAccount('facebook'), null);
   } finally {

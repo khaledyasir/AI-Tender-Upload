@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, KeyRound, Loader, LogIn, Trash2 } from "lucide-react";
 import { askConfirm } from "./dialogs";
-import { text } from "./lib";
+import { text, problemText, friendlyError } from "./lib";
 
 /* Admin-only (Profile → Social accounts). One saved Facebook / Instagram account each, used when a
    link hits a real login wall. The password is write-only: the server never sends it back. */
@@ -38,11 +38,11 @@ export function SocialAccounts({ language }: { language: "en" | "ar" }) {
     try {
       const res = await fetch(url, init);
       const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(problemText(res.status, body.error, language));
       if (body.platforms) setData(body as Status);
       return body;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "error");
+      setError(friendlyError(err, language));
     } finally {
       setBusy("");
     }
@@ -57,7 +57,7 @@ export function SocialAccounts({ language }: { language: "en" | "ar" }) {
   const chip = (s: PlatformStatus["status"]) => {
     const map: Record<string, [string, string, string]> = {
       none: ["Not set", "غير مضبوط", "neutral"],
-      unknown: ["Saved — not tested", "محفوظ — لم يُختبر", "neutral"],
+      unknown: ["Saved, not tested", "محفوظ، لم يُختبر", "neutral"],
       connected: ["Connected", "متصل", "ok"],
       needs_verification: ["Needs verification", "يحتاج تحققاً", "warn"],
       code_needed: ["Waiting for code", "بانتظار الرمز", "warn"],

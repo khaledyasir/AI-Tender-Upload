@@ -1,4 +1,4 @@
-// Reference rows the app needs before real data is loaded — the LIVE TENDERGlobal
+// Reference rows the app needs before real data is loaded, the LIVE TENDERGlobal
 // lookup lists, converted once from tenderltd.sql by scripts/db/convert-live-sql.mjs:
 //
 //   shared/category-tree.json       292 categories (28 parents + subs), live cat_id

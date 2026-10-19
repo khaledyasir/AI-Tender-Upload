@@ -3,8 +3,8 @@ import { ChevronDown, Check, Plus, Search, X } from "lucide-react";
 import { FloatingPanel } from "./FloatingPanel";
 
 /* A searchable single-select dropdown for long lists (8k publishers, portals).
-   Options come from `search(query)` — a server type-ahead for publishers, a local
-   filter for the short lists — so nothing big is ever loaded up front.
+   Options come from `search(query)`, a server type-ahead for publishers, a local
+   filter for the short lists, so nothing big is ever loaded up front.
    Reuses the .cat-tree-* look so it matches the category picker. */
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -81,11 +81,11 @@ export function SearchSelect({
   const rows = items.length + (hasNew ? 1 : 0);
   const nt = newText?.(typed) ?? {
     primary: text(language, `Use “${typed}” as a new one`, `استخدام «${typed}» كجهة جديدة`),
-    secondary: text(language, "Not in the TenderJo list — added as pending", "غير موجودة في قائمة تندرجو — تُضاف كمعلّقة"),
+    secondary: text(language, "Not in the TenderJo list, added as pending", "غير موجودة في قائمة تندرجو، تُضاف كمعلّقة"),
   };
 
   const onKey = (e: React.KeyboardEvent) => {
-    // Esc closes only this dropdown — not the review popup behind it (which also listens for Esc).
+    // Esc closes only this dropdown, not the review popup behind it (which also listens for Esc).
     if (e.key === "Escape") { e.stopPropagation(); setOpen(false); }
     else if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.min(a + 1, rows - 1)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }

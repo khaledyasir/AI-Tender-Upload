@@ -4,7 +4,7 @@
 //   npm run db:convert-live reference-source/tenderltd.sql
 //
 // Writes shared/category-tree.json and shared/reference/{publishers,resources,
-// ad-types,tender-types}.json. Live IDs are kept verbatim — they are the keys
+// ad-types,tender-types}.json. Live IDs are kept verbatim, they are the keys
 // the TenderJo site uses when approved tenders are crossed over.
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';

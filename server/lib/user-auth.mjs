@@ -1,9 +1,9 @@
 // Password hashing + role permission checks for the multi-user system.
-// Node's built-in scrypt — no new dependency for something this small.
+// Node's built-in scrypt, no new dependency for something this small.
 import crypto from 'node:crypto';
 import sql from 'mssql/msnodesqlv8.js';
 
-// read < write < delete/admin. Kept to three tiers on purpose — "read write
+// read < write < delete/admin. Kept to three tiers on purpose, "read write
 // remove" maps directly onto viewer/editor/admin, and a flatter model is
 // easier to audit than a bespoke per-resource permission matrix.
 export const ROLE_RANK = { viewer: 1, editor: 2, admin: 3 };
@@ -15,7 +15,7 @@ export function hashPassword(password) {
   return { salt, hash };
 }
 
-// Constant-time compare (crypto.timingSafeEqual) — a naive === leaks how many
+// Constant-time compare (crypto.timingSafeEqual), a naive === leaks how many
 // leading bytes matched via response timing.
 export function verifyPassword(password, salt, hash) {
   if (!salt || !hash) return false;
@@ -26,7 +26,7 @@ export function verifyPassword(password, salt, hash) {
 }
 
 // Bootstrap admin from ADMIN_USER/ADMIN_PASS (.env), only when the users
-// table is completely empty — this is what keeps `git clone && npm install &&
+// table is completely empty, this is what keeps `git clone && npm install &&
 // npm run dev:all` able to log in on a brand-new database. Every other
 // account is created afterward through the admin's "Manage users" page and
 // lives only in the DB, not in .env.
@@ -46,7 +46,7 @@ export async function seedAdminUser(pool) {
     );
 }
 
-// Express middleware factory — requires the auth middleware (which sets
+// Express middleware factory, requires the auth middleware (which sets
 // req.user = { id, username, role }) to have already run.
 export function requireRole(minRole) {
   const minRank = ROLE_RANK[minRole] || 99;

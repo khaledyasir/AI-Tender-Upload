@@ -110,3 +110,38 @@ textarea.rv-input { resize: vertical; line-height: 1.5; }
 .rv-icon:focus-visible { outline: 3px solid rgba(37,139,149,.4); outline-offset: 2px; }
 .rv-icon.busy { background: #fff4e3; border-color: #f0b55a; color: #c77a10; cursor: progress; }
 .rv-icon .spin { animation-duration: .7s; color: inherit; }
+
+/* review: link button, page-size box */
+.rv-link { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: #e4f1f2; color: #258b95; text-decoration: none; }
+.rv-link:hover { background: #258b95; color: #fff; }
+.rv-size input { width: 56px; border: 0; background: transparent; font-family: inherit; font-weight: 700; font-size: 14px; color: #1a3535; text-align: center; }
+.rv-size input:focus { outline: none; }
+.rv-size:focus-within { border-color: #258b95; box-shadow: 0 0 0 3px rgba(37,139,149,.16); }
+/* bookmark step 2: the "only ticked links" notice */
+.bm-hint { flex: 1 1 100%; display: flex; align-items: center; gap: 10px; order: 5; padding: 12px 14px; border: 1px solid #f0c98a; border-radius: 10px; background: #fff6e6; color: #7a4d0b; font-size: 14.5px; line-height: 1.45; }
+.bm-hint svg { flex: 0 0 auto; color: #e08a1e; }
+.bm-hint b { color: #5e3a05; font-size: 15px; }
+
+.rv-conf { display: grid; justify-items: center; gap: 1px; width: 100%; padding: 6px 2px; border-radius: 8px; line-height: 1.1; }
+.rv-conf b { font-size: 14px; font-weight: 800; }
+.rv-conf small { font-size: 9.5px; font-weight: 700; opacity: .85; }
+.rv-conf.hi { background: #e3f6ec; color: #17794c; }
+.rv-conf.mid { background: #fff1db; color: #a35f0c; }
+.rv-conf.lo { background: #fde7e8; color: #b5232b; }
+
+/* hover label on every field (shown by tooltips.ts) */
+.rv-tip { position: relative; min-width: 0; }
+.rv-clean { justify-self: end; display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border: 1px solid #b9dde1; border-radius: 999px; background: #f2fafb; color: #1d727b; font-family: inherit; font-weight: 700; font-size: 12px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+.rv-clean:hover:not(:disabled) { background: #258b95; border-color: #258b95; color: #fff; }
+.rv-clean:disabled { opacity: .5; cursor: default; }
+.rv-clean.done { background: #e3f6ec; border-color: #9fd8bb; color: #17794c; }
+.rv-clean.same { background: #f4f7f7; border-color: #d3dede; color: #6a7f80; }
+.tj-tip { position: fixed; z-index: 5000; max-width: 300px; padding: 6px 11px; border-radius: 8px; background: #173b40; color: #fff; font: 600 12px/1.4 'DM Sans', 'Tajawal', sans-serif; box-shadow: 0 8px 22px rgba(20,60,64,.3); pointer-events: none; opacity: 0; transform: translateY(3px); transition: opacity .12s, transform .12s; }
+.tj-tip.show { opacity: 1; transform: none; }
+
+/* paste box: "already added" notice */
+.url-center .step-card--add .bm-paste-wrap { order: 1; display: grid; gap: 6px; }
+.bm-paste-note { display: flex; align-items: center; gap: 8px; margin: 0; padding: 9px 12px; border-radius: 8px; font-size: 13px; font-weight: 700; line-height: 1.4; }
+.bm-paste-note.dupe { background: #fff1db; border: 1px solid #f0c98a; color: #8a4f06; }
+.bm-paste-note.partial { background: #eaf6f5; border: 1px solid #b9dde1; color: #1d727b; }
+.bm-paste-note svg { flex: 0 0 auto; }

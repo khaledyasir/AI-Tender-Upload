@@ -1,10 +1,11 @@
-// Shared tender-extraction primitives — imported by server/index.mjs and
+// Shared tender-extraction primitives, imported by server/index.mjs and
 // bulk-process.mjs so the prompt, JSON recovery, normalisation and the DB
 // write/read path live in exactly one place.
 //
 // Node-only (uses mssql + mammoth). The frontend keeps its own tiny copies of
 // the pure helpers it needs (see src/main.tsx `isImageSrc`).
 
+import { isMiscCategory } from './misc-categories.mjs';
 import sql from 'mssql/msnodesqlv8.js';
 import mammoth from 'mammoth';
 import { promptLists, resolveEntity } from './matching.mjs';
@@ -22,8 +23,8 @@ export const NOTICE_TYPES = [
 export const todayISO = () => new Date().toISOString().split('T')[0];
 
 // ── Prompt ────────────────────────────────────────────────────────────────
-// The closed ID lists (ad types + categories) travel in the SYSTEM message —
-// see `systemPrompt` — so they are prompt-cached across the many calls of a batch.
+// The closed ID lists (ad types + categories) travel in the SYSTEM message -
+// see `systemPrompt`, so they are prompt-cached across the many calls of a batch.
 export const SYSTEM_BASE =
   'You are a precise data-extraction engine. You reply with exactly one valid JSON object and no other text.';
 export const systemPrompt = (refs) => SYSTEM_BASE + (refs ? promptLists(refs) : '');
@@ -58,13 +59,13 @@ Rules:
 - "tenderStatus" MUST be one of: ${TENDER_STATUSES.join(', ')}. Default to "New" when unclear.
 ${refs
     ? `- "adTypeId": ONE id from the AD TYPES list in the system message (the notice's kind). If none fits, use the id for a plain tender / invitation for bid.
-- "categoryIds": 1-5 ids from the CATEGORIES list in the system message — the most specific sub-categories that describe what is being procured. Never invent an id.`
+- "categoryIds": 1-5 ids from the CATEGORIES list in the system message, the most specific sub-categories that describe what is being procured. Never invent an id.`
     : `- "adTypeId": use 0. "categoryIds": use [].`}
 - "entity": the issuing organisation EXACTLY as written in the document (its official name, not a summary). "entityEn": its English name (translate/transliterate if the document is Arabic-only). Do not shorten or abbreviate either.
 - "publishDate": if the document shows no publish/announcement date, use "${currentDate}". Use ISO YYYY-MM-DD when possible.
 - "confidence": integer 0-100, your confidence in the extraction of this row.
 - If the document contains a table of tenders, every row is one tender object. A single-tender PDF is one object.
-- Keep "descriptionEn", "descriptionAr" and "qualifications" concise — at most ~180 characters each.
+- Keep "descriptionEn", "descriptionAr" and "qualifications" concise, at most ~180 characters each.
 - One object per distinct tender in the image. Return NOTHING except the JSON.`;
 
 // ── Model-output recovery ─────────────────────────────────────────────────
@@ -188,12 +189,12 @@ export async function sourceBlockFor(mediaType, buffer) {
   }
   if (mediaType === 'text/plain')
     return { type: 'text', text: `TENDER DOCUMENT:\n\n${buffer.toString('utf8').trim()}` };
-  throw new Error(`unsupported file type "${mediaType}" — use an image, PDF, .docx, or .txt`);
+  throw new Error(`unsupported file type "${mediaType}", use an image, PDF, .docx, or .txt`);
 }
 
 // ── DB write / read path ─────────────────────────────────────────────────
 // Match a free-text entity name to an entities row so tenders.entity_id is
-// populated. Normalised name matching (lib/matching.mjs) — a new "pending" row
+// populated. Normalised name matching (lib/matching.mjs), a new "pending" row
 // is created only when nothing close exists in the live publisher list.
 export const resolveEntityId = resolveEntity;
 
@@ -209,7 +210,7 @@ const TENDER_COLS = [
 // 1..10 unique positive ids; the first is the primary (tenders.category_id).
 export function categoryIdsOf(t) {
   const raw = Array.isArray(t.categoryIds) ? t.categoryIds : t.categoryId ? [t.categoryId] : [];
-  return [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 10);
+  return [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0 && !isMiscCategory(n)))].slice(0, 10);
 }
 
 export function bindTender(request, t) {
@@ -275,7 +276,7 @@ export async function withCategories(conn, rows) {
 }
 
 // Find an existing tender that `t` (an id-less create) would duplicate: same
-// number in the same country, or — with no number — same Arabic title + entity.
+// number in the same country, or, with no number, same Arabic title + entity.
 // Returns the existing id, or 0. `conn` may be a pool or a transaction.
 export async function findDuplicateTender(conn, t) {
   const num = (t.tenderNumber || '').trim();
@@ -385,7 +386,7 @@ export async function getTenderById(conn, id) {
 
 // Decide whether a freshly-scraped tender is a meaningful change to one already
 // on file (same number/title). Only a few fields matter for "re-review":
-// deadline, price, notice type — plus an explicit cancellation. Returns
+// deadline, price, notice type, plus an explicit cancellation. Returns
 // { changed:false } or { changed:true, status, fields }.
 const CANCEL_RE = /الغاء|إلغاء|ملغا|cancell?ed|cancellation/i;
 export function diffTender(existing, incoming) {
