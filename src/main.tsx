@@ -360,14 +360,11 @@ function App() {
   const queueStopRef = useRef(false); // set by the Stop button; also checked between links
   const abortRef = useRef(new Set<AbortController>()); // cancels the links being checked right now
   const jobRef = useRef(new Set<string>()); // ids of the links being checked, so Stop can cancel them on the server by name
-  // How many links are checked at the same time. Each link is slow (page + documents + AI), so a few in parallel
-  // is the biggest speed-up; remembered on this device.
-  const [parallel, setParallel] = useState(() => { try { return Math.min(4, Math.max(1, Number(localStorage.getItem("tj.parallel")) || 3)); } catch { return 3; } });
-  const [serverMaxLinks, setServerMaxLinks] = useState(4); // what the admin allows the server to read at once
+  // How many links are checked at the same time. Only an admin sets it (profile menu > Settings); nobody else can change it.
+  const [serverMaxLinks, setServerMaxLinks] = useState(3);
   useEffect(() => {
     fetch("/api/settings").then((r) => (r.ok ? r.json() : null)).then((v: { maxParallelLinks?: number } | null) => { if (v?.maxParallelLinks) setServerMaxLinks(v.maxParallelLinks); }).catch(() => {});
   }, []);
-  const changeParallel = (n: number) => { setParallel(n); try { localStorage.setItem("tj.parallel", String(n)); } catch { /* storage blocked */ } };
   const [stopping, setStopping] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const followRef = useRef(true); // the list scrolls along with the running link until the user scrolls it themselves
@@ -1097,6 +1094,8 @@ function App() {
     const savedIds: number[] = [];
     let stopped = false;
     setRunProgress({ done: 0, total: batch.length });
+    const inRun = new Set(batch);
+    setQueue((cur) => cur.map((it, i) => (inRun.has(i) ? { ...it, status: "pending", found: 0, durationMs: undefined, note: undefined } : it)));
 
     // Check ONE link and record the outcome. `again` marks the second look at a link that failed for a passing reason
     // or came back empty. Returns true when that link should get a second look.
@@ -1104,7 +1103,8 @@ function App() {
     const processLink = async (idx: number, again: boolean): Promise<boolean | "stopped"> => {
       const item = q[idx];
       const itemStart = Date.now();
-      setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running", note: again ? text(language, "Double-checking this link on its own", "إعادة فحص هذا الرابط منفرداً") : it.note } : it)));
+      // running again: wipe the last result (count, time, reason) so it reads like a fresh link with the spinner on
+      setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running", found: 0, durationMs: undefined, note: again ? text(language, "Double-checking this link on its own", "إعادة فحص هذا الرابط منفرداً") : undefined } : it)));
       const ac = new AbortController();
       abortRef.current.add(ac);
       const jobId = (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -1145,7 +1145,13 @@ function App() {
 
     // Pass 1: several links at once. The server decides how many really run together, and this side backs off by itself:
     // two links in a row failing for a passing reason (busy site, slow machine) lowers the number for the rest of the run.
-    let allowed = Math.min(parallel, serverMaxLinks, batch.length);
+    // ask for the admin's current number right now, so a change made a minute ago is used by this run
+    let limit = serverMaxLinks;
+    try {
+      const r = await fetch("/api/settings");
+      if (r.ok) { limit = Number((await r.json()).maxParallelLinks) || limit; setServerMaxLinks(limit); }
+    } catch { /* keep the number we already have */ }
+    let allowed = Math.max(1, Math.min(limit, batch.length));
     let strain = 0;
     let slowedTo = 0;
     const recheck: number[] = [];
@@ -2090,12 +2096,6 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                                 : text(language, "Tick a link to check it", "حدد رابطاً لفحصه")}
                             </button>
                           )}
-                          <label className="bm-parallel" title={text(language, "How many links are checked at the same time. More is faster but uses more of the server and the AI. 3 is a good start.", "عدد الروابط التي تُفحص في الوقت نفسه. كلما زاد كان أسرع لكنه يستهلك موارد أكثر من الخادم والذكاء الاصطناعي. ٣ بداية جيدة.")}>
-                            <span>{text(language, "Links at once", "روابط في نفس الوقت")}</span>
-                            <Select value={Math.min(parallel, serverMaxLinks)} disabled={queueRunning} onChange={(e) => changeParallel(Number(e.target.value))}>
-                              {Array.from({ length: serverMaxLinks }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
-                            </Select>
-                          </label>
                           <span className="bm-hint">
                             <AlertCircle size={18} />
                             <span>
