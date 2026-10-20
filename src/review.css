@@ -25,7 +25,7 @@
 .rv-warn { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #f08a1c; color: #fff; cursor: pointer; }
 .rv-trash { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #e7ecec; color: #8a9a9b; cursor: pointer; }
 .rv-trash:hover { background: #fbe3e4; color: #d92d36; }
-.rv-warn-pop { position: absolute; z-index: 20; top: calc(100% + 6px); inset-inline-start: 0; width: 250px; padding: 12px; border: 1px solid #ecd2ae; border-radius: 10px; background: #fff; box-shadow: 0 10px 30px rgba(20,60,64,.2); text-align: start; }
+.rv-warn-pop { position: fixed; z-index: 3500; width: 250px; padding: 12px; border: 1px solid #ecd2ae; border-radius: 10px; background: #fff; box-shadow: 0 10px 30px rgba(20,60,64,.2); text-align: start; }
 .rv-warn-pop ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
 .rv-warn-pop li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .rv-warn-pop li > button:first-child { border: 0; background: none; color: #9a5a14; font-family: inherit; font-weight: 600; font-size: 12.5px; cursor: pointer; text-align: start; }
@@ -138,7 +138,7 @@ textarea.rv-input { resize: vertical; line-height: 1.5; }
 .rv-clean:disabled { opacity: .5; cursor: default; }
 .rv-clean.done { background: #e3f6ec; border-color: #9fd8bb; color: #17794c; }
 .rv-clean.same { background: #f4f7f7; border-color: #d3dede; color: #6a7f80; }
-.tj-tip { position: fixed; z-index: 5000; max-width: 300px; padding: 6px 11px; border-radius: 8px; background: #173b40; color: #fff; font: 600 12px/1.4 'DM Sans', 'Tajawal', sans-serif; box-shadow: 0 8px 22px rgba(20,60,64,.3); pointer-events: none; opacity: 0; transform: translateY(3px); transition: opacity .12s, transform .12s; }
+.tj-tip { position: fixed; z-index: 5000; max-width: min(380px, calc(100vw - 24px)); white-space: pre-wrap; overflow-wrap: anywhere; padding: 6px 11px; border-radius: 8px; background: #173b40; color: #fff; font: 600 12px/1.4 'DM Sans', 'Tajawal', sans-serif; box-shadow: 0 8px 22px rgba(20,60,64,.3); pointer-events: none; opacity: 0; transform: translateY(3px); transition: opacity .12s, transform .12s; }
 .tj-tip.show { opacity: 1; transform: none; }
 
 /* paste box: "already added" notice */

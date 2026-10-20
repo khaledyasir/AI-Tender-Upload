@@ -1218,7 +1218,6 @@ function App() {
   // Tick / un-tick exactly the given rows (the ones currently shown by the filter).
   const setTicked = (rows: number[], on: boolean) =>
     setQueue((q) => q.map((it, i) => (rows.includes(i) ? { ...it, selected: on } : it)));
-  const [errTip, setErrTip] = useState<{ text: string; x: number; y: number } | null>(null);
 
   // This queue runs in the browser tab, not on the server, a reload or closed
   // tab genuinely stops it (unlike the scheduled scraper, which runs server-
@@ -2163,8 +2162,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                                 )}
                                 <span
                                   className={`bm-meta${reason ? " bm-meta--reason" : ""}`}
-                                  onMouseEnter={reason ? (e) => { const r = e.currentTarget.getBoundingClientRect(); setErrTip({ text: reason, x: r.right, y: r.bottom }); } : undefined}
-                                  onMouseLeave={reason ? () => setErrTip(null) : undefined}
+                                  data-tip={reason || undefined}
                                 >
                                   {it.status === "done"
                                     ? `+${it.found}`
@@ -2860,9 +2858,6 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
       >
         <ArrowUp size={20} />
       </button>
-      {errTip && (
-        <div className="bm-tip" style={{ left: Math.min(errTip.x, window.innerWidth - 16), top: errTip.y + 6 }}>{errTip.text}</div>
-      )}
       {fullScreenImage && (
         <div
           className="image-lightbox"

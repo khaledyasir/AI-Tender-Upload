@@ -1,4 +1,5 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AlertCircle, Award, CheckCircle2, Globe2, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Wand2, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
 import { Select } from "./Select";
 import { DatePicker } from "./DatePicker";
@@ -44,6 +45,36 @@ export function ReviewCard(p: Props) {
   const approved = !!p.approved;
   const [editing, setEditing] = useState(false); // approved cards are locked until Edit is pressed
   const [warnOpen, setWarnOpen] = useState(false);
+  const warnBtn = useRef<HTMLButtonElement>(null);
+  const warnPop = useRef<HTMLDivElement>(null);
+  const [warnPos, setWarnPos] = useState<{ top: number; left: number } | null>(null);
+  // The missing-fields message is placed next to its button (never inside the card, where a neighbouring column could
+  // cover it), grows towards the reading direction, and is kept fully on screen.
+  useLayoutEffect(() => {
+    if (!warnOpen || !warnBtn.current || !warnPop.current) { setWarnPos(null); return; }
+    const b = warnBtn.current.getBoundingClientRect();
+    const w = warnPop.current.offsetWidth, h = warnPop.current.offsetHeight, m = 8;
+    const rtl = getComputedStyle(warnBtn.current).direction === "rtl";
+    let left = rtl ? b.right - w : b.left;
+    left = Math.max(m, Math.min(left, window.innerWidth - w - m));
+    let top = b.bottom + 6;
+    if (top + h > window.innerHeight - m) top = Math.max(m, b.top - h - 6);
+    setWarnPos({ top, left });
+  }, [warnOpen, missing.length]);
+  useEffect(() => {
+    if (!warnOpen) return;
+    const down = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!warnBtn.current?.contains(t) && !warnPop.current?.contains(t)) setWarnOpen(false);
+    };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setWarnOpen(false); };
+    const close = () => setWarnOpen(false);
+    document.addEventListener("mousedown", down);
+    document.addEventListener("keydown", key);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => { document.removeEventListener("mousedown", down); document.removeEventListener("keydown", key); window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); };
+  }, [warnOpen]);
   const [drag, setDrag] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -109,12 +140,12 @@ export function ReviewCard(p: Props) {
         {canWrite && <input type="checkbox" className="rv-pick" checked={p.selected} onChange={p.onSelect} aria-label={tr("Select this tender", "تحديد هذا العطاء")} />}
         {p.dup && <span className="rv-dup" title={tr("Looks like another tender already on file", "يبدو مطابقاً لعطاء آخر موجود")}>{tr("Duplicate", "مكرر")}</span>}
         {!ready && !approved && (
-          <button type="button" className="rv-warn" onClick={() => setWarnOpen((o) => !o)} title={tr("Fields still empty", "حقول فارغة")} aria-expanded={warnOpen}>
+          <button ref={warnBtn} type="button" className="rv-warn" onClick={() => setWarnOpen((o) => !o)} title={tr("Fields still empty", "حقول فارغة")} aria-expanded={warnOpen}>
             <AlertCircle size={16} />
           </button>
         )}
-        {warnOpen && (
-          <div className="rv-warn-pop">
+        {warnOpen && createPortal(
+          <div ref={warnPop} className="rv-warn-pop" dir={language === "ar" ? "rtl" : "ltr"} style={warnPos ? { top: warnPos.top, left: warnPos.left } : { visibility: "hidden", top: 0, left: 0 }}>
             <strong>{tr("Still empty", "حقول فارغة")}</strong>
             <ul>
               {missing.map((f) => (
@@ -126,7 +157,8 @@ export function ReviewCard(p: Props) {
                 </li>
               ))}
             </ul>
-          </div>
+          </div>,
+          document.body,
         )}
         {p.isAdmin && (
           <button type="button" className="rv-trash" onClick={p.onDelete} title={tr("Delete this tender", "حذف هذا العطاء")}>
