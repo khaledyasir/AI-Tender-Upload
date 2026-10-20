@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { AlertCircle, CheckCircle2, ExternalLink, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Wand2, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
+import { AlertCircle, Award, CheckCircle2, Globe2, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Wand2, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
 import { Select } from "./Select";
 import { DatePicker } from "./DatePicker";
 import { SearchSelect, type SearchItem } from "./SearchSelect";
@@ -96,6 +96,10 @@ export function ReviewCard(p: Props) {
   const sectors = Array.from(new Set(t.categoryIds.map(getParentId)));
   const editable = canWrite && (!approved || editing);
   const disabled = !editable;
+  // "احالة": the notice is an award, not a tender. The notice type is then fixed and the type/status boxes are locked.
+  const AWARD_ID = 51;
+  const isAward = t.adTypeId === AWARD_ID || t.adTypeId === 50;
+  const lockedByAward = disabled || isAward;
   // scraped links are untrusted: only http(s) may become a clickable href (blocks javascript:, data:)
   const safeUrl = (() => { try { const u = new URL(t.sourceUrl ?? ""); return u.protocol === "http:" || u.protocol === "https:" ? u.href : null; } catch { return null; } })();
 
@@ -124,11 +128,6 @@ export function ReviewCard(p: Props) {
             </ul>
           </div>
         )}
-        {safeUrl && (
-          <a className="rv-link" href={safeUrl} target="_blank" rel="noopener noreferrer" title={tr("Open the tender's original link", "فتح رابط العطاء الأصلي")}>
-            <ExternalLink size={15} />
-          </a>
-        )}
         {p.isAdmin && (
           <button type="button" className="rv-trash" onClick={p.onDelete} title={tr("Delete this tender", "حذف هذا العطاء")}>
             <Trash2 size={15} />
@@ -139,9 +138,14 @@ export function ReviewCard(p: Props) {
       <div className="rv-info">
         <Tip tip={tr("Tender name (Arabic)", "اسم العطاء (عربي)")}><textarea className="rv-input" rows={2} dir="rtl" disabled={disabled} data-field="tndrNameAr" placeholder="اسم العطاء (عربي)" value={t.tndrNameAr} onChange={set("tndrNameAr")} /></Tip>
         <Tip tip={tr("Tender name (English)", "اسم العطاء (إنجليزي)")}><textarea className="rv-input" rows={2} dir="ltr" disabled={disabled} data-field="tndrNameEn" placeholder="Tender name (English)" value={t.tndrNameEn} onChange={set("tndrNameEn")} /></Tip>
-        <button type="button" className={`rv-clean${cleaned ? " " + cleaned : ""}`} disabled={disabled || (!t.tndrNameEn && !t.tndrNameAr)} onClick={cleanTitles} title={tr("Fix spacing and capital letters in the titles", "تصحيح المسافات والأحرف الكبيرة في العناوين")}>
+        <div className="rv-tools">
+          <button type="button" className={`rv-award${isAward ? " on" : ""}`} disabled={disabled} aria-pressed={isAward} onClick={() => p.onEdit("adTypeId", isAward ? "0" : String(AWARD_ID))} title={isAward ? tr("This is an award notice. Press to make it a normal tender again.", "هذا إعلان إحالة. اضغط لإعادته عطاءً عادياً.") : tr("Mark this announcement as an award (احالة), not a tender. Notice type and status get locked.", "حدّد هذا الإعلان كإحالة وليس عطاءً. يتم قفل نوع العطاء والحالة.")}>
+            <Award size={13} /> {tr("Award notice", "إحالة")}
+          </button>
+          <button type="button" className={`rv-clean${cleaned ? " " + cleaned : ""}`} disabled={disabled || (!t.tndrNameEn && !t.tndrNameAr)} onClick={cleanTitles} title={tr("Fix spacing and capital letters in the titles", "تصحيح المسافات والأحرف الكبيرة في العناوين")}>
           <Wand2 size={13} /> {cleaned === "done" ? tr("Titles cleaned", "تم تنظيف العناوين") : cleaned === "same" ? tr("Already clean", "نظيفة بالفعل") : tr("Clean titles", "تنظيف العناوين")}
-        </button>
+          </button>
+        </div>
         <Tip className={`rv-entity${!t.entityName?.trim() ? " rv-entity--empty" : ""}`} tip={tr("Publishing entity (who issued the tender)", "الجهة الناشرة (من أصدر العطاء)")}>
           <SearchSelect
             dataField="entityName"
@@ -162,11 +166,11 @@ export function ReviewCard(p: Props) {
         <div className="rv-row4">
           <Tip tip={tr("Tender number", "رقم العطاء")}><input className="rv-input" dir="auto" disabled={disabled} data-field="tenderNumber" placeholder={tr("Tender number", "رقم العطاء")} value={t.tenderNumber} onChange={set("tenderNumber")} /></Tip>
           <Tip className="rv-src" tip={tr("Source (where the tender was found)", "المصدر (أين وُجد العطاء)")}>{p.sourceNode}</Tip>
-          <Tip tip={tr("Notice type", "نوع العطاء")}><Select className="rv-select" disabled={disabled} data-field="adTypeId" value={t.adTypeId ? String(t.adTypeId) : "0"} onChange={set("adTypeId")}>
+          <Tip tip={tr("Notice type", "نوع العطاء")}><Select className="rv-select" disabled={lockedByAward} data-field="adTypeId" value={t.adTypeId ? String(t.adTypeId) : "0"} onChange={set("adTypeId")}>
             <option value="0">{tr("Notice type", "نوع العطاء")}</option>
             {p.adTypes.map((n) => <option key={n.id} value={String(n.id)}>{language === "ar" ? n.name_ar : n.name_en}</option>)}
           </Select></Tip>
-          <Tip tip={tr("Tender status", "حالة العطاء")}><Select className="rv-select" disabled={disabled} value={t.tenderStatus} onChange={set("tenderStatus")}>
+          <Tip tip={tr("Tender status", "حالة العطاء")}><Select className="rv-select" disabled={lockedByAward} value={t.tenderStatus} onChange={set("tenderStatus")}>
             {TENDER_STATUSES.map((s) => <option key={s.value} value={s.value}>{language === "ar" ? s.ar : s.en}</option>)}
           </Select></Tip>
         </div>
@@ -239,6 +243,12 @@ export function ReviewCard(p: Props) {
             </li>
           ))}
         </ul>
+        {safeUrl && (
+          <a className="rv-site" href={safeUrl} target="_blank" rel="noopener noreferrer" title={tr("Open the original tender page in a new tab", "فتح صفحة العطاء الأصلية في تبويب جديد")}>
+            <Globe2 size={22} />
+            <span>{tr("Open the tender link", "فتح رابط العطاء")}</span>
+          </a>
+        )}
       </div>
 
       <div className="rv-rail">

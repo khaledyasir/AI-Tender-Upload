@@ -14,6 +14,7 @@
 // re-read per tender. Anything that writes reference rows calls invalidateRefs().
 
 import { isMiscCategory } from './misc-categories.mjs';
+import { toIsoDay } from './dates.mjs';
 import sql from 'mssql/msnodesqlv8.js';
 
 // ── Normalisation ──────────────────────────────────────────────────────────
@@ -245,20 +246,10 @@ export async function resolveEntity(conn, name, region) {
   return Number(ins.recordset[0].id);
 }
 
-// A date in ISO, y/m/d, day-first d/m/y (Arabic digits too) -> 'YYYY-MM-DD', or '' when unreadable.
-const isoOf = (v) => {
-  const n = String(v || '').trim().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-  const p = (x) => x.padStart(2, '0');
-  let m = n.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
-  if (m) return `${m[1]}-${p(m[2])}-${p(m[3])}`;
-  m = n.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
-  return m ? `${m[3]}-${p(m[2])}-${p(m[1])}` : '';
-};
-
 /** No deadline on the notice: use a week after the publish date. Leaves anything the notice did say alone. */
 export function fillDeadline(t) {
   if (String(t.deadline || '').trim()) return t;
-  const pub = isoOf(t.publishDate);
+  const pub = toIsoDay(t.publishDate);
   if (!pub) return t;
   const d = new Date(`${pub}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + 7);

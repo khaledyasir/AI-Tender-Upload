@@ -169,3 +169,14 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .login-card { position: relative; }
 .login-lang { position: absolute; top: 14px; inset-inline-end: 14px; padding: 5px 12px; border: 1px solid #b9dde1; border-radius: 999px; background: #f2fafb; color: #1d727b; font-family: inherit; font-weight: 700; font-size: 12px; cursor: pointer; }
 .login-lang:hover { background: #258b95; border-color: #258b95; color: #fff; }
+
+/* award toggle + locked boxes + big link button */
+.rv-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.rv-award { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border: 1px solid #e0c28f; border-radius: 999px; background: #fff8ec; color: #8a5a10; font-family: inherit; font-weight: 700; font-size: 12px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+.rv-award:hover:not(:disabled) { background: #f0b55a; border-color: #f0b55a; color: #3d2704; }
+.rv-award.on { background: #e08a1e; border-color: #e08a1e; color: #fff; }
+.rv-award:disabled { opacity: .5; cursor: default; }
+.sel.sel.rv-select:disabled { opacity: .45; background-color: #eef2f2; }
+.rv-site { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 14px 12px; border-radius: 12px; background: linear-gradient(#2a9aa5, #1d727b); color: #fff; font-weight: 800; font-size: 15px; text-decoration: none; box-shadow: 0 4px 12px rgba(29,114,123,.3); transition: transform .1s, box-shadow .15s, filter .15s; }
+.rv-site:hover { filter: brightness(1.08); box-shadow: 0 6px 16px rgba(29,114,123,.4); }
+.rv-site:active { transform: scale(.98); }

@@ -223,9 +223,7 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
     t.country = t.country || (w.country_code || '').toUpperCase() || 'JO';
     applyRefs(refs, t); // publisher / ad type / categories -> live ids
     if (DRY) { newC++; continue; }
-    if (!t.entityId && t.entityName?.trim()) {
-      t.entityId = await resolveEntityId(pool, t.entityName, t.country);
-    }
+    if (!t.entityId) t.entityName = ''; // an unmatched publisher stays empty, we never invent one
 
     const dupId = await findDuplicateTender(pool, t);
     if (dupId) {

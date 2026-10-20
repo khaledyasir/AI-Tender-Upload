@@ -1357,9 +1357,9 @@ app.post('/api/tenders/bulk', requireRole('editor'), async (req, res) => {
     const results = [];
     for (const t of list) {
       applyRefs(refs, t); // publisher / ad type / categories -> live ids
-      if (!t.entityId && t.entityName && t.entityName.trim()) {
-        t.entityId = await resolveEntityId(tx, t.entityName, t.country);
-      }
+      // A publisher we could not match to the list stays EMPTY: we never invent one. (A person typing a new one in
+      // the review card still gets it created, see POST /api/tenders.)
+      if (!t.entityId) t.entityName = '';
       // A fresh extraction never arrives approved; never let a bad row skip the gate.
       if (t.reviewState === 'Approved' && approvalProblems(t).length) t.reviewState = 'Review';
       t.approvedBy = req.user.username;

@@ -8,6 +8,7 @@
 //
 // Needs: npm i playwright  &&  npx playwright install chromium
 
+import { toIsoDay } from './lib/dates.mjs';
 import { chromium } from 'playwright';
 import crypto from 'node:crypto';
 import { assertFetchableUrl, safeGet, startEgressProxy, isInsecureHost } from './lib/safe-net.mjs';
@@ -228,7 +229,8 @@ function attributeDocLinks(rows, docLinks, allowFullSet = true) {
 
 // Parse an ISO-ish date string to epoch ms (date part only); null if unparseable.
 export const pubMs = (isoish) => {
-  const t = Date.parse((isoish || '').slice(0, 10));
+  // day-first (14/10/2026) and Arabic-digit dates count too; before, they read as "no date" and slipped past the filter
+  const t = Date.parse(toIsoDay(isoish) || (isoish || '').slice(0, 10));
   return Number.isNaN(t) ? null : t;
 };
 
@@ -803,7 +805,7 @@ export function toTender(d, { sourceUrl, docLinks, fallbackCountry }) {
     tndrNameAr: d.tndrNameAr || '',
     // Keep the real extracted date (or empty), do NOT default to today here, the
     // sinceDate filter needs to tell "undated" apart from "published now".
-    publishDate: (d.publishDate || '').slice(0, 10),
+    publishDate: toIsoDay(d.publishDate) || (d.publishDate || '').slice(0, 10),
     deadline: d.submissionDeadline || '',
     openingDate: d.openingDate || '',
     tenderPrice:
@@ -1251,25 +1253,37 @@ export async function extractTenderFromUrl(
     const kept = [];
     let older = 0;
     let undated = 0;
+    let noDate = 0;
+    // If this portal shows publish dates for some tenders, one with no date cannot be shown to be in the range, so it is
+    // left out. Only when NO tender on the page has a date (the portal simply does not print them) are they all kept.
+    const portalHasDates = tenders.some((t) => pubMs(t.publishDate) != null);
     for (const t of tenders) {
       const v = dateVerdict(t, cutoff, cutoffEnd);
       if (v === 'older' || v === 'newer') { older++; continue; }
-      if (v === 'undated') undated++;
+      if (v === 'undated') {
+        if (portalHasDates) { noDate++; continue; }
+        undated++;
+      }
       kept.push(t);
     }
     tenders = kept;
     const range = `${sinceDate || '…'} → ${untilDate || '…'}`;
-    log('INFO', `date filter (${range}): ${kept.length - undated} in range, ${undated} undated kept, ${older} outside dropped`);
-    if (!kept.length && !errors.length && older) {
+    log('INFO', `date filter (${range}): ${kept.length - undated} in range, ${undated} undated kept (portal shows no dates), ${noDate} undated dropped, ${older} outside dropped`);
+    if (!kept.length && !errors.length && (older || noDate)) {
       return {
         tenders: [],
         errors: [],
         skipped: true,
-        message: `Nothing published in ${range}, ${older} tender(s) on the page are outside it.`,
+        message: `Nothing found from ${sinceDate || 'the start'} onwards. ${older} tender(s) are older${noDate ? ` and ${noDate} show no publish date, so they were left out` : ''}.`,
       };
     }
-    if (older || undated) {
-      note = `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`;
+    if (older || undated || noDate) {
+      note = [
+        `${kept.length - undated} published inside the dates you chose.`,
+        undated ? `This website does not show publish dates, so ${undated} could not be checked against your dates. Please check them.` : '',
+        older ? `${older} older ones were skipped.` : '',
+        noDate ? `${noDate} with no publish date were left out.` : '',
+      ].filter(Boolean).join(' ');
     }
   }
 
