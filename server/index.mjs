@@ -13,6 +13,8 @@ import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
 import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
+import { Semaphore, KeyedLimiter, hostOf, waitForMemory, sleep, isTransient } from './lib/limiter.mjs';
+import { getSettings, saveSettings, resetSettings } from './lib/settings.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
 import { processAllTenderFiles, processTenderFiles } from './lib/attachments.mjs';
@@ -393,6 +395,26 @@ if (serveBuiltUI) app.use(express.static(distDir));
 
 // ── Claude extraction ──────────────────────────────────────────────────────
 // prompt / JSON recovery / normalisation / DB path live in ./lib/extraction.mjs
+
+// ── Keeping many links at once safe ─────────────────────────────────────────
+// However many links the page sends together, the server itself decides how much runs at once, so a big batch
+// can never exhaust memory, hammer one website, or flood the AI service. Extra links simply wait their turn.
+// The numbers come from Settings in the website (saved in config/settings.json), else from .env, else the built-in defaults.
+const limits = getSettings();
+const LINK_SLOTS = new Semaphore(limits.maxParallelLinks);    // links being read at the same time
+const HOST_SLOTS = new KeyedLimiter(limits.maxPerHost);       // ...and at most this many from one website
+const CLAUDE_SLOTS = new Semaphore(limits.claudeConcurrency); // AI requests in flight at once
+const applyLimits = (v) => { LINK_SLOTS.setMax(v.maxParallelLinks); HOST_SLOTS.setMax(v.maxPerHost); CLAUDE_SLOTS.setMax(v.claudeConcurrency); };
+
+// Anyone signed in may READ the numbers (the "Links at once" box follows the server's limit); only admins change them.
+app.get('/api/settings', (req, res) => res.json(getSettings()));
+app.put('/api/settings', requireRole('admin'), (req, res) => {
+  const next = req.body?.reset === true ? resetSettings() : saveSettings(req.body);
+  applyLimits(next);
+  console.log(`[settings] ${req.user.username} set limits:`, JSON.stringify(next));
+  res.json(next);
+});
+const gatedClaude = { messages: { create: (params, opts) => CLAUDE_SLOTS.run(() => anthropic.messages.create(params, opts)) } };
 
 // Retry transient Anthropic errors (rate limits / overload / network blips).
 // `kind` tags the spend for the usage dashboard (image_extract | translate).
@@ -845,18 +867,53 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     const priorHash = await getPriorHash(conn, url);
     const refs = await loadRefs(conn);
     let rootHash = '';
-    const out = await extractTenderFromUrl(url, anthropic, CLAUDE_MODEL, {
-      refs,
-      fallbackCountry: country ? String(country).toUpperCase() : undefined,
-      sinceDate: dayOk(sinceDate),
-      untilDate: dayOk(untilDate),
-      priorHash,
-      onRootHash: (h) => { rootHash = h; },
-      signal: cancel.signal,
-      log,
-      // undated tenders get their PDF read BEFORE the date filter (see extract-url.mjs)
-      enrichTender: (t) => processTenderFiles(t, { country: country || t.country, anthropic, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log }),
-    });
+    // Wait for a turn: this website first (be polite to it), then an overall slot, then enough free memory.
+    const releaseHost = await HOST_SLOTS.acquire(hostOf(url), cancel.signal);
+    let releaseSlot = null;
+    let out;
+    try {
+      releaseSlot = await LINK_SLOTS.acquire(cancel.signal);
+      await waitForMemory(cancel.signal);
+      // Up to 3 tries. A slow page / reset connection / busy site is retried after a pause; a page that comes back
+      // EMPTY with no reason is looked at once more before it is believed (an overloaded machine can load half a page).
+      for (let attempt = 1; ; attempt++) {
+        let thrown = null;
+        try {
+          out = await extractTenderFromUrl(url, gatedClaude, CLAUDE_MODEL, {
+            refs,
+            fallbackCountry: country ? String(country).toUpperCase() : undefined,
+            sinceDate: dayOk(sinceDate),
+            untilDate: dayOk(untilDate),
+            priorHash,
+            onRootHash: (h) => { rootHash = h; },
+            signal: cancel.signal,
+            log,
+            // undated tenders get their PDF read BEFORE the date filter (see extract-url.mjs)
+            enrichTender: (t) => processTenderFiles(t, { country: country || t.country, anthropic: gatedClaude, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log }),
+          });
+        } catch (err) {
+          if (cancel.signal.aborted) throw err;
+          thrown = err;
+        }
+        const noResult = !thrown && !out.tenders?.length && !out.skipped && !out.unchanged;
+        const transient = thrown ? isTransient(thrown.message) : noResult && out.errors?.length > 0 && out.errors.every((e) => isTransient(e.error));
+        const emptyNoReason = noResult && !out.errors?.length;
+        if (attempt < 3 && (transient || (emptyNoReason && attempt < 2))) {
+          const wait = 3000 * attempt * attempt;
+          log('WARN', `${url} → ${thrown ? thrown.message : transient ? out.errors.map((e) => e.error).join('; ') : 'came back empty'}; trying again in ${wait / 1000}s (attempt ${attempt + 1} of 3)`);
+          await sleep(wait, cancel.signal);
+          continue;
+        }
+        if (thrown) throw thrown;
+        out.attempts = attempt;
+        if (transient) out.retryable = true;      // still failing for a passing reason: the page re-checks it alone later
+        if (emptyNoReason) { out.suspectEmpty = true; out.error = 'No tenders were found on this page'; }
+        break;
+      }
+    } finally {
+      releaseSlot?.();
+      releaseHost();
+    }
     if (cancel.signal.aborted) { log('STOP', `${url} → cancelled by the user after ${((Date.now() - t0) / 1000).toFixed(1)}s`); return; }
     for (const t of out.tenders) {
       if (country) t.country = String(country).toUpperCase();
@@ -865,14 +922,15 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     }
     // Copy each tender's documents/images onto this server (always); reading the
     // PDF with Claude to fill blanks stays behind SCRAPE_FETCH_PDFS (costs a call).
-    await processAllTenderFiles(out.tenders, { anthropic, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log });
+    await processAllTenderFiles(out.tenders, { anthropic: gatedClaude, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log });
     // Remember the page only when it actually produced tenders (or was already
     // known unchanged). Hashing a page that yielded nothing / was date-filtered
     // would make every re-run say "unchanged, skipped" and hide a real failure.
     if (rootHash && (out.tenders.length || out.unchanged)) await saveUrlState(conn, url, rootHash, out.unchanged ? 'unchanged' : 'ok');
     log('DONE', `${url} → ${out.tenders.length} tender(s)${out.unchanged ? ' (unchanged)' : ''}${out.skipped ? ` (skipped: ${out.message})` : ''}${out.errors?.length ? ` · errors: ${out.errors.map((e) => e.error).join('; ')}` : ''} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     // skipped/unchanged (nothing new) is a normal 200 outcome, not an error.
-    res.status(out.tenders.length || out.skipped || out.unchanged ? 200 : 502).json(out);
+    // (an empty page is answered 200 with an explanation, not 502: some proxies replace a 502 body with their own page)
+    res.status(out.tenders.length || out.skipped || out.unchanged || out.suspectEmpty ? 200 : 502).json(out);
   } catch (err) {
     // A cancelled link is not a failure: don't log it as an error or count it against the page.
     if (cancel.signal.aborted) { log('STOP', `${url} → cancelled by the user`); return; }

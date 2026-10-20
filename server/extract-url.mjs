@@ -234,6 +234,16 @@ export const pubMs = (isoish) => {
   return Number.isNaN(t) ? null : t;
 };
 
+// Facebook / Instagram links share ONE signed-in account. Several at once would use that login from many pages
+// together, which looks like a bot and gets the account flagged, so social links always go one at a time
+// (other links are unaffected and keep running in parallel).
+let socialTurn = Promise.resolve();
+const oneSocialAtATime = (fn) => {
+  const run = socialTurn.then(fn, fn);
+  socialTurn = run.catch(() => {});
+  return run;
+};
+
 // Run async `fn` over `items` with at most `n` in flight. Errors are captured
 // per-item so one bad detail page never sinks the batch.
 async function pool(items, n, fn) {
@@ -1040,7 +1050,7 @@ export async function extractTenderFromUrl(
   if (platform) {
     try {
       await assertFetchableUrl(url);
-      return await extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal });
+      return await oneSocialAtATime(() => extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }));
     } catch (err) {
       log('ERROR', `social extraction failed: ${String(err?.message || err).split('\n')[0]}`);
       return { tenders: [], errors: [{ url, error: categorizeError(err) }] };

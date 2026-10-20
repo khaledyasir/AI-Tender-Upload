@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, LogOut, User, Gauge, Users as UsersIcon } from "lucide-react";
+import { ChevronDown, LogOut, User, Gauge, Settings as SettingsIcon, Users as UsersIcon } from "lucide-react";
 import { text, initials } from "./lib";
 import { Role, hasRole } from "./auth";
 
@@ -25,6 +25,7 @@ export function ProfileMenu({
   onOpenProfile,
   onOpenUsage,
   onOpenUsers,
+  onOpenSettings,
   onSignOut,
 }: {
   language: "en" | "ar";
@@ -34,6 +35,7 @@ export function ProfileMenu({
   onOpenProfile: () => void;
   onOpenUsage: () => void;
   onOpenUsers: () => void;
+  onOpenSettings: () => void;
   onSignOut: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -102,6 +104,14 @@ export function ProfileMenu({
                 }}
               >
                 <UsersIcon size={15} /> {text(language, "Manage users", "إدارة المستخدمين")}
+              </button>
+              <button
+                onClick={() => {
+                  setOpen(false);
+                  onOpenSettings();
+                }}
+              >
+                <SettingsIcon size={15} /> {text(language, "Settings", "الإعدادات")}
               </button>
             </>
           )}

@@ -180,3 +180,21 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .rv-site { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 14px 12px; border-radius: 12px; background: linear-gradient(#2a9aa5, #1d727b); color: #fff; font-weight: 800; font-size: 15px; text-decoration: none; box-shadow: 0 4px 12px rgba(29,114,123,.3); transition: transform .1s, box-shadow .15s, filter .15s; }
 .rv-site:hover { filter: brightness(1.08); box-shadow: 0 6px 16px rgba(29,114,123,.4); }
 .rv-site:active { transform: scale(.98); }
+
+.bm-parallel { display: inline-flex; align-items: center; gap: 8px; color: #31575c; font-size: 13px; font-weight: 700; }
+.bm-parallel .sel.sel { width: 74px; min-height: 36px; }
+
+/* admin Settings page */
+.st-panel { padding: 8px 20px 20px; }
+.st-row { display: flex; align-items: center; gap: 16px; padding: 18px 0; border-bottom: 1px solid #e3eded; }
+.st-ico { display: grid; place-items: center; width: 40px; height: 40px; flex: 0 0 auto; border-radius: 10px; background: #e4f1f2; color: #258b95; }
+.st-text { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.st-text strong { color: #173b40; font-size: 15px; }
+.st-text small { color: #6a8587; font-size: 12.5px; line-height: 1.5; }
+.st-step { display: inline-flex; align-items: center; gap: 4px; padding: 4px; border: 1px solid #cbdedd; border-radius: 12px; background: #fff; }
+.st-step button { display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 9px; background: #eaf6f5; color: #1d727b; cursor: pointer; transition: background .12s, color .12s; }
+.st-step button:hover:not(:disabled) { background: #258b95; color: #fff; }
+.st-step button:disabled { opacity: .4; cursor: default; }
+.st-step output { min-width: 44px; text-align: center; font-size: 18px; font-weight: 800; color: #173b40; font-variant-numeric: tabular-nums; }
+.st-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 18px; }
+.st-done { display: inline-flex; align-items: center; gap: 6px; color: #17794c; font-weight: 700; font-size: 13px; }

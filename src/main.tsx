@@ -72,6 +72,7 @@ import { ProfileMenu } from "./ProfileMenu";
 import { Profile } from "./Profile";
 import { Usage } from "./Usage";
 import { Users } from "./Users";
+import { Settings } from "./Settings";
 import { Login } from "./Login";
 import { Scheduled } from "./Scheduled";
 import {
@@ -330,7 +331,7 @@ function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState(0);
   const [previewIdx, setPreviewIdx] = useState(0); // which uploaded file the inline viewer shows
-  const [ingestMode, setIngestMode] = useState<"home" | "images" | "url" | "review" | "approved" | "scheduled" | "profile" | "usage" | "users">("home");
+  const [ingestMode, setIngestMode] = useState<"home" | "images" | "url" | "review" | "approved" | "scheduled" | "profile" | "usage" | "users" | "settings">("home");
   const username = getUser();
   const role = getRole();
   const canWrite = hasRole(role, "editor"); // client-side UX only, server is the real gate on every write route
@@ -357,8 +358,16 @@ function App() {
   useEffect(() => { setPickN(""); }, [queue.length]); // a new / changed list starts at "all of it" again
   const [queueRunning, setQueueRunning] = useState(false);
   const queueStopRef = useRef(false); // set by the Stop button; also checked between links
-  const abortRef = useRef<AbortController | null>(null); // cancels the link being checked right now
-  const jobRef = useRef(""); // id of the link being checked, so Stop can cancel it on the server by name
+  const abortRef = useRef(new Set<AbortController>()); // cancels the links being checked right now
+  const jobRef = useRef(new Set<string>()); // ids of the links being checked, so Stop can cancel them on the server by name
+  // How many links are checked at the same time. Each link is slow (page + documents + AI), so a few in parallel
+  // is the biggest speed-up; remembered on this device.
+  const [parallel, setParallel] = useState(() => { try { return Math.min(4, Math.max(1, Number(localStorage.getItem("tj.parallel")) || 3)); } catch { return 3; } });
+  const [serverMaxLinks, setServerMaxLinks] = useState(4); // what the admin allows the server to read at once
+  useEffect(() => {
+    fetch("/api/settings").then((r) => (r.ok ? r.json() : null)).then((v: { maxParallelLinks?: number } | null) => { if (v?.maxParallelLinks) setServerMaxLinks(v.maxParallelLinks); }).catch(() => {});
+  }, []);
+  const changeParallel = (n: number) => { setParallel(n); try { localStorage.setItem("tj.parallel", String(n)); } catch { /* storage blocked */ } };
   const [stopping, setStopping] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const followRef = useRef(true); // the list scrolls along with the running link until the user scrolls it themselves
@@ -369,6 +378,8 @@ function App() {
     failed: number;
     noNew: number;
     stopped: boolean;
+    slowedTo?: number; // the run backed off to this many at once
+    rechecked?: number; // links looked at a second time on their own
   } | null>(null);
   // Saved bookmarks: the queue persists per country, so uploading a bookmarks
   // file today and coming back tomorrow shows the same list, still clickable
@@ -825,7 +836,7 @@ function App() {
     runId?: string, // groups every link of one batch into a single server-side log file
     signal?: AbortSignal, // Stop cancels the request; the server then closes the browser it opened for this link
     jobId?: string, // lets Stop also tell the server directly which link to cancel
-  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string; aborted?: boolean }> => {
+  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string; aborted?: boolean; recheck?: boolean }> => {
     try {
       const res = await fetch("/api/extract-tender-url", {
         method: "POST",
@@ -841,6 +852,8 @@ function App() {
         unchanged?: boolean; // page is byte-identical to the last successful check, see lib/url-state.mjs
         message?: string;
         note?: string;
+        retryable?: boolean; // the server gave up on a passing problem (slow page, busy site)
+        suspectEmpty?: boolean; // came back empty twice with no reason
       } | null;
       if (data?.skipped || data?.unchanged)
         return { tenders: [], skipped: data.message || "nothing new" };
@@ -848,11 +861,13 @@ function App() {
         return {
           tenders: [],
           error: data?.error || data?.errors?.map((e) => e.error).join("; ") || problemText(res.status, undefined, language),
+          // worth a second look on its own: a passing problem, an empty answer, or a proxy timeout
+          recheck: !!(data?.retryable || data?.suspectEmpty || ([408, 429, 502, 503, 504].includes(res.status) && !data?.errors?.length)),
         };
       return { tenders: data.tenders, note: data.note };
     } catch (err) {
       if (signal?.aborted) return { tenders: [], aborted: true };
-      return { tenders: [], error: friendlyError(err, language) };
+      return { tenders: [], error: friendlyError(err, language), recheck: true }; // connection dropped: look again later
     }
   };
 
@@ -1081,38 +1096,36 @@ function App() {
     let dupCount = 0;
     const savedIds: number[] = [];
     let stopped = false;
-    const logEntries: RunLogEntry[] = [];
     setRunProgress({ done: 0, total: batch.length });
 
-    for (const idx of batch) {
-      if (queueStopRef.current) { stopped = true; break; }
+    // Check ONE link and record the outcome. `again` marks the second look at a link that failed for a passing reason
+    // or came back empty. Returns true when that link should get a second look.
+    const outcomes = new Map<number, RunLogEntry>(); // latest result per link, so a second look replaces the first
+    const processLink = async (idx: number, again: boolean): Promise<boolean | "stopped"> => {
       const item = q[idx];
       const itemStart = Date.now();
-      setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running" } : it)));
+      setQueue((q) => q.map((it, j) => (j === idx ? { ...it, status: "running", note: again ? text(language, "Double-checking this link on its own", "إعادة فحص هذا الرابط منفرداً") : it.note } : it)));
       const ac = new AbortController();
-      abortRef.current = ac;
+      abortRef.current.add(ac);
       const jobId = (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
-      jobRef.current = jobId;
+      jobRef.current.add(jobId);
       if (queueStopRef.current) ac.abort(); // Stop landed between the check above and now
       const out = await extractOneUrl(item.url, runId, ac.signal, jobId);
-      abortRef.current = null;
-      jobRef.current = "";
+      abortRef.current.delete(ac);
+      jobRef.current.delete(jobId);
       const durationMs = Date.now() - itemStart;
       if (out.aborted) {
         // Stopped mid-link: put it back in the list exactly as it was so it can simply be run again.
         setQueue((q) => q.map((it, j) => (j === idx ? item : it)));
-        stopped = true;
-        break;
+        return "stopped";
       }
       let next: QueueItem;
       let tendersSaved = 0;
       // No dedupe against what's already on file, every tender this link
       // yields gets saved as its own row.
       if (out.skipped) {
-        noNew++;
         next = { ...item, status: "skipped", found: 0, note: out.skipped, durationMs, selected: false };
       } else if (out.error) {
-        failed++;
         next = { ...item, status: "failed", found: 0, note: out.error, durationMs };
       } else if (out.tenders.length) {
         const { savedRows, dupes } = await saveExtracted(out.tenders);
@@ -1125,22 +1138,56 @@ function App() {
         next = { ...item, status: "done", found: 0, durationMs, selected: false };
       }
       setQueue((q) => q.map((it, j) => (j === idx ? next : it)));
-      setRunProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
-      logEntries.push({
-        url: item.url,
-        status: next.status,
-        reason: next.note || "",
-        tendersFound: next.found,
-        tendersSaved,
-        durationMs,
-      });
+      if (!again) setRunProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
+      outcomes.set(idx, { url: item.url, status: next.status, reason: next.note || "", tendersFound: next.found, tendersSaved: tendersSaved + (outcomes.get(idx)?.tendersSaved ?? 0), durationMs });
+      return !!out.recheck && next.status === "failed";
+    };
+
+    // Pass 1: several links at once. The server decides how many really run together, and this side backs off by itself:
+    // two links in a row failing for a passing reason (busy site, slow machine) lowers the number for the rest of the run.
+    let allowed = Math.min(parallel, serverMaxLinks, batch.length);
+    let strain = 0;
+    let slowedTo = 0;
+    const recheck: number[] = [];
+    let nextPos = 0;
+    const worker = async (id: number) => {
+      while (true) {
+        if (queueStopRef.current) { stopped = true; return; }
+        if (id >= allowed) return; // this worker was stood down after the run slowed
+        const pos = nextPos++;
+        if (pos >= batch.length) return;
+        const r = await processLink(batch[pos], false);
+        if (r === "stopped") { stopped = true; return; }
+        if (r) {
+          recheck.push(batch[pos]);
+          if (++strain >= 2 && allowed > 1) { allowed--; slowedTo = allowed; strain = 0; }
+        } else strain = 0;
+      }
+    };
+    await Promise.all(Array.from({ length: allowed }, (_, id) => worker(id)));
+
+    // Pass 2: anything flagged is looked at again ONE at a time, now that the load is gone. A second look that finds
+    // tenders replaces the earlier "failed" result.
+    const second = recheck;
+    if (!stopped && second.length) {
+      setRunProgress({ done: 0, total: second.length });
+      for (const idx of second) {
+        if (queueStopRef.current) { stopped = true; break; }
+        const r = await processLink(idx, true);
+        if (r === "stopped") { stopped = true; break; }
+        setRunProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
+      }
     }
+    const logEntries: RunLogEntry[] = batch.map((i) => outcomes.get(i)).filter((e): e is RunLogEntry => !!e);
+    failed = logEntries.filter((e) => e.status === "failed").length;
+    noNew = logEntries.filter((e) => e.status === "skipped").length;
     setQueueRunning(false);
     setStopping(false);
-    abortRef.current = null;
+    abortRef.current.clear();
+    jobRef.current.clear();
     setRunProgress(null);
     const totalMs = Date.now() - runStartedAt;
-    setLastRun({ totalMs, entries: logEntries, savedCount, failed, noNew, stopped });
+    setLastRun({ totalMs, entries: logEntries, savedCount, failed, noNew, stopped, slowedTo: slowedTo || undefined, rechecked: second.length || undefined });
     // Keep a server-side copy of the per-link summary next to the text log (Profile -> Run logs).
     fetch("/api/run-logs/summary", {
       method: "POST",
@@ -1199,11 +1246,11 @@ function App() {
   const stopQueue = () => {
     queueStopRef.current = true;
     setStopping(true);
-    abortRef.current?.abort();
+    abortRef.current.forEach((c) => c.abort());
     // Belt and braces: a proxy in front of the server may not pass on the closed connection, so say it out loud too.
-    if (jobRef.current) {
-      fetch("/api/extract-tender-url/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobId: jobRef.current }), keepalive: true }).catch(() => {});
-    }
+    jobRef.current.forEach((jobId) => {
+      fetch("/api/extract-tender-url/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobId }), keepalive: true }).catch(() => {});
+    });
   };
 
   // Put the ticked failed links back to pending (keeping their last error until the
@@ -1742,6 +1789,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
             onOpenProfile={() => setIngestMode("profile")}
             onOpenUsage={() => setIngestMode("usage")}
             onOpenUsers={() => setIngestMode("users")}
+            onOpenSettings={() => setIngestMode("settings")}
             onSignOut={signOut}
           />
         </div>
@@ -1764,6 +1812,8 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
             <Usage language={language} />
           ) : ingestMode === "users" ? (
             <Users language={language} />
+          ) : ingestMode === "settings" ? (
+            <Settings language={language} onSaved={(v) => setServerMaxLinks(v.maxParallelLinks)} />
           ) : ingestMode === "profile" ? (
             <Profile
               language={language}
@@ -2040,6 +2090,12 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                                 : text(language, "Tick a link to check it", "حدد رابطاً لفحصه")}
                             </button>
                           )}
+                          <label className="bm-parallel" title={text(language, "How many links are checked at the same time. More is faster but uses more of the server and the AI. 3 is a good start.", "عدد الروابط التي تُفحص في الوقت نفسه. كلما زاد كان أسرع لكنه يستهلك موارد أكثر من الخادم والذكاء الاصطناعي. ٣ بداية جيدة.")}>
+                            <span>{text(language, "Links at once", "روابط في نفس الوقت")}</span>
+                            <Select value={Math.min(parallel, serverMaxLinks)} disabled={queueRunning} onChange={(e) => changeParallel(Number(e.target.value))}>
+                              {Array.from({ length: serverMaxLinks }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
+                            </Select>
+                          </label>
                           <span className="bm-hint">
                             <AlertCircle size={18} />
                             <span>
@@ -2201,6 +2257,8 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                           <p className="bm-summary">
                             <Timer size={11} className="bm-summary-icon" />
                             {text(language, `last run took ${(lastRun.totalMs / 1000).toFixed(1)}s`, `استغرق آخر تشغيل ${(lastRun.totalMs / 1000).toFixed(1)} ث`)}
+                            {lastRun.slowedTo ? ` · ${text(language, `slowed down to ${lastRun.slowedTo} at once because the websites were struggling`, `تم التخفيف إلى ${lastRun.slowedTo} في الوقت نفسه لأن المواقع كانت بطيئة`)}` : ""}
+                            {lastRun.rechecked ? ` · ${text(language, `${lastRun.rechecked} link${lastRun.rechecked === 1 ? "" : "s"} double-checked on their own`, `تمت إعادة فحص ${lastRun.rechecked} رابط منفرداً`)}` : ""}
                             {" · "}
                             <button type="button" className="bm-log-link" onClick={downloadRunLog}>
                               <Download size={11} /> {text(language, "Download log", "تنزيل السجل")}

@@ -32,4 +32,5 @@ logs/
 
 # saved Facebook/Instagram sessions (encrypted, but still never commit)
 .social/
-
+# settings an admin saved from the website (per server)
+config/
