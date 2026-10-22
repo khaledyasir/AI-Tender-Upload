@@ -219,6 +219,15 @@ const patchAccount = (platform, patch) => {
   if (a) saveAccount(platform, { ...a, ...patch });
 };
 
+// Signing in to the shared account must never happen twice at once (that is what raises a Facebook checkpoint).
+// Everything else (reading pages) may overlap. One queue per platform.
+const loginQueues = new Map();
+export const withLoginLock = (platform, fn) => {
+  const run = (loginQueues.get(platform) || Promise.resolve()).then(fn, fn);
+  loginQueues.set(platform, run.catch(() => {}));
+  return run;
+};
+
 // ── politeness: page loads START at least a gap apart (so the platforms don't see a burst), but may overlap ──
 let nextSlot = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -490,6 +499,7 @@ export async function collectSocial(url, platform, deps) {
   let acct = loadAccount(platform);
   let loggedInNow = false;
   for (;;) {
+    const sessionStamp = acct?.lastLoginAt || ''; // which sign-in this attempt is using
     const ctx = await deps.newContext(url, acct?.storageState || null);
     let wallStatus = null;
     try {
@@ -572,21 +582,27 @@ export async function collectSocial(url, platform, deps) {
     } finally {
       await ctx.close().catch(() => {});
     }
-    // genuine wall
-    acct = loadAccount(platform);
-    if (acct && !loggedInNow) {
-      const cooling = acct.failedAt && Date.now() - acct.failedAt < COOLDOWN_MS && acct.status !== 'connected';
-      // A session signed in recently is not expired, so this wall is specific to the link (private page, members-only group…).
-      // Re-logging in for every such link is what makes Facebook raise a checkpoint and wipe the good session.
-      const freshSession = acct.status === 'connected' && acct.storageState && Date.now() - Date.parse(acct.lastLoginAt || 0) < COOLDOWN_MS;
-      if (!cooling && !freshSession && acct.status !== 'code_needed') { // code_needed: a login is waiting for its code, don't start another
-        log?.('INFO', `${PLATFORMS[platform].name} login required, signing in with the saved account`);
-        const status = await ensureSession(platform, deps, { force: true });
-        loggedInNow = true;
-        acct = loadAccount(platform);
-        if (status === 'connected') continue; // retry the link once with the new session
+    // genuine wall. Decided one link at a time: if another link signed in while this one was reading, use THAT session
+    // (retry once) instead of signing in again.
+    let retry = false;
+    await withLoginLock(platform, async () => {
+      acct = loadAccount(platform);
+      if (acct && !loggedInNow) {
+        if (acct.status === 'connected' && acct.storageState && (acct.lastLoginAt || '') !== sessionStamp) { retry = true; loggedInNow = true; return; }
+        const cooling = acct.failedAt && Date.now() - acct.failedAt < COOLDOWN_MS && acct.status !== 'connected';
+        // A session signed in recently is not expired, so this wall is specific to the link (private page, members-only group…).
+        // Re-logging in for every such link is what makes Facebook raise a checkpoint and wipe the good session.
+        const freshSession = acct.status === 'connected' && acct.storageState && Date.now() - Date.parse(acct.lastLoginAt || 0) < COOLDOWN_MS;
+        if (!cooling && !freshSession && acct.status !== 'code_needed') { // code_needed: a login is waiting for its code, don't start another
+          log?.('INFO', `${PLATFORMS[platform].name} login required, signing in with the saved account`);
+          const status = await ensureSession(platform, deps, { force: true });
+          loggedInNow = true;
+          acct = loadAccount(platform);
+          if (status === 'connected') retry = true; // retry the link once with the new session
+        }
       }
-    }
+    });
+    if (retry) continue;
     return { rows: [], errors: [{ url, error: wallError(platform, acct?.status, !!acct) }] };
   }
 }

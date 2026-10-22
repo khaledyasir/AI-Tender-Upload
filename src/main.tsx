@@ -365,8 +365,9 @@ function App() {
   const jobRef = useRef(new Set<string>()); // ids of the links being checked, so Stop can cancel them on the server by name
   // How many links are checked at the same time. Only an admin sets it (profile menu > Settings); nobody else can change it.
   const [serverMaxLinks, setServerMaxLinks] = useState(3);
+  const [serverMaxSocial, setServerMaxSocial] = useState(3); // Facebook / Instagram links at once
   useEffect(() => {
-    fetch("/api/settings").then((r) => (r.ok ? r.json() : null)).then((v: { maxParallelLinks?: number } | null) => { if (v?.maxParallelLinks) setServerMaxLinks(v.maxParallelLinks); }).catch(() => {});
+    fetch("/api/settings").then((r) => (r.ok ? r.json() : null)).then((v: { maxParallelLinks?: number; maxSocialLinks?: number } | null) => { if (v?.maxParallelLinks) setServerMaxLinks(v.maxParallelLinks); if (v?.maxSocialLinks) setServerMaxSocial(v.maxSocialLinks); }).catch(() => {});
   }, []);
   const [stopping, setStopping] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
@@ -1162,24 +1163,30 @@ function App() {
     // two links in a row failing for a passing reason (busy site, slow machine) lowers the number for the rest of the run.
     // ask for the admin's current number right now, so a change made a minute ago is used by this run
     let limit = serverMaxLinks;
+    let socialLimit = serverMaxSocial;
     try {
       const r = await fetch("/api/settings");
-      if (r.ok) { limit = Number((await r.json()).maxParallelLinks) || limit; setServerMaxLinks(limit); }
-    } catch { /* keep the number we already have */ }
+      if (r.ok) {
+        const v = (await r.json()) as { maxParallelLinks?: number; maxSocialLinks?: number };
+        limit = Number(v.maxParallelLinks) || limit; setServerMaxLinks(limit);
+        socialLimit = Number(v.maxSocialLinks) || socialLimit; setServerMaxSocial(socialLimit);
+      }
+    } catch { /* keep the numbers we already have */ }
     let allowed = Math.max(1, Math.min(limit, batch.length));
     let strain = 0;
     let slowedTo = 0;
     const recheck: number[] = [];
-    // Facebook / Instagram links use one shared signed-in account, so only ONE of them is ever in flight; while it runs the
-    // other workers take the next ordinary links (they never sit waiting inside a request, where the web server would cut them off).
+    // Facebook / Instagram links share one signed-in account, so no more than the admin's number of them (Settings) are in flight
+    // together; while those run, the other workers take ordinary links (nothing sits waiting inside a request, where the web
+    // server would cut it off).
     const waiting = [...batch];
-    let socialBusy = false;
+    let socialInFlight = 0;
     const takeNext = (): number | null | "wait" => {
       if (!waiting.length) return null;
-      const k = waiting.findIndex((i) => !(socialBusy && isSocialLink(q[i].url)));
+      const k = waiting.findIndex((i) => !(socialInFlight >= socialLimit && isSocialLink(q[i].url)));
       if (k < 0) return "wait";
       const [i] = waiting.splice(k, 1);
-      if (isSocialLink(q[i].url)) socialBusy = true;
+      if (isSocialLink(q[i].url)) socialInFlight++;
       return i;
     };
     const worker = async (id: number) => {
@@ -1191,7 +1198,7 @@ function App() {
         if (got === "wait") { await new Promise((r) => setTimeout(r, 400)); continue; }
         const social = isSocialLink(q[got].url);
         let r: boolean | "stopped";
-        try { r = await processLink(got, false); } finally { if (social) socialBusy = false; }
+        try { r = await processLink(got, false); } finally { if (social) socialInFlight--; }
         if (r === "stopped") { stopped = true; return; }
         if (r) {
           recheck.push(got); // not finished yet: it gets a second look, and counts as done after that
@@ -1864,7 +1871,7 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
           ) : ingestMode === "users" ? (
             <Users language={language} />
           ) : ingestMode === "settings" ? (
-            <Settings language={language} onSaved={(v) => setServerMaxLinks(v.maxParallelLinks)} />
+            <Settings language={language} onSaved={(v) => { setServerMaxLinks(v.maxParallelLinks); setServerMaxSocial(v.maxSocialLinks); }} />
           ) : ingestMode === "profile" ? (
             <Profile
               language={language}

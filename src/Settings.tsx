@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, Gauge, Globe2, Loader, Minus, Plus, RotateCcw, Sparkles, Timer } from "lucide-react";
+import { AlertCircle, CheckCircle2, Gauge, Globe2, Loader, Minus, Plus, RotateCcw, Share2, Sparkles, Timer } from "lucide-react";
 import { friendlyError, problemText, text } from "./lib";
 
 type Lang = "en" | "ar";
-type Limits = { maxParallelLinks: number; maxPerHost: number; claudeConcurrency: number; linkBudgetSeconds: number };
+type Limits = { maxParallelLinks: number; maxPerHost: number; maxSocialLinks: number; claudeConcurrency: number; linkBudgetSeconds: number };
 
 const FIELDS: { key: keyof Limits; min: number; max: number; step?: number; icon: typeof Gauge; en: string; ar: string; helpEn: string; helpAr: string }[] = [
   {
@@ -17,6 +17,12 @@ const FIELDS: { key: keyof Limits; min: number; max: number; step?: number; icon
     en: "Links from the same website at once", ar: "الروابط من الموقع نفسه معاً",
     helpEn: "Keeps the load on a single website low so it does not block you. 2 is a safe number.",
     helpAr: "يُبقي الضغط على الموقع الواحد منخفضاً حتى لا يحظرك. الرقم 2 آمن.",
+  },
+  {
+    key: "maxSocialLinks", min: 1, max: 6, icon: Share2,
+    en: "Facebook / Instagram links at once", ar: "روابط فيسبوك / إنستغرام معاً",
+    helpEn: "They share one signed-in account, so keep it low. Page loads are always spaced out, so 3 is normal. If the account ever gets a security check from Facebook, lower it to 1.",
+    helpAr: "تشترك في حساب واحد مسجَّل الدخول، لذا أبقِ الرقم منخفضاً. تُباعَد عمليات تحميل الصفحات دائماً، فالرقم 3 طبيعي. إذا طلب فيسبوك فحصاً أمنياً للحساب فخفّضه إلى 1.",
   },
   {
     key: "linkBudgetSeconds", min: 30, max: 600, step: 10, icon: Timer,

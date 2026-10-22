@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { extractTenderFromUrl, testSocialLogin, submitSocialCode, categorizeError } from './extract-url.mjs';
 import { inspectFile } from './lib/links-from-file.mjs';
 import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
-import { PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
+import { socialPlatform, PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
 import { Semaphore, KeyedLimiter, hostOf, waitForMemory, sleep, isTransient } from './lib/limiter.mjs';
@@ -880,7 +880,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     const refs = await loadRefs(conn);
     let rootHash = '';
     // Wait for a turn: this website first (be polite to it), then an overall slot, then enough free memory.
-    const releaseHost = await HOST_SLOTS.acquire(hostOf(url), cancel.signal);
+    const releaseHost = socialPlatform(url) ? () => {} : await HOST_SLOTS.acquire(hostOf(url), cancel.signal); // social links have their own limit
     let releaseSlot = null;
     let out;
     try {

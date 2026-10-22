@@ -8,6 +8,8 @@
 //
 // Needs: npm i playwright  &&  npx playwright install chromium
 
+import { Semaphore } from './lib/limiter.mjs';
+import { getSettings } from './lib/settings.mjs';
 import { toIsoDay } from './lib/dates.mjs';
 import { chromium } from 'playwright';
 import crypto from 'node:crypto';
@@ -234,14 +236,13 @@ export const pubMs = (isoish) => {
   return Number.isNaN(t) ? null : t;
 };
 
-// Facebook / Instagram links share ONE signed-in account. Several at once would use that login from many pages
-// together, which looks like a bot and gets the account flagged, so social links always go one at a time
-// (other links are unaffected and keep running in parallel).
-let socialTurn = Promise.resolve();
-const oneSocialAtATime = (fn) => {
-  const run = socialTurn.then(fn, fn);
-  socialTurn = run.catch(() => {});
-  return run;
+// Facebook / Instagram links share ONE signed-in account. A few may run together (admin Settings: "Facebook / Instagram
+// links at once"): their page loads are still spaced out by paced() in lib/social.mjs, so Facebook sees the same
+// steady pace however many run, and signing in is done by one link at a time (withLoginLock). Other links are unaffected.
+const socialSlots = new Semaphore(getSettings().maxSocialLinks);
+const socialLimited = (fn, signal) => {
+  socialSlots.setMax(getSettings().maxSocialLinks); // an admin change applies to the next link
+  return socialSlots.run(fn, signal);
 };
 
 // Run async `fn` over `items` with at most `n` in flight. Errors are captured
@@ -1050,7 +1051,7 @@ export async function extractTenderFromUrl(
   if (platform) {
     try {
       await assertFetchableUrl(url);
-      return await oneSocialAtATime(() => extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }));
+      return await socialLimited(() => extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }), signal);
     } catch (err) {
       log('ERROR', `social extraction failed: ${String(err?.message || err).split('\n')[0]}`);
       return { tenders: [], errors: [{ url, error: categorizeError(err) }] };

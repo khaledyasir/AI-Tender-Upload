@@ -47,3 +47,20 @@ test('KeyedLimiter.setMax reaches limiters that already exist', async () => {
   assert.equal(got, true);
   a(); (await p2)();
 });
+
+test('social limit: a few Facebook / Instagram links at once, clamped 1 to 6', () => {
+  assert.equal(cleanSettings({ maxSocialLinks: 3 }).maxSocialLinks, 3);
+  assert.equal(cleanSettings({ maxSocialLinks: 99 }).maxSocialLinks, 6);
+  assert.equal(cleanSettings({ maxSocialLinks: 0 }).maxSocialLinks, 1);
+});
+
+test('withLoginLock: sign-ins run one after another even when asked together', async () => {
+  const { withLoginLock } = await import('../server/lib/social.mjs');
+  let now = 0, peak = 0;
+  await Promise.all([1, 2, 3].map(() => withLoginLock('facebook', async () => { now++; peak = Math.max(peak, now); await sleep(10); now--; })));
+  assert.equal(peak, 1);
+  // a different platform has its own line
+  let both = 0, bothPeak = 0;
+  await Promise.all(['facebook', 'instagram'].map((p) => withLoginLock(p, async () => { both++; bothPeak = Math.max(bothPeak, both); await sleep(15); both--; })));
+  assert.equal(bothPeak, 2);
+});
