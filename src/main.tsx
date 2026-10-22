@@ -104,6 +104,8 @@ import {
   isImageSrc,
   REQUIRED_FIELDS,
   reviewMissing,
+  tidyLink,
+  cleanLinks,
   getLang,
   saveLang,
   weekAfter,
@@ -391,10 +393,16 @@ function App() {
       .then((d: { items?: QueueItem[] }) => {
         if (stale) return;
         // nothing is running when the page loads, so a link saved as "running" is simply waiting again
-        setQueue(Array.isArray(d.items) ? d.items.map((it) => {
-          const base = it.status === "running" ? { ...it, status: "pending" as const } : it;
+        const seen = new Set<string>();
+        setQueue(Array.isArray(d.items) ? d.items.flatMap((it) => {
+          // links saved before the tidy-up (CSV leftovers, rss.app feeds, trailing slashes) are repaired here, before anything is shown or run
+          const url = tidyLink(it.url);
+          if (!url || seen.has(url)) return [];
+          seen.add(url);
+          const fixed = url === it.url ? it : { ...it, url };
+          const base = fixed.status === "running" ? { ...fixed, status: "pending" as const } : fixed;
           // lists saved before "finished links un-tick themselves": don't re-run what is already done
-          return base.selected === undefined && (base.status === "done" || base.status === "skipped") ? { ...base, selected: false } : base;
+          return [base.selected === undefined && (base.status === "done" || base.status === "skipped") ? { ...base, selected: false } : base];
         }) : []);
         queueLoadedForRef.current = countryCode;
       })
@@ -931,9 +939,10 @@ function App() {
       .catch((e) => setRecentError(friendlyError(e, language)));
   // A list is already loaded and another file arrives: ask whether to merge or switch to the new file.
   const [pendingAdd, setPendingAdd] = useState<{ name: string; links: string[] } | null>(null);
-  const offerLinks = (name: string, links: string[]) => {
+  const offerLinks = (name: string, raw: string[]) => {
+    const links = cleanLinks(raw);
     if (!queue.length || queueRunning) { addLinksToQueue(links, !queueRunning); return; }
-    setPendingAdd({ name, links: Array.from(new Set(links)) });
+    setPendingAdd({ name, links });
   };
   const refreshRecentFiles = () =>
     fetch(`/api/bookmark-files?country=${countryCode}`)
@@ -1008,6 +1017,11 @@ function App() {
       setBmError(fileProblem("no_links"));
       return;
     }
+    found = cleanLinks(found);
+    if (!found.length) {
+      setBmError(fileProblem("no_links"));
+      return;
+    }
     // Remember it (shared, last 10) so anyone can pick it again from "Recent files".
     if (canWrite) {
       fetch("/api/bookmark-files", {
@@ -1023,7 +1037,8 @@ function App() {
   // the "Recent files" picker, the paste box and the single-link "Add to list".
   // `replace` swaps the whole list for these links (picking a recent file) instead of appending.
   // Returns how many links were really added and how many were already in the list.
-  const addLinksToQueue = (found: string[], replace = false): { added: number; dupes: number } => {
+  const addLinksToQueue = (rawFound: string[], replace = false): { added: number; dupes: number } => {
+    const found = cleanLinks(rawFound);
     setUrlError("");
     setUrlNotice("");
     if (!found.length) {

@@ -412,3 +412,33 @@ export const cleanTitle = (input: string) => {
   });
   return out.join(" ");
 };
+
+/* ── Tidy links ──────────────────────────────────────────────────────────────
+   A spreadsheet row such as  https://www.facebook.com/Page/,Facebook,https://rss.app/feeds/x.xml,True,OK
+   can end up in the list as ONE broken "link". A comma that starts the next cell ends the link; rss.app feed
+   addresses are not pages and are dropped; Facebook / Instagram addresses lose their trailing slash.
+   A link that needs no repair is returned exactly as it was, so nothing already checked loses its history. */
+const CELL_COMMA = /,(?=https?:\/\/|[^,\/?#=&\s]{1,30},)/;
+const SOCIAL_HOST = /(^|\.)(facebook\.com|instagram\.com)$/i;
+const FEED_HOST = /(^|\.)rss\.app$/i;
+
+/** The tidy form of one link, or null when it should not be in the list at all. */
+export const tidyLink = (raw: string): string | null => {
+  let out = String(raw || "").trim().split(CELL_COMMA)[0].replace(/[.,;:!?)\]}>*]+$/, "");
+  let host: string;
+  try { host = new URL(out).hostname; } catch { return null; }
+  if (FEED_HOST.test(host)) return null;
+  if (SOCIAL_HOST.test(host)) out = out.replace(/\/+(?=[?#]|$)/, "");
+  return out;
+};
+
+/** Tidy every link, drop the ones that are not pages, and remove repeats (first one wins). */
+export const cleanLinks = (list: string[]) => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    const u = tidyLink(raw);
+    if (u && !seen.has(u)) { seen.add(u); out.push(u); }
+  }
+  return out;
+};
