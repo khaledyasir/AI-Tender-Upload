@@ -364,6 +364,8 @@ function App() {
   const abortRef = useRef(new Set<AbortController>()); // cancels the links being checked right now
   const jobRef = useRef(new Set<string>()); // ids of the links being checked, so Stop can cancel them on the server by name
   // How many links are checked at the same time. Only an admin sets it (profile menu > Settings); nobody else can change it.
+  const [reread, setReread] = useState(false); // also read pages that look unchanged since the last visit
+  const rereadOnceRef = useRef(false); // set by the ▶ button on one row: that link is always read again
   const [serverMaxLinks, setServerMaxLinks] = useState(3);
   const [serverMaxSocial, setServerMaxSocial] = useState(3); // Facebook / Instagram links at once
   useEffect(() => {
@@ -843,13 +845,13 @@ function App() {
     runId?: string, // groups every link of one batch into a single server-side log file
     signal?: AbortSignal, // Stop cancels the request; the server then closes the browser it opened for this link
     jobId?: string, // lets Stop also tell the server directly which link to cancel
-  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string; aborted?: boolean; recheck?: boolean }> => {
+  ): Promise<{ tenders: Partial<Tender>[]; skipped?: string; error?: string; note?: string; aborted?: boolean; recheck?: boolean; fatal?: boolean }> => {
     try {
       const res = await fetch("/api/extract-tender-url", {
         method: "POST",
         signal,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, country: countryCode, sourceId: urlSourceId, sinceDate: sinceDate || undefined, untilDate: untilDate || undefined, runId, jobId }),
+        body: JSON.stringify({ url, country: countryCode, sourceId: urlSourceId, sinceDate: sinceDate || undefined, untilDate: untilDate || undefined, runId, jobId, force: reread || rereadOnceRef.current || undefined }),
       });
       const data = (await res.json().catch(() => null)) as {
         tenders?: Partial<Tender>[];
@@ -859,6 +861,7 @@ function App() {
         unchanged?: boolean; // page is byte-identical to the last successful check, see lib/url-state.mjs
         message?: string;
         note?: string;
+        fatal?: string; // the AI service refused the server's key: every link would fail the same way
         retryable?: boolean; // the server gave up on a passing problem (slow page, busy site)
         suspectEmpty?: boolean; // came back empty twice with no reason
       } | null;
@@ -869,6 +872,7 @@ function App() {
           tenders: [],
           error: data?.error || data?.errors?.map((e) => e.error).join("; ") || problemText(res.status, undefined, language),
           // worth a second look on its own: a passing problem, an empty answer, or a proxy timeout
+          fatal: !!data?.fatal,
           recheck: !!(data?.retryable || data?.suspectEmpty || ([408, 429, 502, 503, 504].includes(res.status) && !data?.errors?.length)),
         };
       return { tenders: data.tenders, note: data.note };
@@ -1084,7 +1088,8 @@ function App() {
     if (queueRunning) return;
     const next = queue.map((it, i) => (i === idx ? { ...it, status: "pending" as const, selected: true } : it));
     setQueue(next);
-    runQueue(next, [idx]);
+    rereadOnceRef.current = true; // checking ONE link on purpose: read it again even if the page looks unchanged
+    runQueue(next, [idx]).finally(() => { rereadOnceRef.current = false; });
   };
 
   // Work through every TICKED link. Each is saved to the DB as soon as it's
@@ -1110,6 +1115,7 @@ function App() {
     let dupCount = 0;
     const savedIds: number[] = [];
     let stopped = false;
+    let fatalMessage = ""; // set when the whole run must stop (AI key rejected)
     setRunProgress({ done: 0, total: batch.length });
     const inRun = new Set(batch);
     setQueue((cur) => cur.map((it, i) => (inRun.has(i) ? { ...it, status: "pending", found: 0, durationMs: undefined, note: undefined } : it)));
@@ -1131,6 +1137,12 @@ function App() {
       abortRef.current.delete(ac);
       jobRef.current.delete(jobId);
       const durationMs = Date.now() - itemStart;
+      if (out.fatal && !fatalMessage) {
+        // Every link would fail the same way (e.g. the AI key is rejected): stop the run now instead of failing them all one by one.
+        fatalMessage = out.error || "";
+        queueStopRef.current = true;
+        abortRef.current.forEach((c) => c.abort());
+      }
       if (out.aborted) {
         // Stopped mid-link: put it back in the list exactly as it was so it can simply be run again.
         setQueue((q) => q.map((it, j) => (j === idx ? item : it)));
@@ -1239,6 +1251,7 @@ function App() {
     abortRef.current.clear();
     jobRef.current.clear();
     setRunProgress(null);
+    if (fatalMessage) void askAlert(`${text(language, "The run was stopped because every link would fail the same way:", "تم إيقاف التشغيل لأن كل الروابط ستفشل بالطريقة نفسها:")}\n\n${fatalMessage}`);
     // anything still showing "running" after an unexpected stop goes back to waiting
     if (crashed) {
       setQueue((cur) => cur.map((it) => (it.status === "running" ? { ...it, status: "pending" } : it)));
@@ -2155,6 +2168,10 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                                 : text(language, "Tick a link to check it", "حدد رابطاً لفحصه")}
                             </button>
                           )}
+                          <label className="bm-reread" title={text(language, "Normally a page that looks the same as last time is skipped to save time. Tick this to read every ticked page again.", "عادةً تُتخطى الصفحة التي تبدو كما كانت في المرة السابقة لتوفير الوقت. فعّل هذا الخيار لقراءة كل الصفحات المحددة من جديد.")}>
+                            <input type="checkbox" checked={reread} onChange={(e) => setReread(e.target.checked)} disabled={queueRunning} />
+                            <span>{text(language, "Read pages again even if they look unchanged", "اقرأ الصفحات من جديد حتى لو بدت دون تغيير")}</span>
+                          </label>
                           <span className="bm-hint">
                             <AlertCircle size={18} />
                             <span>

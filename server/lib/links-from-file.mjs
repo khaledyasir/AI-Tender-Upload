@@ -233,6 +233,16 @@ export function inspectFile(buf, name = '') {
 
 const BROKEN_SOCIAL_EXTRA = /[?#].*$/;
 
+/** The same address with "www." added or removed: many sites only answer on one of the two. '' when it makes no sense. */
+export function alternateWww(url) {
+  try {
+    const p = new URL(url);
+    if (!p.hostname.includes('.') || /^\d+(\.\d+){3}$/.test(p.hostname)) return '';
+    p.hostname = p.hostname.startsWith('www.') ? p.hostname.slice(4) : `www.${p.hostname}`;
+    return p.href;
+  } catch { return ''; }
+}
+
 /**
  * A cleaned-up version of a link that did not open, or the same string when there is nothing to repair:
  * cut at the next CSV cell, drop trailing slashes/punctuation, and for Facebook / Instagram drop tracking

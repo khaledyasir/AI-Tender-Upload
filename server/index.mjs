@@ -15,7 +15,8 @@ import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENT
 import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
 import { Semaphore, KeyedLimiter, hostOf, waitForMemory, sleep, isTransient } from './lib/limiter.mjs';
 import { getSettings, saveSettings, resetSettings } from './lib/settings.mjs';
-import { repairUrl } from './lib/links-from-file.mjs';
+import { isAiAccessProblem } from './extract-url.mjs';
+import { repairUrl, alternateWww } from './lib/links-from-file.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
 import { processAllTenderFiles, processTenderFiles } from './lib/attachments.mjs';
@@ -417,6 +418,16 @@ app.put('/api/settings', requireRole('admin'), (req, res) => {
   res.json(next);
 });
 const gatedClaude = { messages: { create: (params, opts) => CLAUDE_SLOTS.run(() => anthropic.messages.create(params, opts)) } };
+
+// Are there tenders on file that came from this website (same scheme + host)? Used so "page unchanged" never hides a page
+// whose tenders were deleted.
+async function haveTendersFromSite(conn, url) {
+  let origin;
+  try { origin = new URL(url).origin; } catch { return true; }
+  const like = origin.replace(/[%_[]/g, (c) => `[${c}]`) + '%';
+  const r = await conn.request().input('o', sql.NVarChar(500), like).query('SELECT TOP 1 id FROM tenders WHERE source_url LIKE @o');
+  return r.recordset.length > 0;
+}
 
 // Retry transient Anthropic errors (rate limits / overload / network blips).
 // `kind` tags the spend for the usage dashboard (image_extract | translate).
@@ -851,14 +862,17 @@ app.post('/api/extract-tender-url/cancel', requireRole('editor'), (req, res) => 
 });
 
 app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
-  const { url, country, sourceId, sinceDate, untilDate, runId } = req.body || {};
+  const { url, country, sourceId, sinceDate, untilDate, runId, force } = req.body || {};
   const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.slice(0, 80) : '';
   const dayOk = (d) => (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined);
   if (!url || !/^https?:\/\//i.test(url))
     return res.status(400).json({ error: 'Please enter a full web link that starts with http:// or https://' });
   // One file per UI batch (the browser sends the same runId for every link of a run);
   // a lone import without a runId gets its own file.
-  const log = openRunLog('batch', typeof runId === 'string' ? runId : '');
+  const runLog = openRunLog('batch', typeof runId === 'string' ? runId : '');
+  // remember the last thing the page was doing, so a link that runs out of time says WHERE in the run log
+  let lastStep = '';
+  const log = Object.assign((...a) => { lastStep = String(a[1] ?? '').slice(0, 220); return runLog(...a); }, runLog);
   const t0 = Date.now();
   // Stop pressed / tab closed: the response socket closes before we have answered, cancel the browser and Claude work.
   const cancel = new AbortController();
@@ -871,7 +885,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   let lastOut = null; // the latest attempt that found nothing: if time runs out, its REAL reason is reported, not a generic one
   const budgetTimer = setTimeout(() => {
     timedOut = true;
-    log('WARN', `${url} → no answer within ${linkBudgetMs() / 1000}s, answering and stopping`);
+    log('WARN', `${url} → no answer within ${linkBudgetMs() / 1000}s, answering and stopping. Last step: ${lastStep || 'before the page opened (waiting for a free slot?)'}`);
     if (!res.headersSent) {
       const base = lastOut || { tenders: [], errors: [{ url, error: 'The website took too long to answer. Try again later.' }] };
       res.status(200).json({ ...base, retryable: true });
@@ -880,7 +894,13 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   }, linkBudgetMs());
   try {
     const conn = await getConnection();
-    const priorHash = await getPriorHash(conn, url);
+    let priorHash = force ? '' : await getPriorHash(conn, url);
+    // "unchanged since last visit" only makes sense while the tenders from that visit are still on file. If they were
+    // deleted (or never saved), read the page again.
+    if (priorHash && !(await haveTendersFromSite(conn, url))) {
+      log('INFO', 'the page looks unchanged, but no tenders from this website are on file any more, reading it again');
+      priorHash = '';
+    }
     const refs = await loadRefs(conn);
     let rootHash = '';
     // Wait for a turn: this website first (be polite to it), then an overall slot, then enough free memory.
@@ -893,6 +913,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
       // Up to 3 tries. A slow page / reset connection / busy site is retried after a pause; a page that comes back
       // EMPTY with no reason is looked at once more before it is believed (an overloaded machine can load half a page).
       let target = url; // the link actually opened; becomes the tidy form if the original looks broken
+      const triedTargets = new Set([url]);
       for (let attempt = 1; ; attempt++) {
         let thrown = null;
         try {
@@ -921,11 +942,17 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
         // "broken link" (dead address, 404, could not be read): before giving up, try the tidy form of the address
         // once (a CSV leftover such as ",Facebook,https://rss.app/..." or a trailing slash is the usual cause)
         const looksBroken = noResult && out.errors?.length > 0 && out.errors.every((e) => /does not exist|dead|mistyped|could not be read|did not open/i.test(String(e.error)));
-        const tidy = looksBroken ? repairUrl(target) : target;
-        if (looksBroken && tidy !== target) {
-          log('INFO', `${target} looks broken, trying the tidy address ${tidy}`);
-          target = tidy;
-          continue;
+        if (looksBroken) {
+          // the tidy form first; if the address simply does not exist, the same address with / without "www." as well
+          const dnsDead = out.errors.every((e) => /does not exist|dead|mistyped/i.test(String(e.error)));
+          const tidy = repairUrl(target);
+          const next = [tidy, dnsDead ? alternateWww(tidy) : ''].find((c) => c && !triedTargets.has(c));
+          if (next) {
+            log('INFO', `${target} looks broken, trying ${next}`);
+            triedTargets.add(next);
+            target = next;
+            continue;
+          }
         }
         if (attempt < 3 && roomForAnotherTry && (transient || (emptyNoReason && attempt < 2))) {
           const wait = 3000 * attempt * attempt;
@@ -974,7 +1001,8 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     log('FATAL', `${url} → ${err.stack || err.message}`);
     const conn = await getConnection().catch(() => null);
     if (conn) await bumpFail(conn, url).catch(() => {});
-    if (!res.headersSent) res.status(500).json({ error: categorizeError(err) });
+    // an AI key / credit problem hits EVERY link the same way: flag it so the page stops the run and says why
+    if (!res.headersSent) res.status(500).json({ error: categorizeError(err), ...(isAiAccessProblem(err) ? { fatal: 'ai' } : {}) });
   } finally {
     clearTimeout(budgetTimer);
   }

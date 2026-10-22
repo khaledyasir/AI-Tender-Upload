@@ -145,8 +145,19 @@ export const sameHost = (a, b) => { try { return new URL(a).host === new URL(b).
 
 // Turn a raw Playwright/network error into a short, specific reason a
 // non-technical reviewer can act on (shown on hover over a "failed" link).
+/** The AI service refused the server's key, or the account cannot be used: every link will fail the same way. */
+export const isAiAccessProblem = (err) =>
+  /authentication_error|invalid x-api-key|invalid api key|credit balance|permission_error/i.test(String(err?.message || err || ''));
+
 export function categorizeError(err) {
   const msg = String(err?.message || err || '');
+  // The AI service itself (these are not the website's fault, and are shown first so they are never mistaken for it)
+  if (/authentication_error|invalid x-api-key|invalid api key/i.test(msg)) return "The AI service did not accept this server's access key (CLAUDE_API_KEY). It is wrong or expired. Ask your administrator to update it.";
+  if (/credit balance|insufficient.*(credit|fund)/i.test(msg)) return 'The AI account has run out of credit. Ask your administrator to add credit.';
+  if (/permission_error/i.test(msg)) return "The AI account is not allowed to do this. Ask your administrator to check the key's permissions.";
+  if (/rate_limit|overloaded_error|\b529\b/i.test(msg)) return 'The AI service is busy right now. Try again in a minute.';
+  // our server could not even reach the website (a firewall, a block on our address, or the site is down)
+  if (/connect ETIMEDOUT|ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION_TIMED_OUT|connect ENETUNREACH|connect EHOSTUNREACH/i.test(msg)) return "Our server could not connect to this website. It may be down, or it may block our server's address. Open it from your own computer to check.";
   if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED|could not resolve host/i.test(msg)) return 'This website address does not exist. The link is probably dead or mistyped.';
   if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(msg)) return 'The website refused to connect. It may be down right now. Try again later.';
   if (/ERR_CONNECTION_(TIMED_OUT|CLOSED|RESET)|Timeout.*exceeded|ETIMEDOUT|^timeout$/i.test(msg)) return 'The website took too long to answer. Try again later.';
@@ -1084,7 +1095,9 @@ export async function extractTenderFromUrl(
   } catch (err) {
     log('ERROR', `load failed: ${String(err?.message || err).split('\n')[0]}`);
     // A bot wall on this page is on the whole site, hunting for other pages won't help.
-    const fb = /Blocked by bot/.test(String(err?.message)) ? null : await runFallback('Original link failed to load');
+    // Looking for "the site's tender section" on the SAME website cannot help when the website cannot be reached or blocks us
+    const unreachable = /Blocked by bot|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|could not resolve host|ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED/i.test(String(err?.message));
+    const fb = unreachable ? null : await runFallback('Original link failed to load');
     if (fb) return fb;
     return { tenders: [], errors: [{ url, error: categorizeError(err) }] };
   }

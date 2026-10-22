@@ -20,3 +20,11 @@ test('repairUrl: tidy form of a broken-looking link', () => {
   assert.equal(repairUrl('https://www.facebook.com/Page/?ref=x'), 'https://www.facebook.com/Page');
   assert.equal(repairUrl('https://tenders.gov.jo/list/'), 'https://tenders.gov.jo/list/');
 });
+
+test('alternateWww: adds or removes www, leaves IPs and bare words alone', async () => {
+  const { alternateWww } = await import('../server/lib/links-from-file.mjs');
+  assert.equal(alternateWww('http://www.cdd.gov.jo/tender.aspx'), 'http://cdd.gov.jo/tender.aspx');
+  assert.equal(alternateWww('https://cdd.gov.jo/'), 'https://www.cdd.gov.jo/');
+  assert.equal(alternateWww('http://10.0.0.5/x'), '');
+  assert.equal(alternateWww('http://localhost/x'), '');
+});

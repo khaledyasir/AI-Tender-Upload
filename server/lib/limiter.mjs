@@ -82,5 +82,5 @@ export const sleep = (ms, signal) => new Promise((resolve, reject) => {
 
 /** A failure that is about load or a passing glitch (slow page, reset connection, busy site or AI), so trying again can work. */
 export const isTransient = (msg) =>
-  /timeout|timed out|took too long|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|ERR_CONNECTION|ERR_TIMED_OUT|ERR_NETWORK|refused to connect|itself is having problems|asking too often|(429|500|502|503|504|529)|overloaded|rate.?limit|Target (page|closed)|browser has been closed|Navigation failed/i
+  /timeout|timed out|took too long|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|ERR_CONNECTION|ERR_TIMED_OUT|ERR_NETWORK|refused to connect|itself is having problems|asking too often|AI service is busy|(429|500|502|503|504|529)|overloaded|rate.?limit|Target (page|closed)|browser has been closed|Navigation failed/i
     .test(String(msg || ''));

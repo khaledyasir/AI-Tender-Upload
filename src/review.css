@@ -203,3 +203,6 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .run-progress.working::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.45) 50%, transparent 70%); background-size: 200% 100%; animation: rp-shine 1.6s linear infinite; pointer-events: none; }
 @keyframes rp-shine { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .run-progress-note { margin: 6px 0 0; color: #6a8587; font-size: 12.5px; }
+
+.bm-reread { display: inline-flex; align-items: center; gap: 8px; color: #31575c; font-size: 13px; font-weight: 700; cursor: pointer; }
+.bm-reread input { margin: 0; }
