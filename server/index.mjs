@@ -406,6 +406,7 @@ const LINK_SLOTS = new Semaphore(limits.maxParallelLinks);    // links being rea
 const HOST_SLOTS = new KeyedLimiter(limits.maxPerHost);       // ...and at most this many from one website
 const CLAUDE_SLOTS = new Semaphore(limits.claudeConcurrency); // AI requests in flight at once
 const applyLimits = (v) => { LINK_SLOTS.setMax(v.maxParallelLinks); HOST_SLOTS.setMax(v.maxPerHost); CLAUDE_SLOTS.setMax(v.claudeConcurrency); };
+const linkBudgetMs = () => getSettings().linkBudgetSeconds * 1000;
 
 // Anyone signed in may READ the numbers (the "Links at once" box follows the server's limit); only admins change them.
 app.get('/api/settings', (req, res) => res.json(getSettings()));
@@ -863,6 +864,16 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   const cancel = new AbortController();
   res.on('close', () => { if (!res.writableFinished) cancel.abort(); finishJob(jobId); });
   registerJob(jobId, cancel);
+  // A link must ANSWER before the website in front of the app (IIS) gives up on the request (about 2 minutes), otherwise the
+  // person sees a bare "something went wrong" and the work is thrown away anyway. At the budget we answer plainly,
+  // flagged for a second look on its own, and stop the work.
+  let timedOut = false;
+  const budgetTimer = setTimeout(() => {
+    timedOut = true;
+    log('WARN', `${url} → no answer within ${linkBudgetMs() / 1000}s, answering "took too long" and stopping`);
+    if (!res.headersSent) res.status(200).json({ tenders: [], errors: [{ url, error: 'The website took too long to answer. Try again later.' }], retryable: true });
+    cancel.abort();
+  }, linkBudgetMs());
   try {
     const conn = await getConnection();
     const priorHash = await getPriorHash(conn, url);
@@ -944,12 +955,14 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     res.status(out.tenders.length || out.skipped || out.unchanged || out.suspectEmpty ? 200 : 502).json(out);
   } catch (err) {
     // A cancelled link is not a failure: don't log it as an error or count it against the page.
-    if (cancel.signal.aborted) { log('STOP', `${url} → cancelled by the user`); return; }
+    if (cancel.signal.aborted) { log('STOP', `${url} → ${timedOut ? 'stopped at the time budget' : 'cancelled by the user'}`); return; }
     console.error('[extract-url] failed:', err);
     log('FATAL', `${url} → ${err.stack || err.message}`);
     const conn = await getConnection().catch(() => null);
     if (conn) await bumpFail(conn, url).catch(() => {});
-    res.status(500).json({ error: categorizeError(err) });
+    if (!res.headersSent) res.status(500).json({ error: categorizeError(err) });
+  } finally {
+    clearTimeout(budgetTimer);
   }
 });
 

@@ -1,7 +1,7 @@
 {
   "name": "tenderjo-intelligence",
   "private": true,
-  "version": "1.6.3",
+  "version": "1.6.4",
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/postinstall.mjs",

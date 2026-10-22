@@ -362,6 +362,7 @@ export const problemText = (status: number, serverMsg: string | undefined, langu
   if (status === 403) return t("You do not have permission to do this. Ask an administrator if you need access.", "ليست لديك صلاحية لهذا الإجراء. اطلب الصلاحية من المسؤول إن لزم.");
   if (status === 404) return t("We could not find what you asked for. It may have been removed. Refresh the page and try again.", "تعذر العثور على المطلوب. ربما تمت إزالته. حدّث الصفحة وحاول مرة أخرى.");
   if (status === 408 || status === 504) return t("This took too long. Please try again.", "استغرق الأمر وقتاً طويلاً. حاول مرة أخرى.");
+  if (status === 502 || status === 503) return t("The server could not answer in time. This is usually temporary, so please try again in a moment.", "لم يتمكن الخادم من الرد في الوقت المناسب. هذا مؤقت عادةً، حاول مرة أخرى بعد قليل."); // before the generic 5xx text
   if (status === 413) return t("That file is too big. Try a smaller one.", "الملف كبير جداً. جرّب ملفاً أصغر.");
   if (status === 429) return t("Too many requests at once. Wait a minute and try again.", "طلبات كثيرة دفعة واحدة. انتظر دقيقة ثم حاول مرة أخرى.");
   if (status >= 500) return t("Something went wrong on our side." + retry, "حدث خطأ من جانبنا." + retry);
@@ -441,4 +442,9 @@ export const cleanLinks = (list: string[]) => {
     if (u && !seen.has(u)) { seen.add(u); out.push(u); }
   }
   return out;
+};
+
+/** Facebook / Instagram links share one signed-in account, so they are checked one at a time. */
+export const isSocialLink = (url: string) => {
+  try { return SOCIAL_HOST.test(new URL(url).hostname); } catch { return false; }
 };

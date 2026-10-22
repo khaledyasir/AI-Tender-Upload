@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, Gauge, Globe2, Loader, Minus, Plus, RotateCcw, Sparkles } from "lucide-react";
+import { AlertCircle, CheckCircle2, Gauge, Globe2, Loader, Minus, Plus, RotateCcw, Sparkles, Timer } from "lucide-react";
 import { friendlyError, problemText, text } from "./lib";
 
 type Lang = "en" | "ar";
-type Limits = { maxParallelLinks: number; maxPerHost: number; claudeConcurrency: number };
+type Limits = { maxParallelLinks: number; maxPerHost: number; claudeConcurrency: number; linkBudgetSeconds: number };
 
-const FIELDS: { key: keyof Limits; min: number; max: number; icon: typeof Gauge; en: string; ar: string; helpEn: string; helpAr: string }[] = [
+const FIELDS: { key: keyof Limits; min: number; max: number; step?: number; icon: typeof Gauge; en: string; ar: string; helpEn: string; helpAr: string }[] = [
   {
     key: "maxParallelLinks", min: 1, max: 12, icon: Gauge,
     en: "Links read at the same time", ar: "الروابط التي تُقرأ في الوقت نفسه",
@@ -17,6 +17,12 @@ const FIELDS: { key: keyof Limits; min: number; max: number; icon: typeof Gauge;
     en: "Links from the same website at once", ar: "الروابط من الموقع نفسه معاً",
     helpEn: "Keeps the load on a single website low so it does not block you. 2 is a safe number.",
     helpAr: "يُبقي الضغط على الموقع الواحد منخفضاً حتى لا يحظرك. الرقم 2 آمن.",
+  },
+  {
+    key: "linkBudgetSeconds", min: 30, max: 600, step: 10, icon: Timer,
+    en: "Longest a single link may take (seconds)", ar: "أطول وقت مسموح للرابط الواحد (بالثواني)",
+    helpEn: "A link that is not finished by then is stopped and tried again on its own at the end. Keep it BELOW the web server's own limit (IIS stops requests after about 120 seconds), or links fail with \"something went wrong\".",
+    helpAr: "الرابط الذي لا ينتهي خلال هذه المدة يُوقف ثم يُعاد فحصه منفرداً في النهاية. اجعله أقل من حدّ خادم الويب نفسه (IIS يقطع الطلبات بعد نحو 120 ثانية) وإلا ستفشل الروابط برسالة «حدث خطأ».",
   },
   {
     key: "claudeConcurrency", min: 1, max: 20, icon: Sparkles,
@@ -80,9 +86,9 @@ export function Settings({ language, onSaved }: { language: Lang; onSaved?: (v: 
                   <small>{text(language, f.helpEn, f.helpAr)}</small>
                 </div>
                 <div className="st-step" role="group" aria-label={text(language, f.en, f.ar)}>
-                  <button type="button" disabled={v <= f.min || busy} onClick={() => setDraft({ ...draft, [f.key]: v - 1 })} aria-label={tr("Less", "أقل")}><Minus size={16} /></button>
+                  <button type="button" disabled={v <= f.min || busy} onClick={() => setDraft({ ...draft, [f.key]: Math.max(f.min, v - (f.step ?? 1)) })} aria-label={tr("Less", "أقل")}><Minus size={16} /></button>
                   <output>{v}</output>
-                  <button type="button" disabled={v >= f.max || busy} onClick={() => setDraft({ ...draft, [f.key]: v + 1 })} aria-label={tr("More", "أكثر")}><Plus size={16} /></button>
+                  <button type="button" disabled={v >= f.max || busy} onClick={() => setDraft({ ...draft, [f.key]: Math.min(f.max, v + (f.step ?? 1)) })} aria-label={tr("More", "أكثر")}><Plus size={16} /></button>
                 </div>
               </div>
             );

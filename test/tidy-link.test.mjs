@@ -17,3 +17,11 @@ test('cleanLinks: tidy, drop feeds, de-duplicate, keep order', () => {
   assert.deepEqual(cleanLinks([row, 'https://www.facebook.com/Page', 'https://rss.app/feeds/y.xml', 'https://a.jo/x']),
     ['https://www.facebook.com/Page', 'https://a.jo/x']);
 });
+
+test('isSocialLink: Facebook / Instagram (any subdomain) only', async () => {
+  const { isSocialLink } = await import('../src/lib.ts');
+  assert.equal(isSocialLink('https://web.facebook.com/page'), true);
+  assert.equal(isSocialLink('https://www.instagram.com/p/x'), true);
+  assert.equal(isSocialLink('https://tenders.gov.jo/list'), false);
+  assert.equal(isSocialLink('nope'), false);
+});

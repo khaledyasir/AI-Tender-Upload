@@ -106,6 +106,7 @@ import {
   reviewMissing,
   tidyLink,
   cleanLinks,
+  isSocialLink,
   getLang,
   saveLang,
   weekAfter,
@@ -1169,17 +1170,31 @@ function App() {
     let strain = 0;
     let slowedTo = 0;
     const recheck: number[] = [];
-    let nextPos = 0;
+    // Facebook / Instagram links use one shared signed-in account, so only ONE of them is ever in flight; while it runs the
+    // other workers take the next ordinary links (they never sit waiting inside a request, where the web server would cut them off).
+    const waiting = [...batch];
+    let socialBusy = false;
+    const takeNext = (): number | null | "wait" => {
+      if (!waiting.length) return null;
+      const k = waiting.findIndex((i) => !(socialBusy && isSocialLink(q[i].url)));
+      if (k < 0) return "wait";
+      const [i] = waiting.splice(k, 1);
+      if (isSocialLink(q[i].url)) socialBusy = true;
+      return i;
+    };
     const worker = async (id: number) => {
       while (true) {
         if (queueStopRef.current) { stopped = true; return; }
         if (id >= allowed) return; // this worker was stood down after the run slowed
-        const pos = nextPos++;
-        if (pos >= batch.length) return;
-        const r = await processLink(batch[pos], false);
+        const got = takeNext();
+        if (got === null) return;
+        if (got === "wait") { await new Promise((r) => setTimeout(r, 400)); continue; }
+        const social = isSocialLink(q[got].url);
+        let r: boolean | "stopped";
+        try { r = await processLink(got, false); } finally { if (social) socialBusy = false; }
         if (r === "stopped") { stopped = true; return; }
         if (r) {
-          recheck.push(batch[pos]); // not finished yet: it gets a second look, and counts as done after that
+          recheck.push(got); // not finished yet: it gets a second look, and counts as done after that
           if (++strain >= 2 && allowed > 1) { allowed--; slowedTo = allowed; strain = 0; }
         } else {
           strain = 0;

@@ -8,6 +8,8 @@ export const LIMITS = {
   maxParallelLinks: { env: 'MAX_PARALLEL_LINKS', fallback: 4, min: 1, max: 12 },
   maxPerHost: { env: 'MAX_PER_HOST', fallback: 2, min: 1, max: 6 },
   claudeConcurrency: { env: 'CLAUDE_CONCURRENCY', fallback: 6, min: 1, max: 20 },
+  // The website in front of the app (IIS) cuts a request off after about 2 minutes, so a link must answer before that.
+  linkBudgetSeconds: { env: 'LINK_BUDGET_SECONDS', fallback: 110, min: 30, max: 600 },
 };
 
 const clamp = (v, { min, max }) => Math.min(max, Math.max(min, Math.round(Number(v))));

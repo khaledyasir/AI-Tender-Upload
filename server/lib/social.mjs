@@ -602,9 +602,10 @@ async function openProfile(page, url, platform, log) {
   if (platform === 'facebook') {
     try { const m = new URL(tidy || url); if (/^(www\.)?facebook\.com$/i.test(m.hostname)) { m.hostname = 'm.facebook.com'; tries.push(m.href); } } catch { /* not a URL */ }
   }
-  for (const target of tries) {
+  for (const [i, target] of tries.entries()) {
     try {
-      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      // the address as given gets the full wait; the tidy / mobile alternatives are quick tries so a dead page cannot eat minutes
+      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: i === 0 ? 45000 : 15000 });
       if (target !== url) log?.('INFO', `opened the tidy address instead: ${target}`);
       return true;
     } catch (err) {
