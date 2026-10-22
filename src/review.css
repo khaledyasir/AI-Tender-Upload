@@ -198,3 +198,8 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .st-step output { min-width: 44px; text-align: center; font-size: 18px; font-weight: 800; color: #173b40; font-variant-numeric: tabular-nums; }
 .st-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 18px; }
 .st-done { display: inline-flex; align-items: center; gap: 6px; color: #17794c; font-weight: 700; font-size: 13px; }
+
+/* run progress: a moving shine so it is clear the run is alive even when no link has finished for a while */
+.run-progress.working::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.45) 50%, transparent 70%); background-size: 200% 100%; animation: rp-shine 1.6s linear infinite; pointer-events: none; }
+@keyframes rp-shine { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+.run-progress-note { margin: 6px 0 0; color: #6a8587; font-size: 12.5px; }

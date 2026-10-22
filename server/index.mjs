@@ -15,6 +15,7 @@ import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENT
 import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
 import { Semaphore, KeyedLimiter, hostOf, waitForMemory, sleep, isTransient } from './lib/limiter.mjs';
 import { getSettings, saveSettings, resetSettings } from './lib/settings.mjs';
+import { repairUrl } from './lib/links-from-file.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
 import { processAllTenderFiles, processTenderFiles } from './lib/attachments.mjs';
@@ -876,10 +877,11 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
       await waitForMemory(cancel.signal);
       // Up to 3 tries. A slow page / reset connection / busy site is retried after a pause; a page that comes back
       // EMPTY with no reason is looked at once more before it is believed (an overloaded machine can load half a page).
+      let target = url; // the link actually opened; becomes the tidy form if the original looks broken
       for (let attempt = 1; ; attempt++) {
         let thrown = null;
         try {
-          out = await extractTenderFromUrl(url, gatedClaude, CLAUDE_MODEL, {
+          out = await extractTenderFromUrl(target, gatedClaude, CLAUDE_MODEL, {
             refs,
             fallbackCountry: country ? String(country).toUpperCase() : undefined,
             sinceDate: dayOk(sinceDate),
@@ -898,6 +900,15 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
         const noResult = !thrown && !out.tenders?.length && !out.skipped && !out.unchanged;
         const transient = thrown ? isTransient(thrown.message) : noResult && out.errors?.length > 0 && out.errors.every((e) => isTransient(e.error));
         const emptyNoReason = noResult && !out.errors?.length;
+        // "broken link" (dead address, 404, could not be read): before giving up, try the tidy form of the address
+        // once (a CSV leftover such as ",Facebook,https://rss.app/..." or a trailing slash is the usual cause)
+        const looksBroken = noResult && out.errors?.length > 0 && out.errors.every((e) => /does not exist|dead|mistyped|could not be read|did not open/i.test(String(e.error)));
+        const tidy = looksBroken ? repairUrl(target) : target;
+        if (looksBroken && tidy !== target) {
+          log('INFO', `${target} looks broken, trying the tidy address ${tidy}`);
+          target = tidy;
+          continue;
+        }
         if (attempt < 3 && (transient || (emptyNoReason && attempt < 2))) {
           const wait = 3000 * attempt * attempt;
           log('WARN', `${url} → ${thrown ? thrown.message : transient ? out.errors.map((e) => e.error).join('; ') : 'came back empty'}; trying again in ${wait / 1000}s (attempt ${attempt + 1} of 3)`);

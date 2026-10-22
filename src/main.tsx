@@ -468,7 +468,7 @@ function App() {
     } catch { /* private window / storage blocked, filters just won't persist */ }
   }, [FILTER_KEY, originFilter, sourceFilter, entityFilter, noticeFilter, statusFilter, completeness, deadFrom, deadTo, sortBy]);
   const [report, setReport] = useState<RunReportData | null>(null); // end-of-run popup
-  const [runProgress, setRunProgress] = useState<{ done: number; total: number } | null>(null);
+  const [runProgress, setRunProgress] = useState<{ done: number; total: number; second?: boolean } | null>(null);
   const [uploadedImagePreviews, setUploadedImagePreviews] = useState<string[]>([]);
   const [editingTenderId, setEditingTenderId] = useState<number | null>(null);
   const [tenderEdits, setTenderEdits] = useState<Record<number, Partial<Tender>>>({});
@@ -1138,7 +1138,6 @@ function App() {
         next = { ...item, status: "done", found: 0, durationMs, selected: false };
       }
       setQueue((q) => q.map((it, j) => (j === idx ? next : it)));
-      if (!again) setRunProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
       outcomes.set(idx, { url: item.url, status: next.status, reason: next.note || "", tendersFound: next.found, tendersSaved: tendersSaved + (outcomes.get(idx)?.tendersSaved ?? 0), durationMs });
       return !!out.recheck && next.status === "failed";
     };
@@ -1165,18 +1164,29 @@ function App() {
         const r = await processLink(batch[pos], false);
         if (r === "stopped") { stopped = true; return; }
         if (r) {
-          recheck.push(batch[pos]);
+          recheck.push(batch[pos]); // not finished yet: it gets a second look, and counts as done after that
           if (++strain >= 2 && allowed > 1) { allowed--; slowedTo = allowed; strain = 0; }
-        } else strain = 0;
+        } else {
+          strain = 0;
+          setRunProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
+        }
       }
     };
-    await Promise.all(Array.from({ length: allowed }, (_, id) => worker(id)));
+    let crashed = false;
+    try {
+      await Promise.all(Array.from({ length: allowed }, (_, id) => worker(id)));
+    } catch (err) {
+      crashed = true; // keep going to the clean-up below so the page is not left "running" forever
+      console.error("Link run stopped unexpectedly:", err);
+      queueStopRef.current = true;
+      stopped = true;
+    }
 
     // Pass 2: anything flagged is looked at again ONE at a time, now that the load is gone. A second look that finds
     // tenders replaces the earlier "failed" result.
     const second = recheck;
-    if (!stopped && second.length) {
-      setRunProgress({ done: 0, total: second.length });
+    if (!stopped && !crashed && second.length) {
+      setRunProgress((p) => (p ? { ...p, second: true } : p));
       for (const idx of second) {
         if (queueStopRef.current) { stopped = true; break; }
         const r = await processLink(idx, true);
@@ -1192,6 +1202,11 @@ function App() {
     abortRef.current.clear();
     jobRef.current.clear();
     setRunProgress(null);
+    // anything still showing "running" after an unexpected stop goes back to waiting
+    if (crashed) {
+      setQueue((cur) => cur.map((it) => (it.status === "running" ? { ...it, status: "pending" } : it)));
+      void askAlert(text(language, "The run stopped unexpectedly. Links that were not finished are back in the list. Press Check to continue.", "توقف التشغيل بشكل غير متوقع. الروابط غير المكتملة عادت إلى القائمة. اضغط فحص للمتابعة."));
+    }
     const totalMs = Date.now() - runStartedAt;
     setLastRun({ totalMs, entries: logEntries, savedCount, failed, noNew, stopped, slowedTo: slowedTo || undefined, rechecked: second.length || undefined });
     // Keep a server-side copy of the per-link summary next to the text log (Profile -> Run logs).
@@ -2047,10 +2062,17 @@ Type DELETE to confirm.`, `سيتم حذف ${ids.length} عطاء نهائياً
                     <p className="step-empty">{text(language, "Your links will appear here once you add them in step 1.", "ستظهر روابطك هنا بعد إضافتها في الخطوة ١.")}</p>
                   )}
                   {queueRunning && runProgress && (
-                    <div className="run-progress" role="progressbar" aria-valuenow={runProgress.done} aria-valuemax={runProgress.total}>
-                      <span style={{ width: `${Math.round((runProgress.done / Math.max(1, runProgress.total)) * 100)}%` }} />
-                      <b>{runProgress.done}/{runProgress.total}</b>
-                    </div>
+                    <>
+                      <div className="run-progress working" role="progressbar" aria-valuenow={runProgress.done} aria-valuemax={runProgress.total}>
+                        <span style={{ width: `${Math.round((runProgress.done / Math.max(1, runProgress.total)) * 100)}%` }} />
+                        <b>{runProgress.done}/{runProgress.total}</b>
+                      </div>
+                      <p className="run-progress-note">
+                        {runProgress.second
+                          ? text(language, "Double-checking the links that had a problem, one at a time. This is the last step.", "إعادة فحص الروابط التي واجهت مشكلة، واحداً واحداً. هذه الخطوة الأخيرة.")
+                          : text(language, `${queue.filter((it) => it.status === "running").length} being read right now. A link only counts as done when it has finished.`, `${queue.filter((it) => it.status === "running").length} قيد القراءة الآن. لا يُحتسب الرابط إلا بعد انتهائه.`)}
+                      </p>
+                    </>
                   )}
                   {queue.length > 0 && (() => {
                     const tickedIdx = queue.map((it, i) => (it.selected !== false && it.status !== "running" ? i : -1)).filter((i) => i >= 0);

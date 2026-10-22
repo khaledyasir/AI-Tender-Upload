@@ -26,7 +26,7 @@ const failedWork = (compressedBytes, limit) => Math.min(limit, compressedBytes *
 const looksLikeZlib = (b) => b.length > 2 && (b[0] & 0x0f) === 8 && ((b[0] << 8) | b[1]) % 31 === 0;
 
 // Namespace / schema URLs that appear inside every Office file and are never links the user means.
-const NOISE_HOSTS = /(^|\.)(schemas\.openxmlformats\.org|schemas\.microsoft\.com|schemas\.xmlsoap\.org|w3\.org|purl\.org|openoffice\.org|ns\.adobe\.com|docs\.oasis-open\.org|oasis-open\.org|xml\.org|openxmlformats\.org|apache\.org|mozilla\.org)$/i;
+const NOISE_HOSTS = /(^|\.)(rss\.app|schemas\.openxmlformats\.org|schemas\.microsoft\.com|schemas\.xmlsoap\.org|w3\.org|purl\.org|openoffice\.org|ns\.adobe\.com|docs\.oasis-open\.org|oasis-open\.org|xml\.org|openxmlformats\.org|apache\.org|mozilla\.org)$/i;
 
 const URL_RE = /https?:\/\/[^\s<>"'`\\^{}|\u0000-\u001f\u007f-\u009f]+/gi;
 
@@ -34,6 +34,23 @@ const decodeEntities = (s) =>
   s.replace(/&amp;/gi, '&').replace(/&quot;/gi, '"').replace(/&#x27;|&apos;/gi, "'").replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
     .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
     .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+
+// A spreadsheet row such as
+//   https://www.facebook.com/Page/,Facebook,https://rss.app/feeds/x.xml,True,OK
+// has no spaces, so it matches as ONE giant "link". A comma that starts the next cell (a second link, or a short word
+// followed by another comma) ends the link. Commas inside a real address (/place/Foo,+Bar) are left alone.
+const CELL_COMMA = /,(?=https?:\/\/|[^,\/?#=&\s]{1,30},)/;
+const SOCIAL_HOST = /(^|\.)(facebook\.com|instagram\.com)$/i;
+
+/** A Facebook / Instagram address without its trailing slash(es): ".../Page/" and ".../Page" are the same page. */
+const tidySocial = (href) => {
+  try {
+    const p = new URL(href);
+    if (!SOCIAL_HOST.test(p.hostname)) return href;
+    p.pathname = p.pathname.replace(/\/+$/, '') || '/';
+    return p.pathname === '/' ? p.href : p.href.replace(/\/$/, '');
+  } catch { return href; }
+};
 
 /** Normalise one raw match: decode entities, strip trailing punctuation, reject non-links / schema noise. */
 function clean(raw) {
@@ -44,7 +61,7 @@ function clean(raw) {
     const p = new URL(u);
     if (!/^https?:$/.test(p.protocol) || !p.hostname.includes('.')) return null;
     if (NOISE_HOSTS.test(p.hostname)) return null;
-    return p.href;
+    return tidySocial(p.href);
   } catch {
     return null;
   }
@@ -54,10 +71,14 @@ function clean(raw) {
 export function linksInText(text) {
   const out = new Set();
   let seen = 0;
-  for (const m of text.matchAll(URL_RE)) {
-    const u = clean(m[0]);
-    if (u) out.add(u);
-    if (out.size >= MAX_LINKS || ++seen >= MAX_MATCHES) break;
+  outer: for (const m of text.matchAll(URL_RE)) {
+    // one match can hold several cells of a CSV row: take each piece that is itself a link
+    for (const piece of m[0].split(CELL_COMMA)) {
+      if (!/^https?:\/\//i.test(piece)) continue;
+      const u = clean(piece);
+      if (u) out.add(u);
+      if (out.size >= MAX_LINKS || ++seen >= MAX_MATCHES) break outer;
+    }
   }
   return [...out];
 }
@@ -208,4 +229,22 @@ export function inspectFile(buf, name = '') {
   // a binary we don't recognise (not an old Office file): this isn't a document we can read
   if (res.kind === 'binary' && !startsWith(buf, ...OLE2)) return { ...res, problem: 'unsupported' };
   return { ...res, problem: 'no_links' };
+}
+
+const BROKEN_SOCIAL_EXTRA = /[?#].*$/;
+
+/**
+ * A cleaned-up version of a link that did not open, or the same string when there is nothing to repair:
+ * cut at the next CSV cell, drop trailing slashes/punctuation, and for Facebook / Instagram drop tracking
+ * parameters. Used to try a broken-looking link once more in its tidy form.
+ */
+export function repairUrl(url) {
+  const first = String(url || '').split(CELL_COMMA)[0].trim();
+  const cleaned = clean(first);
+  if (!cleaned) return String(url || '');
+  try {
+    const p = new URL(cleaned);
+    if (SOCIAL_HOST.test(p.hostname)) return tidySocial(p.origin + p.pathname).replace(BROKEN_SOCIAL_EXTRA, '');
+    return cleaned;
+  } catch { return cleaned; }
 }

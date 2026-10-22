@@ -9,6 +9,7 @@
 // the API serves statically), AES-256-GCM with SOCIAL_SESSION_KEY. Passwords are never
 // returned by any API and never logged.
 
+import { repairUrl } from './links-from-file.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -494,7 +495,8 @@ export async function collectSocial(url, platform, deps) {
     try {
       const page = await ctx.newPage();
       await paced(limits.pageGapMs ?? 3000);
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const opened = await openProfile(page, url, platform, log);
+      if (!opened) return { rows: [], errors: [{ url, error: `${PLATFORMS[platform].name} did not open this page. The link may be wrong, private or removed. Open it in your browser to check it.` }], loggedInNow };
       await page.waitForTimeout(2500);
       let read = await readPage(page, platform);
       const walled = () => isLoginWall({ url: page.url(), title: read.title, bodyText: read.bodyText, hasPostContent: read.hasContent });
@@ -587,6 +589,29 @@ export async function collectSocial(url, platform, deps) {
     }
     return { rows: [], errors: [{ url, error: wallError(platform, acct?.status, !!acct) }] };
   }
+}
+
+/**
+ * Open a page / profile. If that fails, try its tidy form (CSV leftovers and tracking removed) and, on Facebook, the
+ * mobile site, before giving up. Returns false when nothing opened: the caller reports it, it never throws.
+ */
+async function openProfile(page, url, platform, log) {
+  const tidy = repairUrl(url);
+  const tries = [url];
+  if (tidy && tidy !== url) tries.push(tidy);
+  if (platform === 'facebook') {
+    try { const m = new URL(tidy || url); if (/^(www\.)?facebook\.com$/i.test(m.hostname)) { m.hostname = 'm.facebook.com'; tries.push(m.href); } } catch { /* not a URL */ }
+  }
+  for (const target of tries) {
+    try {
+      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (target !== url) log?.('INFO', `opened the tidy address instead: ${target}`);
+      return true;
+    } catch (err) {
+      log?.('WARN', `could not open ${target}: ${String(err?.message || err).split('\n')[0]}`);
+    }
+  }
+  return false;
 }
 
 /** Tender rows from ONE post: its caption first, then (picture-only post / no tender in the text) its images. */

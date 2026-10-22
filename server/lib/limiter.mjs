@@ -55,8 +55,8 @@ export class KeyedLimiter {
 
 export const hostOf = (url) => { try { return new URL(url).host.toLowerCase().replace(/^www\./, ''); } catch { return 'unknown'; } };
 
-/** Wait until at least `minMb` of RAM is free (checked every second), but never longer than `maxWaitMs`. */
-export async function waitForMemory(signal, minMb = 400, maxWaitMs = 60_000) {
+/** Wait (at most `maxWaitMs`) until `minMb` of RAM is free. A busy database server keeps free RAM low, so this is a gentle brake, never a long stall. */
+export async function waitForMemory(signal, minMb = 250, maxWaitMs = 15_000) {
   const until = Date.now() + maxWaitMs;
   while (os.freemem() < minMb * 1024 * 1024 && Date.now() < until) {
     if (signal?.aborted) throw abortError();
