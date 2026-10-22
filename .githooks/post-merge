@@ -27,3 +27,23 @@ elif sc.exe query "${TENDERJO_SERVICE:-TenderJoIntelligence}" >/dev/null 2>&1; t
 else
   echo "[update] done - restart the server (no PM2 app 'tenderjo' or Windows service 'TenderJoIntelligence' found)"
 fi
+
+# IIS: the website in front of the app (IIS Manager > the site > Manage Website > Restart). Done last so it serves the new
+# build. The site name is TENDERJO_IIS_SITE, or the <site> in C:\inetpub\vhosts\<site>\httpdocs. TENDERJO_IIS_SITE=off skips it.
+# Like the service restart above, it needs an elevated (Administrator) prompt.
+iis_site="${TENDERJO_IIS_SITE:-}"
+if [ -z "$iis_site" ]; then
+  case "$PWD" in
+    */inetpub/vhosts/*/*) iis_site="$(basename "$(dirname "$PWD")")" ;;
+  esac
+fi
+appcmd="$(cygpath -u "${SYSTEMROOT:-C:\Windows}" 2>/dev/null)/System32/inetsrv/appcmd.exe"
+if [ -n "$iis_site" ] && [ "$iis_site" != "off" ] && [ -x "$appcmd" ]; then
+  echo "[update] restarting IIS site '$iis_site'"
+  "$appcmd" stop site "$iis_site" >/dev/null
+  if "$appcmd" start site "$iis_site" >/dev/null; then
+    echo "[update] IIS site '$iis_site' restarted"
+  else
+    echo "[update] could not restart IIS site '$iis_site' - use an Administrator prompt, or restart it in IIS Manager (Manage Website > Restart)"
+  fi
+fi
