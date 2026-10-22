@@ -1010,7 +1010,7 @@ export async function extractTenderFromUrl(
   url,
   anthropic,
   model = process.env.CLAUDE_MODEL || 'claude-sonnet-5',
-  { maxDetailPages = 25, fallbackCountry, sinceDate, untilDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender, signal } = {},
+  { maxDetailPages = 25, fallbackCountry, sinceDate, untilDate, priorHash, onRootHash, isFallback = false, refs, log = () => {}, enrichTender, signal, deadlineAt = 0 } = {},
 ) {
   // A "dead" link is often NOT a network failure, most portals serve a normal
   // 200 for a moved/retired page (soft-404, generic homepage), which loads
@@ -1021,6 +1021,8 @@ export async function extractTenderFromUrl(
   // in order. Never a fallback of a fallback.
   // Stop pressed (or the browser tab gone): every step below checks this before starting new work.
   const cancelled = () => !!signal?.aborted;
+  // Soft deadline: past it, no NEW page is opened (more list pages, detail pages, documents), and what is already read is kept.
+  const pastDeadline = () => deadlineAt > 0 && Date.now() > deadlineAt;
   const stopIfCancelled = () => { if (cancelled()) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' }); };
   const runFallback = async (why, pageAnchors) => {
     if (isFallback || cancelled()) return null;
@@ -1029,12 +1031,12 @@ export async function extractTenderFromUrl(
     log('INFO', `candidates: ${cands.length ? cands.map((c) => `${c.href} (${c.via})`).join(' | ') : 'none found'}`);
     let tried = 0;
     for (const c of cands) {
-      if (tried++ >= 3) break;
+      if (tried++ >= 3 || pastDeadline()) break;
       try { await assertFetchableUrl(c.href); } catch { continue; }
       log('INFO', `trying candidate ${c.href}`);
       if (cancelled()) return null;
       const result = await extractTenderFromUrl(c.href, anthropic, model, {
-        maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log, signal,
+        maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log, signal, deadlineAt,
       });
       if (result.tenders.length || result.skipped) {
         const fbNote = `${why}, found the tenders at ${c.href} (${c.via})`;
@@ -1067,6 +1069,7 @@ export async function extractTenderFromUrl(
     const paginate = {
       maxPages: Math.max(1, Math.min(10, parseInt(process.env.LIST_PAGES || '5', 10) || 5)),
       shouldContinue: (text, n) => {
+        if (pastDeadline()) return false;
         const ds = datesIn(text);
         if (!ds.length) return false;
         if (Number.isNaN(pivot)) {
@@ -1170,7 +1173,9 @@ export async function extractTenderFromUrl(
   log('INFO', `detail links: ${detailLinks.length}${isIndex ? ' → crawling them' : rootRich ? ' (listing already rich, not crawling)' : ' (none / url is itself a detail page)'}`);
 
   if (isIndex) {
+    let skippedForTime = 0;
     const results = await pool(detailLinks, 3, async (link) => {
+      if (pastDeadline()) { skippedForTime++; return null; } // out of time: keep what the other pages gave
       await assertFetchableUrl(link);
       stopIfCancelled();
       const page = await renderPage(link, { log, signal });
@@ -1185,9 +1190,10 @@ export async function extractTenderFromUrl(
       };
     });
     for (const r of results) {
-      if (r.ok) pages.push(r.value);
+      if (r.ok) { if (r.value) pages.push(r.value); }
       else { errors.push({ url: r.item, error: categorizeError({ message: r.error }) }); log('WARN', `detail ${r.item} failed: ${r.error}`); }
     }
+    if (skippedForTime) log('WARN', `time budget reached: ${skippedForTime} detail page(s) not opened, keeping what was read`);
   }
 
   // A thin listing row ("Tender Announcement 30-9-2026": no number, no dates) that
@@ -1252,7 +1258,7 @@ export async function extractTenderFromUrl(
     const undated = tenders.filter((t) => pubMs(t.publishDate) == null && (t.attachmentUrls || []).length);
     if (undated.length) {
       log('INFO', `${undated.length} tender(s) have no publish date, reading their documents to find it`);
-      await pool(undated, 4, (t) => (cancelled() ? null : enrichTender(t)));
+      await pool(undated, 4, (t) => (cancelled() || pastDeadline() ? null : enrichTender(t)));
     }
   }
 

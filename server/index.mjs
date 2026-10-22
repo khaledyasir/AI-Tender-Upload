@@ -868,10 +868,14 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
   // person sees a bare "something went wrong" and the work is thrown away anyway. At the budget we answer plainly,
   // flagged for a second look on its own, and stop the work.
   let timedOut = false;
+  let lastOut = null; // the latest attempt that found nothing: if time runs out, its REAL reason is reported, not a generic one
   const budgetTimer = setTimeout(() => {
     timedOut = true;
-    log('WARN', `${url} → no answer within ${linkBudgetMs() / 1000}s, answering "took too long" and stopping`);
-    if (!res.headersSent) res.status(200).json({ tenders: [], errors: [{ url, error: 'The website took too long to answer. Try again later.' }], retryable: true });
+    log('WARN', `${url} → no answer within ${linkBudgetMs() / 1000}s, answering and stopping`);
+    if (!res.headersSent) {
+      const base = lastOut || { tenders: [], errors: [{ url, error: 'The website took too long to answer. Try again later.' }] };
+      res.status(200).json({ ...base, retryable: true });
+    }
     cancel.abort();
   }, linkBudgetMs());
   try {
@@ -901,6 +905,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
             onRootHash: (h) => { rootHash = h; },
             signal: cancel.signal,
             log,
+            deadlineAt: t0 + linkBudgetMs() * 0.7, // after this, no new pages are opened; what was read is kept and returned
             // undated tenders get their PDF read BEFORE the date filter (see extract-url.mjs)
             enrichTender: (t) => processTenderFiles(t, { country: country || t.country, anthropic: gatedClaude, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log }),
           });
@@ -911,6 +916,8 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
         const noResult = !thrown && !out.tenders?.length && !out.skipped && !out.unchanged;
         const transient = thrown ? isTransient(thrown.message) : noResult && out.errors?.length > 0 && out.errors.every((e) => isTransient(e.error));
         const emptyNoReason = noResult && !out.errors?.length;
+        if (noResult) lastOut = out;
+        const roomForAnotherTry = Date.now() - t0 < linkBudgetMs() * 0.45; // a retry that cannot finish in time only hides the real reason
         // "broken link" (dead address, 404, could not be read): before giving up, try the tidy form of the address
         // once (a CSV leftover such as ",Facebook,https://rss.app/..." or a trailing slash is the usual cause)
         const looksBroken = noResult && out.errors?.length > 0 && out.errors.every((e) => /does not exist|dead|mistyped|could not be read|did not open/i.test(String(e.error)));
@@ -920,7 +927,7 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
           target = tidy;
           continue;
         }
-        if (attempt < 3 && (transient || (emptyNoReason && attempt < 2))) {
+        if (attempt < 3 && roomForAnotherTry && (transient || (emptyNoReason && attempt < 2))) {
           const wait = 3000 * attempt * attempt;
           log('WARN', `${url} → ${thrown ? thrown.message : transient ? out.errors.map((e) => e.error).join('; ') : 'came back empty'}; trying again in ${wait / 1000}s (attempt ${attempt + 1} of 3)`);
           await sleep(wait, cancel.signal);
@@ -944,7 +951,14 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
     }
     // Copy each tender's documents/images onto this server (always); reading the
     // PDF with Claude to fill blanks stays behind SCRAPE_FETCH_PDFS (costs a call).
-    await processAllTenderFiles(out.tenders, { anthropic: gatedClaude, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log });
+    // Copying documents is the last step; give it only the time that is left, and keep the tenders if it runs out.
+    const timeLeft = linkBudgetMs() - (Date.now() - t0) - 8000;
+    if (timeLeft > 3000) {
+      await Promise.race([
+        processAllTenderFiles(out.tenders, { anthropic: gatedClaude, model: CLAUDE_MODEL, enrich: PDF_ENRICH, log }),
+        sleep(timeLeft, cancel.signal).catch(() => {}),
+      ]);
+    } else log('WARN', `${url} → no time left to copy documents, tenders returned with their original document links`);
     // Remember the page only when it actually produced tenders (or was already
     // known unchanged). Hashing a page that yielded nothing / was date-filtered
     // would make every re-run say "unchanged, skipped" and hide a real failure.

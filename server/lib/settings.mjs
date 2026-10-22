@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const LIMITS = {
-  maxParallelLinks: { env: 'MAX_PARALLEL_LINKS', fallback: 4, min: 1, max: 12 },
+  maxParallelLinks: { env: 'MAX_PARALLEL_LINKS', fallback: 3, min: 1, max: 12 },
   maxPerHost: { env: 'MAX_PER_HOST', fallback: 2, min: 1, max: 6 },
   // Facebook / Instagram links share one signed-in account. Their page loads are spaced out no matter how many run
   // together (see paced() in lib/social.mjs), so a few at once is safe and much faster than one at a time.

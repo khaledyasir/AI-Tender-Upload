@@ -45,6 +45,10 @@ test('KeyedLimiter: limits per website, different websites do not wait for each 
 
 test('hostOf / isTransient', () => {
   assert.equal(hostOf('https://www.Example.com/a/b'), 'example.com');
+  assert.equal(hostOf('https://rmc.jaf.mil.jo/'), 'jaf.mil.jo');
+  assert.equal(hostOf('https://jafdop.jaf.mil.jo/x'), 'jaf.mil.jo');
+  assert.equal(hostOf('http://www.cdd.gov.jo/tender.aspx'), 'cdd.gov.jo');
+  assert.equal(hostOf('https://tenders.example.org.sa/'), 'example.org.sa');
   assert.equal(isTransient('Page.goto: Timeout 45000ms exceeded'), true);
   assert.equal(isTransient('The website took too long to answer. Try again later.'), true);
   assert.equal(isTransient('This page does not exist any more. The link is dead or the tender was removed.'), false);

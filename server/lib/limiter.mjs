@@ -53,7 +53,17 @@ export class KeyedLimiter {
   }
 }
 
-export const hostOf = (url) => { try { return new URL(url).host.toLowerCase().replace(/^www\./, ''); } catch { return 'unknown'; } };
+// "Same website" means the same registered domain, so jrms.jaf.mil.jo, rmc.jaf.mil.jo and jafdop.jaf.mil.jo (one server
+// behind several names) share one limit. Country-style domains (gov.jo, mil.jo, com.sa ...) keep one more label.
+const SECOND_LEVEL = new Set(['gov', 'mil', 'com', 'org', 'net', 'edu', 'co', 'ac', 'sch', 'or']);
+export const hostOf = (url) => {
+  try {
+    const labels = new URL(url).hostname.toLowerCase().split('.');
+    if (labels.length <= 2) return labels.join('.');
+    const keep = SECOND_LEVEL.has(labels[labels.length - 2]) ? 3 : 2;
+    return labels.slice(-keep).join('.');
+  } catch { return 'unknown'; }
+};
 
 /** Wait (at most `maxWaitMs`) until `minMb` of RAM is free. A busy database server keeps free RAM low, so this is a gentle brake, never a long stall. */
 export async function waitForMemory(signal, minMb = 250, maxWaitMs = 15_000) {
