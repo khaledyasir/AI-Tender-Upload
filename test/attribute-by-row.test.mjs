@@ -70,3 +70,19 @@ test('landedOnHome: a deep link bounced to the front page, but not a normal redi
   assert.equal(landedOnHome('https://a.gov/Tenders', 'https://a.gov/Tenders/List'), false);
   assert.equal(landedOnHome('https://a.gov/', 'https://a.gov/'), false);
 });
+
+test('findFullListLink: the "notices list" link qualifies; project list, news, read-more and other sites do not', async () => {
+  const { findFullListLink } = await import('../server/extract-url.mjs');
+  const page = 'https://projects.worldbank.org/en/projects-operations/projects-home';
+  const a = (href, text) => ({ href, text });
+  const anchors = [
+    a('https://projects.worldbank.org/en/projects-operations/projects-list', 'PROJECT LIST'),
+    a('https://www.worldbank.org/ext/en/news', 'All News'),
+    a('https://projects.worldbank.org/en/contact', 'Read more'),
+    a('https://elsewhere.org/tenders', 'View all tenders'),
+    a('https://projects.worldbank.org/en/projects-operations/procurement?showrecent=true&srce=notices', 'NOTICES LIST'),
+  ];
+  assert.equal(findFullListLink(anchors, page), anchors[4].href);
+  assert.equal(findFullListLink(anchors.slice(0, 4), page), null);
+  assert.equal(findFullListLink([a('/ar/tenders-all', 'عرض جميع العطاءات')].map((x) => ({ ...x, href: 'https://x.gov/ar/tenders-all' })), 'https://x.gov/ar/home'), 'https://x.gov/ar/tenders-all');
+});

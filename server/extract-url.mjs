@@ -135,6 +135,27 @@ export function rankTenderLinks(anchors, { exclude = [], base } = {}) {
   return out.sort((x, y) => y.score - x.score).filter((c) => (seen.has(c.href) ? false : (seen.add(c.href), true)));
 }
 
+// "Notices list", "View all tenders", "See more bids", "عرض جميع العطاءات": the link from a page that shows only a few recent
+// tenders (a home page widget) to the site's full list. It must name tenders/notices, so "Read more", "All News" and
+// "Project list" never qualify.
+const FULL_LIST_RE = new RegExp(
+  '\\b(notices?|tenders?|bids?|opportunit\\w*|procurements?|solicitations?)\\b.{0,12}\\b(list|all)\\b|' +
+  '\\b(see|view|show|browse|more|all)\\b.{0,14}\\b(notices?|tenders?|bids?|opportunit\\w*|procurements?)\\b|' +
+  '(عرض|جميع|كل|المزيد|قائمة).{0,10}(العطاءات|المناقصات|المنافسات|الإعلانات|الاعلانات|الإشعارات|الفرص)', 'i');
+
+/** The same-site link that leads from this page to the full tender list, or null. */
+export function findFullListLink(anchors, pageUrl) {
+  for (const a of anchors || []) {
+    const href = bare(a.href || '');
+    const text = (a.text || '').replace(/\s+/g, ' ').trim();
+    if (!href || href === bare(pageUrl) || !sameHost(href, pageUrl)) continue;
+    if (DOC_RE.test(href) || DOC_URL_RE.test(href) || NOISE_RE.test(href) || /^javascript:/i.test(href)) continue;
+    if (ARCHIVE_RE.test(text) || ARCHIVE_RE.test(decode(href)) || NON_TENDER_LINK_RE.test(text) || NON_TENDER_LINK_RE.test(decode(href))) continue;
+    if (FULL_LIST_RE.test(text)) return a.href;
+  }
+  return null;
+}
+
 // Last-resort guesses for badly built sites whose menu we can't read.
 const COMMON_TENDER_PATHS = [
   '/tenders', '/Tenders', '/ar/tenders', '/en/tenders', '/tender', '/bids', '/procurement',
@@ -516,10 +537,14 @@ async function goNextPage(page, n, log) {
     if (!(await usable(c))) continue;
     try {
       await c.click({ timeout: 4000 });
+      // wait until the listing really changed (a postback, a script swapping the rows), then let it settle briefly,
+      // instead of a fixed ~5 s per page: a 15-page listing has to fit inside the link's time budget
+      const sig = () => page.evaluate(() => (document.body.innerText || '').length + '|' + location.href).catch(() => sigBefore);
+      for (let w = 0; w < 32 && (await sig()) === sigBefore; w++) await page.waitForTimeout(250);
       await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-      await page.waitForTimeout(1800);
-      await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
-      const sigAfter = await page.evaluate(() => (document.body.innerText || '').length + '|' + location.href);
+      await page.waitForTimeout(600);
+      await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
+      const sigAfter = await sig();
       if (sigAfter !== sigBefore) { log?.('INFO', `went to listing page ${n}`); return true; }
     } catch { /* try the next kind of control */ }
   }
@@ -786,6 +811,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
     };
 
     const result = await capture(true);
+    paginate?.onPage?.(result, 1); // the caller can start reading this page while the next one loads
 
     // Following the listing's own "next page" while it is still full of tenders that
     // are new enough (decided by `paginate.shouldContinue` from the dates on the page).
@@ -794,12 +820,14 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
       let prev = result.text;
       let go = paginate.shouldContinue(result.text, 1);
       for (let n = 2; n <= paginate.maxPages && go; n++) {
+        await paginate.beforeNext?.(); // backpressure: do not capture far ahead of what Claude has read
         if (!(await goNextPage(page, n, log))) break;
         if (scroll) await autoScroll(page);
         const pg = await capture(false);
         if (pg.text === prev) { log?.('INFO', `page ${n} identical to the previous one, stopping`); break; }
         prev = pg.text;
         result.extraPages.push(pg);
+        paginate.onPage?.(pg, n);
         go = paginate.shouldContinue(pg.text, n);
         log?.('INFO', `page ${n}: ${go ? 'still all new → continuing' : 'reached older tenders → stopping'}`);
       }
@@ -887,6 +915,25 @@ Regional variation you MUST handle:
 async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal, depth = 0) {
   if ((!text || text.length < 40) && !imageBlocks.length) return [];
   text = (text || '').slice(0, 60000);
+  // A long listing (~20 rows) takes Claude over a minute to write out in one go, and a late page then misses the link's
+  // time limit. Read it in pieces of about 8 rows, side by side; each piece repeats the end of the one before it so a
+  // row cut at the seam is still whole in one of them (the duplicate is merged later by dedupeKey).
+  if (depth === 0 && !imageBlocks.length && text.length > 6000) {
+    const parts = Math.ceil(text.length / 2400);
+    const size = Math.ceil(text.length / parts);
+    const cuts = [0];
+    for (let i = 1; i < parts; i++) {
+      const nl = text.indexOf('\n', i * size);
+      cuts.push(nl > cuts[cuts.length - 1] ? nl + 1 : i * size);
+    }
+    cuts.push(text.length);
+    const reads = [];
+    for (let i = 0; i < parts; i++) {
+      const from = Math.max(0, cuts[i] - (i ? 300 : 0));
+      if (cuts[i + 1] > cuts[i]) reads.push(llmExtract(anthropic, model, { text: text.slice(from, cuts[i + 1]), finalUrl, docLinks }, refs, [], signal, 1));
+    }
+    return (await Promise.all(reads)).flat();
+  }
   const resp = await anthropic.messages.create({
     model,
     max_tokens: 16000, // a 20-row listing is ~8k tokens of answer; 4096 cut it off after ~8 tenders
@@ -922,6 +969,8 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
     return [...head, ...tail];
   }
   const call = resp.content.find((c) => c.type === 'tool_use');
+  // No answer at all (not even an empty list) is a hiccup, not "no tenders": ask once more
+  if (!call && depth === 0 && !imageBlocks.length && !signal?.aborted) return llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks, signal, 1);
   // Claude occasionally returns the array as a JSON string, accept that, reject anything else.
   let rows = call?.input?.tenders;
   if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { rows = []; } }
@@ -1170,6 +1219,9 @@ export async function extractTenderFromUrl(
   log('INFO', `── ${url}${isFallback ? ' [fallback]' : ''}${sinceDate || untilDate ? ` · dates ${sinceDate || '…'} → ${untilDate || '…'}` : ' · NO date filter'}`);
   const errors = [];
   let root;
+  const readJobs = new Map(); // listing page number -> the Claude read already started for it (see paginate.onPage)
+  const inflight = new Set(); // reads still running
+  let lateNote = '';
   const platform = socialPlatform(url);
   if (platform) {
     try {
@@ -1188,11 +1240,24 @@ export async function extractTenderFromUrl(
     // the cutoff (the since-date, or, with none, the newest date seen on page 1, i.e. "today's").
     let pivot = sinceDate ? Date.parse(sinceDate) : NaN;
     const paginate = {
+      // Each listing page is sent to Claude the moment it is captured, while the browser is already loading the next one,
+      // so the reading overlaps the paging instead of waiting for it (a failed read surfaces when it is awaited below).
+      // Not when this link was read before (priorHash): an unchanged page must cost no Claude call at all.
+      onPage: priorHash ? undefined : (pg, n) => {
+        const job = llmExtract(anthropic, model, pg, refs, [], signal);
+        const done = job.catch(() => {}).then(() => inflight.delete(done));
+        inflight.add(done);
+        readJobs.set(n, job);
+      },
+      // at most 6 pages waiting to be read: past that, capturing more only produces pages that will not be read in time
+      beforeNext: async () => { while (inflight.size >= 6 && !cancelled() && !(deadlineAt > 0 && Date.now() > deadlineAt - 15000)) await Promise.race(inflight); },
       // A busy portal (World Bank: ~20 notices a page, hundreds a day) needs more than 5 pages for one day's tenders;
       // it still stops at the first page that holds older tenders, and at the time budget.
       maxPages: Math.max(1, Math.min(30, parseInt(process.env.LIST_PAGES || '15', 10) || 15)),
       shouldContinue: (text, n) => {
-        if (pastDeadline()) return false;
+        // stop turning pages ~15 s before the soft deadline: the pages already captured are still being read, and the
+        // answer has to be out before the link's time budget, or all of it is thrown away
+        if (deadlineAt > 0 && Date.now() > deadlineAt - 15000) return false;
         const ds = datesIn(text);
         if (!ds.length) return false;
         if (Number.isNaN(pivot)) {
@@ -1232,7 +1297,7 @@ export async function extractTenderFromUrl(
   // attribution happens once every page in this crawl has been rendered (see
   // the recurrence pass below `isIndex`), not here.
   stopIfCancelled();
-  let rootRows = (await llmExtract(anthropic, model, root, refs, [], signal)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
+  let rootRows = (await (readJobs.get(1) || llmExtract(anthropic, model, root, refs, [], signal))).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
   log('INFO', `listing page → ${rootRows.length} tender row(s), ${rootRows.filter((r) => pubMs(r.d.publishDate) != null).length} with a publish date (page text ${root.text.length} chars)`);
   const pages = [
     { finalUrl: root.finalUrl, docLinks: root.docLinks, docRows: root.docRows, rowLinks: root.rowLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
@@ -1240,11 +1305,17 @@ export async function extractTenderFromUrl(
   // Further listing pages reached by following "next page". Read together (the shared Claude gate still caps how many
   // run at once), not one after the other: a long listing must fit inside the link's time budget.
   stopIfCancelled();
+  const readBy = deadlineAt > 0 ? deadlineAt + 10000 : 0; // a page Claude has not finished reading by then is left out, so the rest can be answered in time
+  let latePages = 0;
   pages.push(...await Promise.all((root.extraPages || []).map(async (pg, i) => {
-    const rows = (await llmExtract(anthropic, model, pg, refs, [], signal)).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
+    const job = readJobs.get(i + 2) || llmExtract(anthropic, model, pg, refs, [], signal);
+    const found = readBy ? await Promise.race([job, new Promise((r) => setTimeout(() => r(null), Math.max(0, readBy - Date.now())))]) : await job;
+    if (!found) { latePages++; log('WARN', `listing page ${i + 2} was not read in time, left out`); }
+    const rows = (found || []).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
     log('INFO', `listing page ${i + 2} → ${rows.length} tender row(s)`);
     return { finalUrl: pg.finalUrl, docLinks: pg.docLinks, docRows: pg.docRows, rowLinks: pg.rowLinks, rows, allowFullSet: false };
   })));
+  if (latePages) lateNote = `${latePages} listing page(s) could not be read within the time limit and were left out. Run this link again, or ask an administrator to raise the link time limit.`;
   // Image-only listing: no tender in the text of ANY listing page, but real content images.
   if (!pages.some((p) => p.rows.length) && root.images?.length) {
     log('INFO', `no tenders in the text but ${root.images.length} content image(s) on the page, reading them with Claude`);
@@ -1299,7 +1370,10 @@ export async function extractTenderFromUrl(
     ).length >= listingRows.length * 0.8;
   // One detail link is enough: thin portals (a news item per tender) have just one
   // or two, and the date / number often lives only on that page.
-  const isIndex = !CHILD_RE.test(url) && detailLinks.length >= 1 && !rootRich;
+  // A listing that spans several pages is a long list in itself: opening a detail page per tender would not fit the time
+  // budget, and each row's own link is already taken from the list (attributeLinkByRow).
+  const paged = pages.length > 1;
+  const isIndex = !CHILD_RE.test(url) && detailLinks.length >= 1 && !rootRich && !paged;
   log('INFO', `detail links: ${detailLinks.length}${isIndex ? ' → crawling them' : rootRich ? ' (listing already rich, not crawling)' : ' (none / url is itself a detail page)'}`);
 
   if (isIndex) {
@@ -1386,6 +1460,27 @@ export async function extractTenderFromUrl(
   let tenders = [...byKey.values()];
   let note;
 
+  // This page only shows a few tenders (a home page's "recent notices" box) and links to the full list ("Notices list",
+  // "View all tenders"): open that list too and add what it has. One level only (the list is read as a fallback page).
+  const fullList = !isFallback && tenders.length && !cancelled() && !pastDeadline() ? findFullListLink(listingAnchors, root.finalUrl) : null;
+  if (fullList) {
+    log('INFO', `page links to the full list (${fullList}), reading it too`);
+    try {
+      await assertFetchableUrl(fullList);
+      const more = await extractTenderFromUrl(fullList, anthropic, model, {
+        maxDetailPages, fallbackCountry, sinceDate, untilDate, isFallback: true, refs, log, enrichTender, signal, deadlineAt,
+      });
+      const have = new Set(tenders.map((t) => dedupeKey(t)));
+      const fresh = more.tenders.filter((t) => { const k = dedupeKey(t); return k && !have.has(k) && have.add(k); });
+      log('INFO', `full list gave ${more.tenders.length} tender(s), ${fresh.length} not already read`);
+      tenders = [...tenders, ...fresh];
+      if (fresh.length) note = `Also read the full list (${fullList}).`;
+    } catch (err) {
+      if (cancelled()) throw err;
+      log('WARN', `full list ${fullList} not read: ${String(err?.message || err).split('\n')[0]}`);
+    }
+  }
+
   // A tender with no publish date often has it only inside its PDF. Read the document
   // FIRST so the date filter below can judge it, instead of guessing.
   if ((!Number.isNaN(cutoff) || !Number.isNaN(cutoffEnd)) && enrichTender) {
@@ -1454,7 +1549,7 @@ export async function extractTenderFromUrl(
   }
   if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender row(s) skipped`;
   log(tenders.length ? 'OK' : 'EMPTY', `result: ${tenders.length} tender(s), ${errors.length} error(s)${note ? `, ${note}` : ''}`);
-  return { tenders, errors, note };
+  return { tenders, errors, note: [note, lateNote].filter(Boolean).join(' · ') || undefined };
 }
 
 // Runnable self-check: node server/extract-url.mjs <url>
