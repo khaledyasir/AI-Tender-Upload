@@ -240,6 +240,26 @@ function attributeDocLinks(rows, docLinks, allowFullSet = true) {
   return rows;
 }
 
+// Pair documents with tenders by where they sit on the page: each document link comes with the text of
+// its own table row / list item (`docRows`), and belongs to the tender whose title or number that text
+// contains. Needs no matching counts, so menu/footer PDFs and rows without a file don't throw it off.
+// A row naming two tenders is ambiguous and attaches nothing. Returns how many tenders got files.
+export function attributeByRow(rows, docRows, exclude = new Set()) {
+  const keysOf = (d) => [norm(d.tndrNameAr).slice(0, 40), norm(d.tndrNameEn).slice(0, 40), (d.tenderNumber || '').trim().toLowerCase()]
+    .filter((k, i) => k.length >= (i < 2 ? 8 : 4));
+  const keys = rows.map((r) => keysOf(r.d));
+  const got = rows.map(() => new Set());
+  for (const dr of docRows || []) {
+    if (exclude.has(dr.href)) continue;
+    const text = norm(dr.text);
+    const hits = keys.map((ks, i) => (ks.some((k) => text.includes(k)) ? i : -1)).filter((i) => i >= 0);
+    if (hits.length === 1) got[hits[0]].add(dr.href);
+  }
+  let n = 0;
+  rows.forEach((r, i) => { if (got[i].size) { r.docLinks = [...got[i]].slice(0, MAX_DOC_LINKS_PER_TENDER); n++; } });
+  return n;
+}
+
 // Parse an ISO-ish date string to epoch ms (date part only); null if unparseable.
 export const pubMs = (isoish) => {
   // day-first (14/10/2026) and Arabic-digit dates count too; before, they read as "no date" and slipped past the filter
@@ -324,7 +344,7 @@ async function autoScroll(page, { rounds = 12, pauseMs = 800, maxRows = 300 } = 
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const TAB_TEXT_RE = /(current|open|active|available|tender|bid|مطروح|حالي|الجارية|عطاء|مناقص|منافس)/i;
-const MORE_TEXT_RE = /^\s*(load more|show more|view more|more|المزيد|عرض المزيد|تحميل المزيد|اظهار المزيد|إظهار المزيد)\s*$/i;
+const MORE_TEXT_RE = /^\s*(load more|show more|view more|see more|see more results|show more results|load more results|more results|more|المزيد|عرض المزيد|تحميل المزيد|اظهار المزيد|إظهار المزيد|مشاهدة المزيد)\s*(↓|⌄|▼|\+|…|\.\.\.)?\s*$/i;
 
 // Open `url` in `page`. Chromium refuses some responses (Content-Disposition:
 // attachment on an HTML body, HTTP/2 resets, odd TLS) that a plain HTTP client
@@ -391,20 +411,32 @@ async function expandTabs(page, baseText, log) {
   return extra.join('\n\n');
 }
 
-// "Load more" buttons: click up to 3 rounds so the rows we read aren't just page 1.
-async function loadMore(page, log) {
-  for (let i = 0; i < 3; i++) {
-    const btn = page.locator('button, a, input[type="button"]').filter({ hasText: MORE_TEXT_RE }).first();
+// "Load more" / "See more" buttons: keep clicking while they add rows (up to 12 rounds, and
+// never past the time budget) so the rows we read aren't just the first screenful.
+async function loadMore(page, log, stop = () => false) {
+  let rows = await page.locator('tr, li, [role="row"]').count().catch(() => 0);
+  for (let i = 0; i < 12 && !stop(); i++) {
+    const btn = page.locator('button:visible, a:visible, input[type="button"]:visible, input[type="submit"]:visible').filter({ hasText: MORE_TEXT_RE }).first();
     try {
       if (!(await btn.count()) || !(await btn.isVisible())) return;
       const href = (await btn.getAttribute('href').catch(() => null)) || '';
       if (href && !/^(#|javascript:)/i.test(href)) return;
       await btn.click({ timeout: 3000 });
       await page.waitForTimeout(1500);
-      log?.('INFO', 'clicked "load more"');
+      const now = await page.locator('tr, li, [role="row"]').count().catch(() => 0);
+      log?.('INFO', `clicked "load more" (${rows} → ${now} rows)`);
+      if (now <= rows) return; // nothing new appeared: the end of the list, or a button that does something else
+      rows = now;
     } catch { return; }
   }
 }
+
+const MONTHS = [
+  /^jan|^يناير|^كانون\s+الثاني/i, /^feb|^فبراير|^شباط/i, /^mar(?!\w*ch\b)|^march|^مارس|^آذار|^اذار/i, /^apr|^أبريل|^ابريل|^نيسان/i,
+  /^may|^مايو|^أيار|^ايار/i, /^jun|^يونيو|^حزيران/i, /^jul|^يوليو|^تموز/i, /^aug|^أغسطس|^اغسطس|^آب$/i,
+  /^sep|^سبتمبر|^أيلول|^ايلول/i, /^oct|^أكتوبر|^اكتوبر|^تشرين\s+الأول|^تشرين\s+الاول/i, /^nov|^نوفمبر|^تشرين\s+الثاني/i, /^dec|^ديسمبر|^كانون\s+الأول|^كانون\s+الاول/i,
+];
+const monthNo = (w) => MONTHS.findIndex((re) => re.test(String(w).trim())) + 1; // 0 = not a month, push() drops it
 
 /** Every plausible date written in `text` (yyyy/mm/dd or dd/mm/yyyy, any of / . -, Arabic digits) as epoch ms. */
 export function datesIn(text) {
@@ -416,6 +448,9 @@ export function datesIn(text) {
     if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return;
     out.push(Date.UTC(y, m - 1, d));
   };
+  // "October 23, 2026" / "23 October 2026" (English, Gulf and Levant Arabic month names)
+  for (const m of t.matchAll(/(?<![\p{L}\d])(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(\p{L}{3,}(?:\s+ال[أا]ول|\s+الثاني)?)[,\s]+(20\d{2})(?!\d)/giu)) push(+m[3], monthNo(m[2]), +m[1]);
+  for (const m of t.matchAll(/(?<![\p{L}\d])(\p{L}{3,}(?:\s+ال[أا]ول|\s+الثاني)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})(?!\d)/giu)) push(+m[3], monthNo(m[1]), +m[2]);
   for (const m of t.matchAll(/(?<!\d)(20\d{2})[\/.\-](\d{1,2})[\/.\-](\d{1,2})(?!\d)/g)) push(+m[1], +m[2], +m[3]);
   for (const m of t.matchAll(/(?<!\d)(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2})(?!\d)/g)) {
     const [a, b] = [+m[1], +m[2]];
@@ -444,6 +479,8 @@ async function goNextPage(page, n, log) {
     page.locator('a:visible, button:visible').filter({ hasText: NEXT_WORD_RE }).first(),
     pager.locator('a:visible, button:visible, li:visible').filter({ hasText: NEXT_SYMBOL_RE }).first(),
     pager.locator('a:visible, button:visible, span:visible').filter({ hasText: new RegExp(`^\\s*${n}\\s*$`) }).first(),
+    // a numbered pager (1 2 3 …) whose container has no "pager" class: the number n beside the number n-1 (or 1)
+    page.locator(`xpath=//*[self::a or self::button or self::li or self::span][normalize-space(.)='${n}'][../*[normalize-space(.)='${n - 1}' or normalize-space(.)='1']]`).filter({ visible: true }).last(),
   ];
   const sigBefore = await page.evaluate(() => (document.body.innerText || '').length + '|' + location.href);
   for (const c of candidates) {
@@ -675,11 +712,38 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
       const full = [text, tabText, frameText].filter(Boolean).join('\n\n');
       const here = /^about:/.test(page.url()) ? finalUrl : page.url();
       log?.('INFO', `rendered ${here}, ${full.length} chars of text, ${anchors.length} links${frameText ? ', +iframe' : ''}${tabText ? ', +tabs' : ''}`);
+      // Every document link with the text of the table row / list item it sits in, so a file can be
+      // matched to its own tender. `inChrome` marks menu / footer / sidebar links (never a tender's file).
+      const docRows = (await page.evaluate(({ docSrc, urlSrc, strip }) => {
+        const docRe = new RegExp(docSrc, 'i');
+        const urlRe = new RegExp(urlSrc, 'i');
+        const isDoc = (h) => docRe.test(h) || urlRe.test(h);
+        const ROW = 'tr,li,article,[role="row"],.card';
+        const docsIn = (el) => new Set([...el.querySelectorAll('a[href]')].map((a) => a.href).filter(isDoc));
+        return [...document.querySelectorAll('a[href]')]
+          .filter((a) => /^https?:/i.test(a.href) && isDoc(a.href))
+          .map((a) => {
+            let el = a;
+            // the biggest table row / list item that is still just this one entry
+            for (let p = a.parentElement; p && p !== document.body; p = p.parentElement) {
+              if ((p.innerText || '').length > 1200) break;
+              if (p.matches(ROW)) el = p;
+            }
+            // no row around it: grow while the container holds only this one document
+            if (el === a) {
+              for (let p = a.parentElement; p && p !== document.body && docsIn(p).size === 1 && (p.innerText || '').length < 1200; p = p.parentElement) el = p;
+            }
+            return { href: a.href, text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1200), inChrome: !!a.closest(strip) };
+          });
+      }, { docSrc: DOC_RE.source, urlSrc: DOC_URL_RE.source, strip: STRIP_SELECTOR }).catch(() => []));
+      const allDocs = links.filter((h) => DOC_RE.test(h) || DOC_URL_RE.test(h)); // DOM order
+      const mainDocs = allDocs.filter((h) => !docRows.some((d) => d.href === h && d.inChrome));
       return {
         text: full,
         links,
         anchors, // {href, text}[], deduped, feeds child-link and tender-section discovery
-        docLinks: links.filter((h) => DOC_RE.test(h) || DOC_URL_RE.test(h)), // DOM order
+        docRows: docRows.filter((d) => !d.inChrome),
+        docLinks: mainDocs.length ? mainDocs : allDocs,
         images, // {src,w,h}[] big <img>s, largest first
         finalUrl: here,
       };
@@ -784,11 +848,12 @@ Regional variation you MUST handle:
 - Image input: the image may be an advertisement, banner or social-media post rather than a notice. If it is not a procurement notice, return an empty tenders array.
 - Always fill BOTH languages: tndrNameAr + descriptionAr must never be empty. If the portal is English-only, translate the English into professional Modern Standard Arabic. Likewise fill tndrNameEn / descriptionEn from Arabic. This dashboard is bilingual.`;
 
-async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal) {
+async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal, depth = 0) {
   if ((!text || text.length < 40) && !imageBlocks.length) return [];
+  text = (text || '').slice(0, 60000);
   const resp = await anthropic.messages.create({
     model,
-    max_tokens: 4096,
+    max_tokens: 16000, // a 20-row listing is ~8k tokens of answer; 4096 cut it off after ~8 tenders
     // The ID lists are big and identical for every page of a crawl, cache them.
     system: [{ type: 'text', text: SYSTEM_PROMPT + (refs ? promptLists(refs) : ''), cache_control: { type: 'ephemeral' } }],
     tools: [TENDERS_TOOL],
@@ -804,13 +869,22 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
               `Source URL: ${finalUrl}\n` +
               `Document links on the page: ${docLinks.join(', ') || 'none'}\n\n` +
               (imageBlocks.length ? '--- The attached image MAY be a tender notice (return no tenders if it is an ad, banner, event or news image). Page text (may be empty) follows. ---\n' : '--- PAGE TEXT ---\n') +
-              (text || '').slice(0, 60000),
+              text,
           },
         ],
       },
     ],
   }, signal ? { signal } : undefined);
   logUsage('url_extract', model, resp.usage); // fire-and-forget, never block extraction on a logging write
+  // The answer ran out of room mid-list, so the tail of the page is missing. Read each half of the
+  // page on its own (up to 3 levels deep); duplicates at the cut are merged later by dedupeKey.
+  if (resp.stop_reason === 'max_tokens' && !imageBlocks.length && depth < 3 && text.length > 4000) {
+    const mid = text.lastIndexOf('\n', Math.floor(text.length / 2));
+    const at = mid > 0 ? mid : Math.floor(text.length / 2);
+    const head = await llmExtract(anthropic, model, { text: text.slice(0, at), finalUrl, docLinks }, refs, [], signal, depth + 1);
+    const tail = await llmExtract(anthropic, model, { text: text.slice(at), finalUrl, docLinks }, refs, [], signal, depth + 1);
+    return [...head, ...tail];
+  }
   const call = resp.content.find((c) => c.type === 'tool_use');
   // Claude occasionally returns the array as a JSON string, accept that, reject anything else.
   let rows = call?.input?.tenders;
@@ -859,7 +933,7 @@ export function toTender(d, { sourceUrl, docLinks, fallbackCountry }) {
 
 /** Rows with no number, no dates: a landing page's menu cards mistaken for tenders. */
 export const isHollowResult = (tenders) =>
-  tenders.length > 0 && tenders.every((t) => !t.tenderNumber && !t.publishDate && !t.deadline && !t.openingDate);
+  tenders.length > 0 && tenders.every((t) => !t.tenderNumber && !t.publishDate && !t.deadline && !t.openingDate && !t.attachmentUrls?.length); // a row with its own file is a real notice
 
 /** True for a row that is clearly not a procurement notice (job ad, news, promo...). */
 export function isJunkRow(d) {
@@ -1078,7 +1152,9 @@ export async function extractTenderFromUrl(
     // the cutoff (the since-date, or, with none, the newest date seen on page 1, i.e. "today's").
     let pivot = sinceDate ? Date.parse(sinceDate) : NaN;
     const paginate = {
-      maxPages: Math.max(1, Math.min(10, parseInt(process.env.LIST_PAGES || '5', 10) || 5)),
+      // A busy portal (World Bank: ~20 notices a page, hundreds a day) needs more than 5 pages for one day's tenders;
+      // it still stops at the first page that holds older tenders, and at the time budget.
+      maxPages: Math.max(1, Math.min(30, parseInt(process.env.LIST_PAGES || '15', 10) || 15)),
       shouldContinue: (text, n) => {
         if (pastDeadline()) return false;
         const ds = datesIn(text);
@@ -1120,14 +1196,14 @@ export async function extractTenderFromUrl(
   let rootRows = (await llmExtract(anthropic, model, root, refs, [], signal)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
   log('INFO', `listing page → ${rootRows.length} tender row(s), ${rootRows.filter((r) => pubMs(r.d.publishDate) != null).length} with a publish date (page text ${root.text.length} chars)`);
   const pages = [
-    { finalUrl: root.finalUrl, docLinks: root.docLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
+    { finalUrl: root.finalUrl, docLinks: root.docLinks, docRows: root.docRows, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
   ];
   // Further listing pages reached by following "next page".
   for (const [i, pg] of (root.extraPages || []).entries()) {
     stopIfCancelled();
     const rows = (await llmExtract(anthropic, model, pg, refs, [], signal)).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
     log('INFO', `listing page ${i + 2} → ${rows.length} tender row(s)`);
-    pages.push({ finalUrl: pg.finalUrl, docLinks: pg.docLinks, rows, allowFullSet: false });
+    pages.push({ finalUrl: pg.finalUrl, docLinks: pg.docLinks, docRows: pg.docRows, rows, allowFullSet: false });
   }
   // Image-only listing: no tender in the text of ANY listing page, but real content images.
   if (!pages.some((p) => p.rows.length) && root.images?.length) {
@@ -1135,6 +1211,7 @@ export async function extractTenderFromUrl(
     rootRows = await extractFromImages(anthropic, model, root, refs, log, 3, signal);
     pages[0].rows = rootRows;
   }
+  const nListing = pages.length; // pages[0..nListing) are listing pages; anything after is a crawled detail page
   const listingAnchors = [root, ...(root.extraPages || [])].flatMap((p) => p.anchors);
 
   // Incremental guard. Compares the tender's *publish* date only (a future
@@ -1198,6 +1275,7 @@ export async function extractTenderFromUrl(
       return {
         finalUrl: page.finalUrl,
         docLinks: page.docLinks,
+        docRows: page.docRows,
         rows: found.map((d) => ({ d, sourceUrl: page.finalUrl, docLinks: [] })),
         allowFullSet: true, // detail links were already filtered through CHILD_RE
       };
@@ -1211,7 +1289,7 @@ export async function extractTenderFromUrl(
 
   // A thin listing row ("Tender Announcement 30-9-2026": no number, no dates) that
   // only points at a detail page is superseded by what that page yielded.
-  if (pages.length > 1 && pages.slice(1).some((p) => p.rows.length)) {
+  if (pages.slice(nListing).some((p) => p.rows.length)) {
     const thin = (r) => !(r.d.tenderNumber || '').trim() && !r.d.submissionDeadline && !r.d.publishDate;
     const before = pages[0].rows.length;
     pages[0].rows = pages[0].rows.filter((r) => !thin(r));
@@ -1232,8 +1310,9 @@ export async function extractTenderFromUrl(
   const siteWide = new Set([...seenOnPages].filter(([, n]) => n >= 2).map(([u]) => u));
 
   const raw = [];
-  for (const { docLinks, rows, allowFullSet } of pages) {
-    attributeDocLinks(rows, docLinks.filter((u) => !siteWide.has(u)), allowFullSet);
+  for (const { docLinks, docRows, rows, allowFullSet } of pages) {
+    // by the row each file sits in; only when that finds nothing, the older "counts line up" guess
+    if (!attributeByRow(rows, docRows, siteWide)) attributeDocLinks(rows, docLinks.filter((u) => !siteWide.has(u)), allowFullSet);
     raw.push(...rows);
   }
 
@@ -1324,7 +1403,12 @@ export async function extractTenderFromUrl(
   if (!tenders.length || hollow) {
     const fb = await runFallback(hollow ? 'Page only listed entry points, not tenders' : 'Link loaded but had no tenders on it', root.anchors);
     if (fb) return fb;
-    if (!errors.length) errors.push({ url, error: 'Page loaded but no tender could be extracted (login wall or unusual layout?).' });
+    // The page opened fine and simply lists no tenders: that is "nothing new", not a failure. (A fallback
+    // candidate keeps reporting an error, so the search for the site's real tender section carries on.)
+    if (!tenders.length && !errors.length) {
+      if (!isFallback) return { tenders: [], errors: [], skipped: true, message: 'This website does not show any tenders right now.' };
+      errors.push({ url, error: 'Page loaded but no tender could be extracted.' });
+    }
   }
   if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender row(s) skipped`;
   log(tenders.length ? 'OK' : 'EMPTY', `result: ${tenders.length} tender(s), ${errors.length} error(s)${note ? `, ${note}` : ''}`);
