@@ -1237,13 +1237,14 @@ export async function extractTenderFromUrl(
   const pages = [
     { finalUrl: root.finalUrl, docLinks: root.docLinks, docRows: root.docRows, rowLinks: root.rowLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
   ];
-  // Further listing pages reached by following "next page".
-  for (const [i, pg] of (root.extraPages || []).entries()) {
-    stopIfCancelled();
+  // Further listing pages reached by following "next page". Read together (the shared Claude gate still caps how many
+  // run at once), not one after the other: a long listing must fit inside the link's time budget.
+  stopIfCancelled();
+  pages.push(...await Promise.all((root.extraPages || []).map(async (pg, i) => {
     const rows = (await llmExtract(anthropic, model, pg, refs, [], signal)).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
     log('INFO', `listing page ${i + 2} → ${rows.length} tender row(s)`);
-    pages.push({ finalUrl: pg.finalUrl, docLinks: pg.docLinks, docRows: pg.docRows, rowLinks: pg.rowLinks, rows, allowFullSet: false });
-  }
+    return { finalUrl: pg.finalUrl, docLinks: pg.docLinks, docRows: pg.docRows, rowLinks: pg.rowLinks, rows, allowFullSet: false };
+  })));
   // Image-only listing: no tender in the text of ANY listing page, but real content images.
   if (!pages.some((p) => p.rows.length) && root.images?.length) {
     log('INFO', `no tenders in the text but ${root.images.length} content image(s) on the page, reading them with Claude`);
