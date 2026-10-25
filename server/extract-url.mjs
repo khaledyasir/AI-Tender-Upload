@@ -141,7 +141,15 @@ const COMMON_TENDER_PATHS = [
   '/ar/modules/tenders', '/en/modules/tenders', '/Tenders.aspx', '/Pages/Tenders.aspx', '/المناقصات', '/العطاءات',
 ];
 
-export const sameHost = (a, b) => { try { return new URL(a).host === new URL(b).host; } catch { return false; } };
+/** True when `asked` was a page deeper than the site's front page but `landed` is that front page (/, /home, /en, /ar/ ...). */
+export const landedOnHome = (asked, landed) => {
+  try {
+    const depth = (u) => new URL(u).pathname.split('/').filter((s) => s && !/^(home|default(\.aspx?)?|index(\.(html?|php|aspx?))?|en|ar|english|arabic)$/i.test(s)).length;
+    return sameHost(asked, landed) && depth(asked) > 0 && depth(landed) === 0;
+  } catch { return false; }
+};
+
+export const sameHost =(a, b) => { try { return new URL(a).host === new URL(b).host; } catch { return false; } };
 
 // Turn a raw Playwright/network error into a short, specific reason a
 // non-technical reviewer can act on (shown on hover over a "failed" link).
@@ -244,9 +252,30 @@ function attributeDocLinks(rows, docLinks, allowFullSet = true) {
 // its own table row / list item (`docRows`), and belongs to the tender whose title or number that text
 // contains. Needs no matching counts, so menu/footer PDFs and rows without a file don't throw it off.
 // A row naming two tenders is ambiguous and attaches nothing. Returns how many tenders got files.
+const keysOf = (d) => [norm(d.tndrNameAr).slice(0, 40), norm(d.tndrNameEn).slice(0, 40), (d.tenderNumber || '').trim().toLowerCase()]
+  .filter((k, i) => k.length >= (i < 2 ? 8 : 4));
+
+// A tender read from a list page would otherwise be saved with the LIST page's address, so opening it later lands on
+// the whole list (or the site). Give it the address of its own page instead: the link inside its own row that stays on
+// the site, is not a file / noise / archive link, and (preferably) looks like a single tender's page. None -> unchanged.
+export function attributeLinkByRow(rows, rowLinks, pageUrl) {
+  const keys = rows.map((r) => keysOf(r.d));
+  const best = rows.map(() => null);
+  for (const l of rowLinks || []) {
+    const href = bare(l.href);
+    if (!href || href === bare(pageUrl) || !sameHost(href, pageUrl)) continue;
+    if (DOC_RE.test(href) || DOC_URL_RE.test(href) || NOISE_RE.test(href) || ARCHIVE_RE.test(decode(href)) || NON_TENDER_LINK_RE.test(decode(href))) continue;
+    const text = norm(l.text);
+    const hits = keys.map((ks, i) => (ks.some((k) => text.includes(k)) ? i : -1)).filter((i) => i >= 0);
+    if (hits.length !== 1) continue;
+    const label = norm(l.label);
+    const score = (CHILD_RE.test(href) ? 2 : 0) + (label.length >= 8 && keys[hits[0]].some((k) => label.includes(k) || k.includes(label)) ? 1 : 0);
+    if (!best[hits[0]] || score > best[hits[0]].score) best[hits[0]] = { href: l.href, score };
+  }
+  rows.forEach((r, i) => { if (best[i]) r.sourceUrl = best[i].href; });
+}
+
 export function attributeByRow(rows, docRows, exclude = new Set()) {
-  const keysOf = (d) => [norm(d.tndrNameAr).slice(0, 40), norm(d.tndrNameEn).slice(0, 40), (d.tenderNumber || '').trim().toLowerCase()]
-    .filter((k, i) => k.length >= (i < 2 ? 8 : 4));
   const keys = rows.map((r) => keysOf(r.d));
   const got = rows.map(() => new Set());
   for (const dr of docRows || []) {
@@ -714,15 +743,17 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
       log?.('INFO', `rendered ${here}, ${full.length} chars of text, ${anchors.length} links${frameText ? ', +iframe' : ''}${tabText ? ', +tabs' : ''}`);
       // Every document link with the text of the table row / list item it sits in, so a file can be
       // matched to its own tender. `inChrome` marks menu / footer / sidebar links (never a tender's file).
-      const docRows = (await page.evaluate(({ docSrc, urlSrc, strip }) => {
+      const rowAnchors = (await page.evaluate(({ docSrc, urlSrc, strip }) => {
         const docRe = new RegExp(docSrc, 'i');
         const urlRe = new RegExp(urlSrc, 'i');
         const isDoc = (h) => docRe.test(h) || urlRe.test(h);
         const ROW = 'tr,li,article,[role="row"],.card';
         const docsIn = (el) => new Set([...el.querySelectorAll('a[href]')].map((a) => a.href).filter(isDoc));
         return [...document.querySelectorAll('a[href]')]
-          .filter((a) => /^https?:/i.test(a.href) && isDoc(a.href))
+          .filter((a) => /^https?:/i.test(a.href))
+          .slice(0, 1500)
           .map((a) => {
+            const doc = isDoc(a.href);
             let el = a;
             // the biggest table row / list item that is still just this one entry
             for (let p = a.parentElement; p && p !== document.body; p = p.parentElement) {
@@ -730,12 +761,16 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
               if (p.matches(ROW)) el = p;
             }
             // no row around it: grow while the container holds only this one document
+            // (an ordinary link with no row around it is not tied to any tender)
+            if (el === a && !doc) return null;
             if (el === a) {
               for (let p = a.parentElement; p && p !== document.body && docsIn(p).size === 1 && (p.innerText || '').length < 1200; p = p.parentElement) el = p;
             }
-            return { href: a.href, text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1200), inChrome: !!a.closest(strip) };
-          });
+            return { href: a.href, doc, label: (a.textContent || '').trim().slice(0, 120), text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1200), inChrome: !!a.closest(strip) };
+          })
+          .filter(Boolean);
       }, { docSrc: DOC_RE.source, urlSrc: DOC_URL_RE.source, strip: STRIP_SELECTOR }).catch(() => []));
+      const docRows = rowAnchors.filter((d) => d.doc);
       const allDocs = links.filter((h) => DOC_RE.test(h) || DOC_URL_RE.test(h)); // DOM order
       const mainDocs = allDocs.filter((h) => !docRows.some((d) => d.href === h && d.inChrome));
       return {
@@ -743,6 +778,7 @@ async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false
         links,
         anchors, // {href, text}[], deduped, feeds child-link and tender-section discovery
         docRows: docRows.filter((d) => !d.inChrome),
+        rowLinks: rowAnchors.filter((d) => !d.doc && !d.inChrome), // {href,label,text}: a link inside a tender's own row
         docLinks: mainDocs.length ? mainDocs : allDocs,
         images, // {src,w,h}[] big <img>s, largest first
         finalUrl: here,
@@ -1168,6 +1204,9 @@ export async function extractTenderFromUrl(
       },
     };
     root = await renderPage(url, { sort: true, scroll: true, log, sinceDate, paginate, signal });
+    // A deep link the site bounced to its front page (expired session, moved page): saving that address would send every
+    // tender from it to the whole site, so keep the address we were given.
+    if (landedOnHome(url, root.finalUrl)) { log('WARN', `${url} redirected to the site's front page (${root.finalUrl}); tenders keep the original link`); root.finalUrl = url; }
   } catch (err) {
     log('ERROR', `load failed: ${String(err?.message || err).split('\n')[0]}`);
     // A bot wall on this page is on the whole site, hunting for other pages won't help.
@@ -1196,14 +1235,14 @@ export async function extractTenderFromUrl(
   let rootRows = (await llmExtract(anthropic, model, root, refs, [], signal)).map((d) => ({ d, sourceUrl: root.finalUrl, docLinks: [] }));
   log('INFO', `listing page → ${rootRows.length} tender row(s), ${rootRows.filter((r) => pubMs(r.d.publishDate) != null).length} with a publish date (page text ${root.text.length} chars)`);
   const pages = [
-    { finalUrl: root.finalUrl, docLinks: root.docLinks, docRows: root.docRows, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
+    { finalUrl: root.finalUrl, docLinks: root.docLinks, docRows: root.docRows, rowLinks: root.rowLinks, rows: rootRows, allowFullSet: CHILD_RE.test(url) },
   ];
   // Further listing pages reached by following "next page".
   for (const [i, pg] of (root.extraPages || []).entries()) {
     stopIfCancelled();
     const rows = (await llmExtract(anthropic, model, pg, refs, [], signal)).map((d) => ({ d, sourceUrl: pg.finalUrl, docLinks: [] }));
     log('INFO', `listing page ${i + 2} → ${rows.length} tender row(s)`);
-    pages.push({ finalUrl: pg.finalUrl, docLinks: pg.docLinks, docRows: pg.docRows, rows, allowFullSet: false });
+    pages.push({ finalUrl: pg.finalUrl, docLinks: pg.docLinks, docRows: pg.docRows, rowLinks: pg.rowLinks, rows, allowFullSet: false });
   }
   // Image-only listing: no tender in the text of ANY listing page, but real content images.
   if (!pages.some((p) => p.rows.length) && root.images?.length) {
@@ -1276,6 +1315,7 @@ export async function extractTenderFromUrl(
         finalUrl: page.finalUrl,
         docLinks: page.docLinks,
         docRows: page.docRows,
+        rowLinks: page.rowLinks,
         rows: found.map((d) => ({ d, sourceUrl: page.finalUrl, docLinks: [] })),
         allowFullSet: true, // detail links were already filtered through CHILD_RE
       };
@@ -1310,7 +1350,8 @@ export async function extractTenderFromUrl(
   const siteWide = new Set([...seenOnPages].filter(([, n]) => n >= 2).map(([u]) => u));
 
   const raw = [];
-  for (const { docLinks, docRows, rows, allowFullSet } of pages) {
+  for (const { finalUrl: pageUrl, docLinks, docRows, rowLinks, rows, allowFullSet } of pages) {
+    attributeLinkByRow(rows, rowLinks, pageUrl);
     // by the row each file sits in; only when that finds nothing, the older "counts line up" guess
     if (!attributeByRow(rows, docRows, siteWide)) attributeDocLinks(rows, docLinks.filter((u) => !siteWide.has(u)), allowFullSet);
     raw.push(...rows);

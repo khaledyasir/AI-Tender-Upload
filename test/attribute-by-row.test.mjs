@@ -47,3 +47,26 @@ test('datesIn reads month-name dates (English and Arabic) as well as numeric one
   assert.deepEqual(datesIn('14/10/2026'), [d(2026, 10, 14)]);
   assert.deepEqual(datesIn('Section 12 to 2026 plans'), []);
 });
+
+test("attributeLinkByRow: a tender gets the link in its own row, not the list page's", async () => {
+  const { attributeLinkByRow } = await import('../server/extract-url.mjs');
+  const rows = [row('Construction of Multi-purpose Shelter in Likoma', 'Construction of Multi-purpose Shelter in Likoma'), row('Supply of laptops and printers for schools')];
+  const list = 'https://site.org/en/procurement';
+  const rowLinks = [
+    { href: 'https://site.org/en/procurement-detail/OP001', label: 'Construction of Multi-purpose Shelter in Likoma', text: 'Construction of Multi-purpose Shelter in Likoma Malawi Contract Award' },
+    { href: 'https://site.org/en/country/malawi', label: 'Malawi', text: 'Construction of Multi-purpose Shelter in Likoma Malawi Contract Award' },
+    { href: 'https://other.org/x', label: 'x', text: 'Supply of laptops and printers for schools' },   // another site: ignored
+  ];
+  rows.forEach((r) => { r.sourceUrl = list; });
+  attributeLinkByRow(rows, rowLinks, list);
+  assert.equal(rows[0].sourceUrl, 'https://site.org/en/procurement-detail/OP001');
+  assert.equal(rows[1].sourceUrl, list);
+});
+
+test('landedOnHome: a deep link bounced to the front page, but not a normal redirect', async () => {
+  const { landedOnHome } = await import('../server/extract-url.mjs');
+  assert.equal(landedOnHome('https://a.gov/Tenders/Details?id=5', 'https://a.gov/'), true);
+  assert.equal(landedOnHome('https://a.gov/Tenders/Details?id=5', 'https://a.gov/ar/home'), true);
+  assert.equal(landedOnHome('https://a.gov/Tenders', 'https://a.gov/Tenders/List'), false);
+  assert.equal(landedOnHome('https://a.gov/', 'https://a.gov/'), false);
+});
