@@ -543,7 +543,9 @@ export async function collectSocial(url, platform, deps) {
         const maxScrolls = deps.beforeWindow ? 25 : 3;
         let seen = 0;
         let flat = 0;
-        for (let i = 0; i < maxScrolls && !stopNow(); i++) {
+        // Scrolling gets at most ~30% of the time budget (15 s): the posts still have to be opened and read after it.
+        const scrollUntil = Date.now() + Math.min(15000, limits.maxSeconds * 300);
+        for (let i = 0; i < maxScrolls && !stopNow() && (i === 0 || Date.now() < scrollUntil); i++) {
           await page.mouse.wheel(0, 2200);
           await page.waitForTimeout((deps.beforeWindow ? 1600 : 900) + Math.random() * 500);
           if (!deps.beforeWindow) continue;
