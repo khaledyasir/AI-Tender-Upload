@@ -63,7 +63,7 @@ const urls = (await urlList(pool)).slice(0, LIMIT);
 console.log(`Comparing Claude (${MODEL}) vs DeepSeek (${process.env.DEEPSEEK_MODEL || 'deepseek-flash'}) on ${urls.length} page(s)\n`);
 
 const tot = { pages: 0, claudeRows: 0, dsRows: 0, matched: 0, claudeMs: 0, dsMs: 0, fellBack: 0, dsErrors: 0 };
-const agree = Object.fromEntries(Object.keys(FIELDS).map((f) => [f, 0]));
+const agree = { ...Object.fromEntries(Object.keys(FIELDS).map((f) => [f, 0])), categoryShared: 0 }; // categoryShared: at least one category in common
 const diffs = [];
 
 for (const url of urls) {
@@ -71,19 +71,29 @@ for (const url of urls) {
   try { page = await renderPage(url, { sort: true, scroll: true }); } catch (e) { console.log(`skip  ${url}  (${String(e.message).split('\n')[0]})`); continue; }
   const [c, d] = await Promise.all([readWith('claude', page, refs), readWith('deepseek', page, refs)]);
   tot.pages++; tot.claudeRows += c.rows.length; tot.dsRows += d.rows.length; tot.claudeMs += c.ms; tot.dsMs += d.ms; tot.fellBack += d.fellBack; if (d.error) tot.dsErrors++;
-  const dsByKey = new Map(d.rows.map((r) => [dedupeKey(r), r]));
-  let m = 0;
+  // pair the same tender across the two answers: by tender number, then by title, then 1-to-1 on a single-tender page
+  const left = [...d.rows];
+  const take = (pred) => { const i = left.findIndex(pred); return i < 0 ? null : left.splice(i, 1)[0]; };
+  const num = (r) => String(r.tenderNumber || '').trim();
+  const pairs = [];
+  const unpaired = [];
   for (const cr of c.rows) {
-    const dr = dsByKey.get(dedupeKey(cr));
-    if (!dr) { diffs.push({ url, kind: 'missing-in-deepseek', title: cr.tndrNameAr || cr.tndrNameEn }); continue; }
-    m++; tot.matched++;
+    const dr = (num(cr) && take((r) => num(r) === num(cr))) || take((r) => dedupeKey(r) === dedupeKey(cr));
+    if (dr) pairs.push([cr, dr]); else unpaired.push(cr);
+  }
+  if (unpaired.length === 1 && left.length === 1 && c.rows.length === 1) pairs.push([unpaired.pop(), left.pop()]);
+  let m = pairs.length;
+  tot.matched += m;
+  for (const [cr, dr] of pairs) {
     for (const [f, get] of Object.entries(FIELDS)) {
       if (get(cr) === get(dr)) agree[f]++;
       else diffs.push({ url, kind: 'field', field: f, title: cr.tndrNameAr || cr.tndrNameEn, claude: get(cr), deepseek: get(dr) });
     }
+    const cs = new Set((cr.categoryIds || []).map(Number));
+    if (!cs.size && !(dr.categoryIds || []).length || (dr.categoryIds || []).some((x) => cs.has(Number(x)))) agree.categoryShared++;
   }
-  const extra = d.rows.filter((r) => !c.rows.some((cr) => dedupeKey(cr) === dedupeKey(r)));
-  for (const r of extra) diffs.push({ url, kind: 'extra-in-deepseek', title: r.tndrNameAr || r.tndrNameEn });
+  for (const cr of unpaired) diffs.push({ url, kind: 'missing-in-deepseek', title: cr.tndrNameAr || cr.tndrNameEn });
+  for (const r of left) diffs.push({ url, kind: 'extra-in-deepseek', title: r.tndrNameAr || r.tndrNameEn });
   console.log(`${String(c.rows.length).padStart(3)} vs ${String(d.rows.length).padStart(3)} rows  matched ${String(m).padStart(3)}  ${(c.ms / 1000).toFixed(1)}s vs ${(d.ms / 1000).toFixed(1)}s${d.fellBack ? '  [DeepSeek fell back to Claude]' : ''}${d.error ? '  DS ERROR ' + d.error : ''}  ${url}`);
 }
 
@@ -93,7 +103,7 @@ console.log(`Rows found:      Claude ${tot.claudeRows}   DeepSeek ${tot.dsRows} 
 console.log(`Time:            Claude ${(tot.claudeMs / 1000).toFixed(0)}s   DeepSeek ${(tot.dsMs / 1000).toFixed(0)}s`);
 console.log(`DeepSeek calls that fell back to Claude: ${tot.fellBack}   pages with a DeepSeek error: ${tot.dsErrors}`);
 console.log('Field agreement on matched tenders:');
-for (const f of Object.keys(FIELDS)) console.log(`  ${f.padEnd(20)} ${pct(agree[f], tot.matched)}`);
+for (const f of Object.keys(agree)) console.log(`  ${f.padEnd(20)} ${pct(agree[f], tot.matched)}`);
 const out = path.join(process.cwd(), 'logs', `compare-${Date.now()}.json`);
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, JSON.stringify({ tot, agree, diffs }, null, 2));
