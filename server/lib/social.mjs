@@ -253,13 +253,14 @@ async function readPage(page, platform) {
     // On a photo page (/photo/?fbid=) the first article is the comments panel, the picture itself is outside it.
     let imgs = bigImgs(art || document);
     if (!imgs.length && art) imgs = bigImgs(document);
-    // A photo page has no message element and its first "article" is the comments, so the post's own text is the first long
-    // text block (document order puts it before the comments). Leaf blocks only, so a wrapper is not read as one block.
+    // A photo page has no message element and its first "article" is the comments, so the post's own text is read from the
+    // text blocks in document order (author, time, then the caption line by line, then the comments). Facebook hides decoy
+    // letters in the author line, each followed by U+034F; they are removed. Leaf blocks only, so a wrapper is not repeated.
     const blocks = [...document.querySelectorAll('[dir="auto"]')]
       .filter((e) => !e.querySelector('[dir="auto"]') && !e.closest('[role="navigation"],[role="banner"]'))
-      .map((e) => e.innerText.trim())
-      .filter((t) => t.length >= 40);
-    const photoText = [...new Set(blocks)].slice(0, 2).join('\n');
+      .map((e) => e.innerText.replace(/.͏/g, '').replace(/\s+/g, ' ').trim())
+      .filter((t) => t.length >= 3);
+    const photoText = [...new Set(blocks)].join('\n').slice(0, 1500);
     return {
       photoText,
       title: document.title,
@@ -544,14 +545,14 @@ export async function collectSocial(url, platform, deps) {
         let flat = 0;
         for (let i = 0; i < maxScrolls && !stopNow(); i++) {
           await page.mouse.wheel(0, 2200);
-          await page.waitForTimeout(900 + Math.random() * 500);
+          await page.waitForTimeout((deps.beforeWindow ? 1600 : 900) + Math.random() * 500);
           if (!deps.beforeWindow) continue;
           read = await readPage(page, platform);
           const found = pickPostAnchors(anchorsOf(read), platform, 500);
           const old = found.filter((a) => { const age = postAgeDays(a.text); return age != null && deps.beforeWindow(latestPostDay(age)); }).length;
           flat = found.length > seen ? 0 : flat + 1;
           seen = found.length;
-          if (old >= 3 || flat >= 2) break; // past the start date (a pinned old post at the top is not enough), or nothing new loads
+          if (old >= 3 || flat >= 4) break; // past the start date (a pinned old post at the top is not enough), or nothing new loads
         }
         read = await readPage(page, platform);
         const infos = pickPostAnchors(anchorsOf(read), platform, postLimit);
@@ -666,7 +667,7 @@ async function rowsFromPost({ permalink, read }, deps) {
   const stamp = (read.time || '').slice(0, 10);
   const tag = (found, imgs = []) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
   let found = [];
-  log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s)${read.caption ? `, starts "${read.caption.slice(0, 60).replace(/\s+/g, ' ')}"` : ''}`);
+  log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s)${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
   if (read.caption.length >= 40) found = await deps.llmExtract(read.caption, permalink, []);
   if (found.length) { tag(found, read.images.slice(0, 1).map((i) => i.src)); return rows; }
   // No usable caption (or no tender in it): a picture-only post, read the images themselves.
