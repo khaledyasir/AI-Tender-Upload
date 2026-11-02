@@ -541,23 +541,34 @@ export async function collectSocial(url, platform, deps) {
         const anchorsOf = (r) => r.anchors || (r.hrefs || []).map((href) => ({ href, text: '' }));
         const postLimit = deps.beforeWindow ? Math.max(limits.maxPosts, 60) : limits.maxPosts;
         const maxScrolls = deps.beforeWindow ? 25 : 3;
-        let seen = 0;
+        // Facebook removes posts from the page once they are scrolled past, so the links are collected after EVERY scroll
+        // (first seen first = newest first); the links on screen at the end alone would miss the ones scrolled over.
+        const collected = new Map();
+        const collect = (r) => {
+          for (const a of pickPostAnchors(anchorsOf(r), platform, 500)) {
+            const prev = collected.get(a.href);
+            if (!prev) collected.set(a.href, a);
+            else if (a.text && (!prev.text || a.text.length < prev.text.length)) prev.text = a.text;
+          }
+        };
+        collect(read);
+        let seen = collected.size;
         let flat = 0;
         // Scrolling gets at most ~30% of the time budget (15 s): the posts still have to be opened and read after it.
         const scrollUntil = Date.now() + Math.min(15000, limits.maxSeconds * 300);
         for (let i = 0; i < maxScrolls && !stopNow() && (i === 0 || Date.now() < scrollUntil); i++) {
           await page.mouse.wheel(0, 2200);
           await page.waitForTimeout((deps.beforeWindow ? 1600 : 900) + Math.random() * 500);
-          if (!deps.beforeWindow) continue;
           read = await readPage(page, platform);
-          const found = pickPostAnchors(anchorsOf(read), platform, 500);
+          collect(read);
+          if (!deps.beforeWindow) continue;
+          const found = [...collected.values()];
           const old = found.filter((a) => { const age = postAgeDays(a.text); return age != null && deps.beforeWindow(latestPostDay(age)); }).length;
           flat = found.length > seen ? 0 : flat + 1;
           seen = found.length;
           if (old >= 3 || flat >= 4) break; // past the start date (a pinned old post at the top is not enough), or nothing new loads
         }
-        read = await readPage(page, platform);
-        const infos = pickPostAnchors(anchorsOf(read), platform, postLimit);
+        const infos = [...collected.values()].slice(0, postLimit);
         const links = infos.map((i) => i.href);
         log?.('INFO', `profile/page → ${links.length} post link(s) (reading ${limits.concurrency} at a time, ${limits.maxSeconds}s budget)`);
         if (!links.length) {
