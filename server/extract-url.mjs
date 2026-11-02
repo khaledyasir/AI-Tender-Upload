@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import { assertFetchableUrl, safeGet, startEgressProxy, isInsecureHost } from './lib/safe-net.mjs';
 import { logUsage } from './lib/usage.mjs';
 import { promptLists } from './lib/matching.mjs';
-import { socialPlatform, collectSocial, ensureSession, submitLoginCode } from './lib/social.mjs';
+import { socialPlatform, collectSocial, ensureSession, submitLoginCode, seenPosts } from './lib/social.mjs';
 
 // SSRF defences live in lib/safe-net.mjs (DNS-pinned lookups + the browser's egress proxy).
 export { assertFetchableUrl };
@@ -1091,6 +1091,7 @@ export const beforeWindowCheck = (sinceDate) => {
 
 const socialDeps = ({ anthropic, model, refs, log, signal, sinceDate, untilDate }) => ({
   log,
+  seen: seenPosts(),
   cancelled: () => !!signal?.aborted,
   outsideWindow: windowCheck(sinceDate, untilDate),
   beforeWindow: sinceDate ? beforeWindowCheck(sinceDate) : undefined,

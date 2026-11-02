@@ -393,3 +393,48 @@ test('isLoginWall: "checkpoint" in a link\'s query string is not a wall, in the 
   assert.equal(isLoginWall({ url: 'https://www.facebook.com/page/?checkpoint_src=any', hasPostContent: true }), false);
   assert.equal(isLoginWall({ url: 'https://www.facebook.com/checkpoint/123/' }), true);
 });
+
+test('headerDate: only a short timestamp line in the header counts, never a date inside a caption', async () => {
+  const { headerDate } = await import('../server/lib/social.mjs');
+  const now = new Date(2026, 10, 2); // 2 Nov 2026
+  assert.equal(headerDate('Amman Arab University\nVerified account\nYesterday at 10:45 AM · 🌐\nتعلن جامعة عمان العربية عن رغبتها بطرح عطاء رقم (3-2027/2026) والمتعلق بشراء أجهزة', now), '2026-11-01');
+  assert.equal(headerDate('Page\nToday at 9:05 PM\nlong caption '.padEnd(90, 'x'), now), '2026-11-02');
+  assert.equal(headerDate('Page\nOctober 12 at 3:15 PM', now), '2026-10-12');
+  assert.equal(headerDate('Page\nOctober 12, 2025 at 3:15 PM', now), '2025-10-12');
+  // a date inside the caption, or after the first long line, is not the post's date
+  assert.equal(headerDate('Page\nThe workshop is held yesterday at 10:45 AM in the main hall of the university campus today', now), '');
+  assert.equal(headerDate('Page\n' + 'x'.repeat(80) + '\nYesterday at 10:45 AM', now), '');
+  assert.equal(headerDate('', now), '');
+  // decoy letters (each followed by U+034F) are ignored
+  assert.equal(headerDate('Page p͏ r͏ o͏\nYesterday at 10:45 AM', now), '2026-11-01');
+});
+
+test('isFeedShaped: Facebook home-feed text is recognised, a real caption is not', async () => {
+  const { isFeedShaped } = await import('../server/lib/social.mjs');
+  assert.equal(isFeedShaped('Home Create a post Create story Share a photo, video or write something Feed posts'), true);
+  assert.equal(isFeedShaped('Create a post'), true);
+  assert.equal(isFeedShaped('تعلن جامعة عمان العربية عن رغبتها بطرح عطاء'), false);
+  assert.equal(isFeedShaped(''), false);
+});
+
+test('seenPosts: remembers "no tender" for the same text only, survives a restart, ignores a broken file', async () => {
+  const { seenPosts } = await import('../server/lib/social.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seen-'));
+  const file = path.join(dir, 'seen.json');
+  const a = seenPosts(file);
+  const cap = 'نص المنشور الأول عن ورشة تدريبية '.repeat(5);
+  assert.equal(a.textNone('u1', cap), false);
+  a.markTextNone('u1', cap);
+  assert.equal(a.textNone('u1', cap), true);
+  assert.equal(a.picsDone('u1', cap), false);
+  assert.equal(a.textNone('u1', 'a different text '.repeat(10)), false); // edited post: read again
+  assert.equal(a.textNone('u2', cap), false); // another post
+  a.markPicsDone('u1', cap);
+  assert.equal(a.picsDone('u1', cap) && a.textNone('u1', cap), true); // marking pictures keeps the text mark
+  a.save();
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).u1);
+  const broken = path.join(dir, 'broken.json');
+  fs.writeFileSync(broken, '{not json');
+  assert.equal(seenPosts(broken).textNone('u1', cap), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

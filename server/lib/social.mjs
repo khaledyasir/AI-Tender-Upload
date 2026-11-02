@@ -148,6 +148,27 @@ export const latestPostDay = (ageDays, now = new Date()) => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
+/**
+ * The post's own date from its page text, '' when it is not clearly there. A photo/post page has no <time> element, but its
+ * header shows a line such as "Yesterday at 10:45 AM · 🌐" or "October 12 at 3:15 PM". Only a SHORT line that is nothing but a
+ * timestamp, before the first long line of text, counts: a date mentioned inside a caption can never be taken for the post's date.
+ */
+export function headerDate(bodyText, now = new Date()) {
+  const lines = String(bodyText || '').replace(/.͏/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
+  for (const l of lines) {
+    if (l.length > 60) break;
+    const m = l.match(/^(?:(yesterday|today)\s+at\s+\d{1,2}:\d{2}(?:\s?[AP]M)?|((?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,\s*(?:19|20)\d{2})?)\s+at\s+\d{1,2}:\d{2}(?:\s?[AP]M)?)(?:\s*[·•].*)?$/i);
+    if (!m) continue;
+    if (m[1]) return latestPostDay(/^y/i.test(m[1]) ? 1 : 0, now);
+    const age = postAgeDays(m[2], now);
+    return age == null ? '' : latestPostDay(age, now);
+  }
+  return '';
+}
+
+/** True when a "post" page came back as Facebook's home feed (its composer text), so what was read is NOT the post. */
+export const isFeedShaped = (t) => /^\s*(Home\s+)?Create a post\b/i.test(t || '') || /Create story\s+Share a photo, video or write something/i.test(String(t || '').slice(0, 300));
+
 /** Instagram's og:description is `12 likes, 3 comments - user on May 1, 2024: "caption"`; keep just the caption. */
 export function captionFromOg(desc, platform) {
   if (!desc) return '';
@@ -281,7 +302,7 @@ async function readPage(page, platform) {
   const images = [...r.imgs];
   if (r.ogImage && !images.some((i) => i.src === r.ogImage)) images.push({ src: r.ogImage, w: 0, h: 0, alt: '' });
   const wallText = WALL_TEXT_RE.test(caption.slice(0, 300)); // a login page's og:description is generic marketing copy
-  return { ...r, caption: wallText ? '' : caption, images, hasContent: !wallText && (caption.length >= 20 || images.length > 0) };
+  return { ...r, time: r.time || headerDate(r.bodyText), caption: wallText ? '' : caption, images, hasContent: !wallText && (caption.length >= 20 || images.length > 0) };
 }
 
 /** Escape → the dialog's close / "Not now" → a click on the empty backdrop at the side. */
@@ -472,6 +493,43 @@ const wallError = (platform, status, hadAccount) => {
   return `${n} keeps asking to sign in again. It may have flagged the account. Try Test login in Social accounts, and if that fails wait a while and try again.`;
 };
 
+// ── memory of posts already read ────────────────────────────────────────────────────────
+// A page is re-read on every run, and most of its posts never change. A post whose text was read and held NO tender is
+// remembered (by its address + the start of its text) for 14 days, so the next run does not pay for the same answer again.
+// Only "no tender" is remembered: a post that held a tender is always read again. Any problem with the file means "not seen".
+const SEEN_TTL = 14 * 86400_000;
+const SEEN_MAX = 3000;
+const seenStores = new Map();
+export function seenPosts(file = path.join(DIR(), 'seen-posts.json')) {
+  if (process.env.SOCIAL_SEEN === '0') return null;
+  if (seenStores.has(file)) return seenStores.get(file);
+  let data = {};
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch { /* no file yet */ }
+  const hash = (caption) => crypto.createHash('sha1').update(String(caption || '').replace(/\s+/g, ' ').trim().slice(0, 400)).digest('hex').slice(0, 16);
+  const get = (url, caption) => {
+    const e = data[url];
+    return e && e.h === hash(caption) && Date.now() - e.t < SEEN_TTL ? e : null;
+  };
+  const put = (url, caption, patch) => { data[url] = { ...(get(url, caption) || {}), h: hash(caption), t: Date.now(), ...patch }; };
+  const store = {
+    textNone: (url, caption) => !!get(url, caption)?.text,
+    picsDone: (url, caption) => !!get(url, caption)?.pics,
+    markTextNone: (url, caption) => put(url, caption, { text: 1 }),
+    markPicsDone: (url, caption) => put(url, caption, { pics: 1 }),
+    save() {
+      try {
+        const keep = Object.entries(data).filter(([, e]) => Date.now() - e.t < SEEN_TTL).sort((a, b) => b[1].t - a[1].t).slice(0, SEEN_MAX);
+        data = Object.fromEntries(keep);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(`${file}.tmp`, JSON.stringify(data));
+        fs.renameSync(`${file}.tmp`, file);
+      } catch { /* not saved: the next run simply reads those posts again */ }
+    },
+  };
+  seenStores.set(file, store);
+  return store;
+}
+
 // ── bounded, parallel post collection ───────────────────────────────────────────────────
 // One link can be a whole Facebook page. It must answer within the time a proxy / browser will wait (~60 s), so the work is
 // bounded: a handful of the NEWEST posts, a few at a time, each sent to Claude as soon as it is read, posts outside the
@@ -590,6 +648,8 @@ export async function collectSocial(url, platform, deps) {
         // The feed is newest-first, so once it has clearly gone past the start date the rest is older still.
         // (A pinned old post can sit at the top, so a single old post is not enough to stop.)
         const feedPastStart = () => (older >= 2 && sawInWindow) || older >= 4;
+        let opened = 0; // posts that loaded
+        let weak = 0; // of those, how many had no readable text (a changed Facebook page, or a limited account, shows up as most of them)
         const pendingImages = []; // posts whose text had no tender: their pictures are read after every post's text has been
         const results = await mapPool(infos, limits.concurrency, async (info, idx) => {
           const link = info.href;
@@ -609,6 +669,22 @@ export async function collectSocial(url, platform, deps) {
             if (isLoginWall({ url: pg.url(), title: r.title, bodyText: r.bodyText, hasPostContent: r.hasContent })) {
               await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent; }, log);
             }
+            // A post that opened as Facebook's home feed: what was read is NOT the post (and could be another page's ad). Give it
+            // time, then load it once more; if it is still the feed, its text is dropped (the pictures are still read) rather
+            // than sent to the model.
+            if (isFeedShaped(r.caption)) {
+              await pg.waitForTimeout(2500);
+              Object.assign(r, await readPage(pg, platform));
+              if (isFeedShaped(r.caption)) {
+                await pg.goto(link, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+                await pg.waitForTimeout(2500);
+                Object.assign(r, await readPage(pg, platform));
+              }
+              if (isFeedShaped(r.caption)) { log?.('WARN', `post ${link.slice(0, 90)} opened as the Facebook feed, its text was not read`); r.caption = ''; }
+              else log?.('INFO', `post ${link.slice(0, 90)} opened as the feed first, read on the second try`);
+            }
+            opened++;
+            if (r.caption.length < 40) weak++;
             if (!r.hasContent) return [];
             if (deps.beforeWindow?.(r.time)) { older++; return []; } // published before the start date, not read
             if (deps.outsideWindow?.(r.time)) { outside++; return []; } // published after the end date, not read
@@ -638,10 +714,14 @@ export async function collectSocial(url, platform, deps) {
           if (r.ok) rows.push(...r.value);
           else log?.('WARN', `pictures of ${pendingImages[i].post.permalink} skipped: ${String(r.error?.message || r.error).split('\n')[0]}`);
         });
+        deps.seen?.save();
+        const unreadable = opened >= 5 && weak / opened >= 0.6;
+        if (unreadable) log?.('WARN', `${weak} of ${opened} posts had no readable text, Facebook may have changed its page or be limiting this account`);
         log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s, ${older} older than the start date (${notOpened} never opened), ${outside} newer than the end date, ${rows.length} row(s)`);
         const note = [
           skippedForTime ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit, run this link again to read the rest.` : '',
           picturesSkipped ? `The pictures of ${picturesSkipped} post(s) were not read before the ${limits.maxSeconds}s limit (their text was), run this link again to read them.` : '',
+          unreadable ? `Most of these posts (${weak} of ${opened}) had no readable text. Facebook may have changed its page or be limiting the account, so "no tender" may not be true. Check Social accounts and try again later.` : '',
         ].filter(Boolean).join(' ') || undefined;
         return { rows, errors: [], note, stats: { posts: links.length - skippedForTime - notOpened, outside, older, notOpened }, loggedInNow };
       }
@@ -709,9 +789,15 @@ const rowTagger = (rows, permalink, read) => {
  */
 async function textRows({ permalink, read }, deps) {
   const rows = [];
-  deps.log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s)${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
+  const { seen } = deps;
+  deps.log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s), date ${read.time ? read.time.slice(0, 10) : 'unknown'}${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
+  if (seen?.textNone(permalink, read.caption)) { // read before, no tender in its text: not paid for again
+    deps.log?.('INFO', `post ${permalink.slice(0, 90)}: read before, no tender in its text`);
+    return { rows, needsImages: read.images.length > 0 && !seen.picsDone(permalink, read.caption) };
+  }
   const found = read.caption.length >= 40 ? await deps.llmExtract(read.caption, permalink, []) : [];
   rowTagger(rows, permalink, read)(found, read.images.slice(0, 1).map((i) => i.src));
+  if (!found.length && read.caption.length >= 40) seen?.markTextNone(permalink, read.caption);
   return { rows, needsImages: !found.length && read.images.length > 0 };
 }
 
@@ -719,12 +805,14 @@ async function textRows({ permalink, read }, deps) {
 async function imageRows({ permalink, read }, deps) {
   const rows = [];
   const tag = rowTagger(rows, permalink, read);
-  for (const { block, src } of await deps.imageBlocks(read.images.slice(0, 3))) {
+  const blocks = await deps.imageBlocks(read.images.slice(0, 3));
+  for (const { block, src } of blocks) {
     if (deps.cancelled?.()) break;
     const got = await deps.llmExtract(read.caption, permalink, [block]);
     deps.log?.('INFO', `post image ${src.slice(0, 80)} → ${got.length} row(s)`);
     tag(got, [src]);
   }
+  if (blocks.length && !rows.length && !deps.cancelled?.()) deps.seen?.markPicsDone(permalink, read.caption);
   return rows;
 }
 
