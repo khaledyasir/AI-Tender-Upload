@@ -247,9 +247,12 @@ async function readPage(page, platform) {
     const meta = (p) => document.querySelector(`meta[property="${p}"],meta[name="${p}"]`)?.getAttribute('content') || '';
     const art = document.querySelector('[role="article"], article');
     const msg = [...document.querySelectorAll('[data-ad-comet-preview="message"],[data-ad-preview="message"]')].map((e) => e.innerText).join('\n');
-    const imgs = [...(art || document).querySelectorAll('img')]
+    const bigImgs = (root) => [...root.querySelectorAll('img')]
       .map((i) => ({ src: i.currentSrc || i.src, w: i.naturalWidth, h: i.naturalHeight, alt: i.alt || '' }))
       .filter((i) => i.src && /^https?:/.test(i.src) && i.w >= 300 && i.h >= 200 && !/profile|avatar|صورة الملف/i.test(i.alt));
+    // On a photo page (/photo/?fbid=) the first article is the comments panel, the picture itself is outside it.
+    let imgs = bigImgs(art || document);
+    if (!imgs.length && art) imgs = bigImgs(document);
     return {
       title: document.title,
       ogDesc: meta('og:description'),
@@ -638,6 +641,7 @@ async function rowsFromPost({ permalink, read }, deps) {
   const stamp = (read.time || '').slice(0, 10);
   const tag = (found, imgs = []) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
   let found = [];
+  log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s)${read.caption ? `, starts "${read.caption.slice(0, 60).replace(/\s+/g, ' ')}"` : ''}`);
   if (read.caption.length >= 40) found = await deps.llmExtract(read.caption, permalink, []);
   if (found.length) { tag(found, read.images.slice(0, 1).map((i) => i.src)); return rows; }
   // No usable caption (or no tender in it): a picture-only post, read the images themselves.
