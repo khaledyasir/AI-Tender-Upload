@@ -62,7 +62,9 @@ export function classifyLoginOutcome({ url = '', text = '', cookieNames = [], pl
 
 // ── post URLs ───────────────────────────────────────────────────────────────────────────
 const POST_PATH_RE = /\/(posts|photos?|videos?|reels?|permalink|p|tv|share\/(p|v|r))\b|story\.php|[?&](fbid|story_fbid)=\d/i;
-export const isPostUrl = (u) => POST_PATH_RE.test(u);
+// The same ?fbid= number appears in notification and security-alert links ("Was this you?"): those are never posts.
+const NOT_POST_PATH_RE = /^\/(login_alerts|login|notifications|settings|help|security|checkpoint|friends|messages|marketplace|watch|gaming|events|groups|ads|business|bookmarks|saved|memories|recover|privacy)\b/i;
+export const isPostUrl = (u) => POST_PATH_RE.test(u) && !NOT_POST_PATH_RE.test(pathOf(u));
 
 /** One post permalink: same platform, post-shaped, tracking stripped. Returns null for anything else. */
 function normalizePostUrl(h, platform) {
@@ -499,6 +501,7 @@ const wallError = (platform, status, hadAccount) => {
 // Only "no tender" is remembered: a post that held a tender is always read again. Any problem with the file means "not seen".
 const SEEN_TTL = 14 * 86400_000;
 const SEEN_MAX = 3000;
+const OPEN_TTL = 24 * 3600_000;
 const seenStores = new Map();
 export function seenPosts(file = path.join(DIR(), 'seen-posts.json')) {
   if (process.env.SOCIAL_SEEN === '0') return null;
@@ -516,6 +519,9 @@ export function seenPosts(file = path.join(DIR(), 'seen-posts.json')) {
     textNone: (url, caption) => !!get(url, caption)?.text,
     // pictures: also the same pictures (their file names; the signed part of a CDN address changes every time)
     picsDone: (url, caption, imgKey = '') => { const e = get(url, caption); return !!e?.pics && e.pk === hash(imgKey); },
+    // A post that was read to the end with nothing in it is not even OPENED again for a day (every open is a load on the account).
+    skipOpen: (link) => { const e = data[`open:${link}`]; return !!e && Date.now() - e.t < OPEN_TTL; },
+    markOpened: (link) => { data[`open:${link}`] = { t: Date.now() }; },
     markTextNone: (url, caption) => put(url, caption, { text: 1 }),
     markPicsDone: (url, caption, imgKey = '') => put(url, caption, { pics: 1, pk: hash(imgKey) }),
     save() {
@@ -651,12 +657,15 @@ export async function collectSocial(url, platform, deps) {
         // (A pinned old post can sit at the top, so a single old post is not enough to stop.)
         const feedPastStart = () => (older >= 2 && sawInWindow) || older >= 4;
         let opened = 0; // posts that loaded
+        let dateSampleLogged = false;
+        let knownSkipped = 0; // posts read to the end on an earlier run today, not opened again
         let walled = 0; // posts Facebook answered with its login page instead (the saved session is not accepted)
         let weak = 0; // of those, how many had no readable text (a changed Facebook page, or a limited account, shows up as most of them)
         const pendingImages = []; // posts whose text had no tender: their pictures are read after every post's text has been
         const results = await mapPool(infos, limits.concurrency, async (info, idx) => {
           const link = info.href;
           if (stopNow()) { skippedForTime++; return []; }
+          if (deps.seen?.skipOpen(link)) { knownSkipped++; return []; } // read to the end within the last day, nothing in it
           if (deps.beforeWindow) {
             if (feedPastStart()) { older++; notOpened++; return []; }
             // the feed shows each post's age next to its link: a post that is clearly older than the start date is not even opened
@@ -690,13 +699,15 @@ export async function collectSocial(url, platform, deps) {
             }
             opened++;
             if (r.caption.length < 40) weak++;
+            if (!r.time && !dateSampleLogged) { dateSampleLogged = true; log?.('INFO', `no date found for ${link.slice(0, 80)}; the top of its page text: ${r.bodyText.slice(0, 350).replace(/\s+/g,' ')}`); }
             if (!r.hasContent) return [];
             if (deps.beforeWindow?.(r.time)) { older++; return []; } // published before the start date, not read
             if (deps.outsideWindow?.(r.time)) { outside++; return []; } // published after the end date, not read
             sawInWindow = true;
             const post = { permalink: pg.url(), read: r };
             const t = await textRows(post, deps);
-            if (t.needsImages) pendingImages.push({ idx, post });
+            if (t.needsImages) pendingImages.push({ idx, post, link });
+            else if (t.done) deps.seen?.markOpened(link);
             return t.rows;
           } finally {
             await pg.close().catch(() => {});
@@ -711,9 +722,11 @@ export async function collectSocial(url, platform, deps) {
         // and when there is not, the note says so. No post's text is ever left unread for the sake of a picture.
         pendingImages.sort((a, b) => a.idx - b.idx);
         let picturesSkipped = 0;
-        const pics = await mapPool(pendingImages, limits.concurrency, async ({ post }) => {
+        const pics = await mapPool(pendingImages, limits.concurrency, async ({ post, link }) => {
           if (stopNow()) { picturesSkipped++; return []; }
-          return imageRows(post, deps);
+          const got = await imageRows(post, deps);
+          if (!got.length && deps.seen?.picsDone(post.permalink, post.read.caption, imageKey(post.read))) deps.seen.markOpened(link);
+          return got;
         });
         pics.forEach((r, i) => {
           if (r.ok) rows.push(...r.value);
@@ -722,7 +735,7 @@ export async function collectSocial(url, platform, deps) {
         deps.seen?.save();
         const unreadable = opened >= 5 && weak / opened >= 0.6;
         if (unreadable) log?.('WARN', `${weak} of ${opened} posts had no readable text, Facebook may have changed its page or be limiting this account`);
-        log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s, ${older} older than the start date (${notOpened} never opened), ${outside} newer than the end date, ${rows.length} row(s)`);
+        log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s, ${older} older than the start date (${notOpened} never opened), ${knownSkipped} read earlier and skipped, ${outside} newer than the end date, ${rows.length} row(s)`);
         const note = [
           skippedForTime ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit, run this link again to read the rest.` : '',
           picturesSkipped ? `The pictures of ${picturesSkipped} post(s) were not read before the ${limits.maxSeconds}s limit (their text was), run this link again to read them.` : '',
@@ -807,13 +820,15 @@ export async function textRows({ permalink, read }, deps) {
   deps.log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s), date ${read.time ? read.time.slice(0, 10) : 'unknown'}${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
   if (seen?.textNone(permalink, read.caption)) { // read before, no tender in its text: not paid for again
     deps.log?.('INFO', `post ${permalink.slice(0, 90)}: read before, no tender in its text`);
-    return { rows, needsImages: read.images.length > 0 && !seen.picsDone(permalink, read.caption, imageKey(read)) };
+    const needsImages = read.images.length > 0 && !seen.picsDone(permalink, read.caption, imageKey(read));
+    return { rows, needsImages, done: !needsImages };
   }
   const found = read.caption.length >= 40 ? await deps.llmExtract(read.caption, permalink, []) : [];
   rowTagger(rows, permalink, read)(found, read.images.slice(0, 1).map((i) => i.src));
   // only a COMPLETE answer that was empty is "no tender"; no answer, a cut-off or a malformed one is a hiccup and is read again next time
   if (!found.length && read.caption.length >= 40 && found.confirmed === true && !deps.cancelled?.()) seen?.markTextNone(permalink, read.caption);
-  return { rows, needsImages: !found.length && read.images.length > 0 };
+  // done: read to the end with nothing in it (a confirmed empty answer, and no picture left to read)
+  return { rows, needsImages: !found.length && read.images.length > 0, done: !found.length && found.confirmed === true && read.caption.length >= 40 && read.images.length === 0 };
 }
 
 /** Step 2 for ONE post: tender rows from its pictures (up to 3), each read on its own so a row stays tied to its picture. */

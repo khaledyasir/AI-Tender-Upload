@@ -505,3 +505,32 @@ test('collectSocial: posts that all land on the Facebook login page are an error
   assert.match(out.errors[0].error, /Facebook/);
   assert.equal(asked.length, 0, 'the login page was never sent to the model');
 });
+
+test('security-alert and notification links are never posts, real photo links still are', () => {
+  assert.equal(isPostUrl('https://www.facebook.com/login_alerts/start/?fbid=122103414771513807'), false);
+  assert.equal(isPostUrl('https://www.facebook.com/notifications/?fbid=5'), false);
+  assert.equal(isPostUrl('https://www.facebook.com/photo/?fbid=1667102625460814'), true);
+  assert.equal(isPostUrl('https://www.facebook.com/photo?fbid=1667102625460814'), true);
+  assert.equal(isPostUrl('https://www.facebook.com/permalink.php?story_fbid=99&id=7'), true);
+  assert.deepEqual(pickPostLinks(['https://www.facebook.com/login_alerts/start/?fbid=122103414771513807', 'https://www.facebook.com/photo/?fbid=5'], 'facebook'), ['https://www.facebook.com/photo/?fbid=5']);
+});
+
+test('a post read to the end with nothing in it is not opened again on the next run; a hiccup is', async () => {
+  const { seenPosts } = await import('../server/lib/social.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seen-'));
+  const seen = seenPosts(path.join(dir, 's.json'));
+  const empty = (ok) => { const a = []; Object.defineProperty(a, 'confirmed', { value: ok }); return a; };
+  const run = async (ok) => {
+    const b = fakeBrowser({ posts: mkPosts(4) });
+    await collectSocial('https://www.facebook.com/acme', 'facebook', {
+      newContext: b.newContext, seen, llmExtract: async () => empty(ok), imageBlocks: async () => [],
+      limits: { maxPosts: 10, concurrency: 2, maxSeconds: 20, pageGapMs: 0, postGapMs: 0 },
+    });
+    return b.state.visited.length;
+  };
+  assert.equal(await run(false), 4); // answers were not complete: nothing is remembered
+  assert.equal(await run(false), 4, 'opened again, because nothing was confirmed');
+  assert.equal(await run(true), 4); // complete empty answers: remembered now
+  assert.equal(await run(true), 0, 'all four were read to the end, so none is opened again');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
