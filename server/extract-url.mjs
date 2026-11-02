@@ -1113,9 +1113,9 @@ const socialDeps = ({ anthropic, model, refs, log, signal, sinceDate, untilDate 
 });
 
 /** Facebook / Instagram link (a post, or a page/profile): collect posts, then the usual junk/dedupe/date pass. */
-async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }) {
+async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal, deadlineAt = 0 }) {
   log('INFO', `social link (${platform})`);
-  const { rows, errors, note: collectNote, stats } = await collectSocial(url, platform, socialDeps({ anthropic, model, refs, log, signal, sinceDate, untilDate }));
+  const { rows, errors, note: collectNote, stats } = await collectSocial(url, platform, { ...socialDeps({ anthropic, model, refs, log, signal, sinceDate, untilDate }), ...(deadlineAt > 0 && !process.env.SOCIAL_MAX_SECONDS ? { limits: { maxSeconds: Math.max(10, Math.floor((deadlineAt - Date.now()) / 1000)) } } : {}) });
   if (errors.length) return { tenders: [], errors };
 
   const byKey = new Map();
@@ -1229,7 +1229,7 @@ export async function extractTenderFromUrl(
   if (platform) {
     try {
       await assertFetchableUrl(url);
-      return await socialLimited(() => extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal }), signal);
+      return await socialLimited(() => extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal, deadlineAt }), signal);
     } catch (err) {
       log('ERROR', `social extraction failed: ${String(err?.message || err).split('\n')[0]}`);
       return { tenders: [], errors: [{ url, error: categorizeError(err) }] };
