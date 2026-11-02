@@ -489,7 +489,7 @@ const wallError = (platform, status, hadAccount) => {
   if (status === 'code_needed') return `${n} sent a code and is waiting for it. Type the code in Social accounts. If it has expired, press Test login first to get a new one.`;
   if (status === 'needs_verification') return `${n} wants to check that this is really you. Sign in to ${n} once in a normal browser and confirm it, then press Test login in Social accounts.`;
   if (status === 'bad_credentials') return `${n} did not accept the saved password. Update it in Social accounts.`;
-  if (status === 'connected') return `${n} will not show this page even when signed in. It may be private or for members only. Open it yourself in your browser.`;
+  if (status === 'connected') return `${n} will not show this page even when signed in. It may be private or for members only, or ${n} may have limited the saved account. Open it yourself in your browser. If other links fail the same way, sign in again in Social accounts (Test login, or import fresh cookies) or wait a few hours.`;
   return `${n} keeps asking to sign in again. It may have flagged the account. Try Test login in Social accounts, and if that fails wait a while and try again.`;
 };
 
@@ -505,7 +505,8 @@ export function seenPosts(file = path.join(DIR(), 'seen-posts.json')) {
   if (seenStores.has(file)) return seenStores.get(file);
   let data = {};
   try { data = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch { /* no file yet */ }
-  const hash = (caption) => crypto.createHash('sha1').update(String(caption || '').replace(/\s+/g, ' ').trim().slice(0, 400)).digest('hex').slice(0, 16);
+  // The key is the WHOLE text the model is given (any change to it, even a new comment, means "read it again"), full-length digest.
+  const hash = (text) => crypto.createHash('sha256').update(String(text || '').replace(/\s+/g, ' ').trim()).digest('hex');
   const get = (url, caption) => {
     const e = data[url];
     return e && e.h === hash(caption) && Date.now() - e.t < SEEN_TTL ? e : null;
@@ -513,9 +514,10 @@ export function seenPosts(file = path.join(DIR(), 'seen-posts.json')) {
   const put = (url, caption, patch) => { data[url] = { ...(get(url, caption) || {}), h: hash(caption), t: Date.now(), ...patch }; };
   const store = {
     textNone: (url, caption) => !!get(url, caption)?.text,
-    picsDone: (url, caption) => !!get(url, caption)?.pics,
+    // pictures: also the same pictures (their file names; the signed part of a CDN address changes every time)
+    picsDone: (url, caption, imgKey = '') => { const e = get(url, caption); return !!e?.pics && e.pk === hash(imgKey); },
     markTextNone: (url, caption) => put(url, caption, { text: 1 }),
-    markPicsDone: (url, caption) => put(url, caption, { pics: 1 }),
+    markPicsDone: (url, caption, imgKey = '') => put(url, caption, { pics: 1, pk: hash(imgKey) }),
     save() {
       try {
         const keep = Object.entries(data).filter(([, e]) => Date.now() - e.t < SEEN_TTL).sort((a, b) => b[1].t - a[1].t).slice(0, SEEN_MAX);
@@ -538,7 +540,7 @@ const envInt = (name, fallback, min, max) => Math.min(max, Math.max(min, parseIn
 export const socialLimits = () => ({
   maxPosts: envInt('SOCIAL_MAX_POSTS', 8, 1, 30),
   maxSeconds: envInt('SOCIAL_MAX_SECONDS', 50, 10, 240),
-  concurrency: envInt('SOCIAL_CONCURRENCY', 5, 1, 5),
+  concurrency: envInt('SOCIAL_CONCURRENCY', 3, 1, 5),
 });
 
 /** Run `fn` over `items` with at most `n` in flight; results keep the order of `items`. Errors are returned, not thrown. */
@@ -649,6 +651,7 @@ export async function collectSocial(url, platform, deps) {
         // (A pinned old post can sit at the top, so a single old post is not enough to stop.)
         const feedPastStart = () => (older >= 2 && sawInWindow) || older >= 4;
         let opened = 0; // posts that loaded
+        let walled = 0; // posts Facebook answered with its login page instead (the saved session is not accepted)
         let weak = 0; // of those, how many had no readable text (a changed Facebook page, or a limited account, shows up as most of them)
         const pendingImages = []; // posts whose text had no tender: their pictures are read after every post's text has been
         const results = await mapPool(infos, limits.concurrency, async (info, idx) => {
@@ -667,8 +670,10 @@ export async function collectSocial(url, platform, deps) {
             await pg.waitForTimeout(1300);
             const r = await readPage(pg, platform);
             if (isLoginWall({ url: pg.url(), title: r.title, bodyText: r.bodyText, hasPostContent: r.hasContent })) {
-              await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent; }, log);
+              await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent && !WALL_URL_RE.test(pathOf(pg.url())); }, log);
             }
+            // Still on the login page: this is NOT a post (its one picture is Facebook's own artwork), so it is not read as one.
+            if (WALL_URL_RE.test(pathOf(pg.url()))) { walled++; return []; }
             // A post that opened as Facebook's home feed: what was read is NOT the post (and could be another page's ad). Give it
             // time, then load it once more; if it is still the feed, its text is dropped (the pictures are still read) rather
             // than sent to the model.
@@ -723,7 +728,13 @@ export async function collectSocial(url, platform, deps) {
           picturesSkipped ? `The pictures of ${picturesSkipped} post(s) were not read before the ${limits.maxSeconds}s limit (their text was), run this link again to read them.` : '',
           unreadable ? `Most of these posts (${weak} of ${opened}) had no readable text. Facebook may have changed its page or be limiting the account, so "no tender" may not be true. Check Social accounts and try again later.` : '',
         ].filter(Boolean).join(' ') || undefined;
-        return { rows, errors: [], note, stats: { posts: links.length - skippedForTime - notOpened, outside, older, notOpened }, loggedInNow };
+        // Most posts answered with the login page: the session is dead (expired, or Facebook is limiting the account). That is not
+        // "no tender": sign in again like any other wall (below, once), or say plainly what is wrong.
+        const sessionDead = walled >= 3 && walled >= (opened + walled) / 2;
+        if (sessionDead) log?.('WARN', `${walled} of ${opened + walled} posts opened at the Facebook login page, the saved session is not accepted`);
+        if (sessionDead && !loggedInNow) wallStatus = 'wall';
+        else if (sessionDead) return { rows: [], errors: [{ url, error: wallError(platform, loadAccount(platform)?.status, !!loadAccount(platform)) }], loggedInNow };
+        else return { rows, errors: [], note, stats: { posts: links.length - skippedForTime - notOpened, outside, older, notOpened }, loggedInNow };
       }
     } finally {
       await ctx.close().catch(() => {});
@@ -777,6 +788,9 @@ async function openProfile(page, url, platform, log) {
   return false;
 }
 
+// The same pictures, whatever the signed part of their CDN address says that day: the file names only.
+const imageKey = (read) => read.images.slice(0, 3).map((i) => { try { return new URL(i.src).pathname; } catch { return i.src; } }).join('|');
+
 const rowTagger = (rows, permalink, read) => {
   const stamp = (read.time || '').slice(0, 10);
   return (found, imgs) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
@@ -787,32 +801,36 @@ const rowTagger = (rows, permalink, read) => {
  * news text): the pictures then still have to be read (imageRows). A page reads every post's caption first and the pictures
  * afterwards, so a short time budget can only ever cut off picture reads, never leave a post's text unread.
  */
-async function textRows({ permalink, read }, deps) {
+export async function textRows({ permalink, read }, deps) {
   const rows = [];
   const { seen } = deps;
   deps.log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s), date ${read.time ? read.time.slice(0, 10) : 'unknown'}${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
   if (seen?.textNone(permalink, read.caption)) { // read before, no tender in its text: not paid for again
     deps.log?.('INFO', `post ${permalink.slice(0, 90)}: read before, no tender in its text`);
-    return { rows, needsImages: read.images.length > 0 && !seen.picsDone(permalink, read.caption) };
+    return { rows, needsImages: read.images.length > 0 && !seen.picsDone(permalink, read.caption, imageKey(read)) };
   }
   const found = read.caption.length >= 40 ? await deps.llmExtract(read.caption, permalink, []) : [];
   rowTagger(rows, permalink, read)(found, read.images.slice(0, 1).map((i) => i.src));
-  if (!found.length && read.caption.length >= 40) seen?.markTextNone(permalink, read.caption);
+  // only a COMPLETE answer that was empty is "no tender"; no answer, a cut-off or a malformed one is a hiccup and is read again next time
+  if (!found.length && read.caption.length >= 40 && found.confirmed === true && !deps.cancelled?.()) seen?.markTextNone(permalink, read.caption);
   return { rows, needsImages: !found.length && read.images.length > 0 };
 }
 
 /** Step 2 for ONE post: tender rows from its pictures (up to 3), each read on its own so a row stays tied to its picture. */
-async function imageRows({ permalink, read }, deps) {
+export async function imageRows({ permalink, read }, deps) {
   const rows = [];
   const tag = rowTagger(rows, permalink, read);
   const blocks = await deps.imageBlocks(read.images.slice(0, 3));
+  let complete = blocks.failed === 0; // every picture was fetched
   for (const { block, src } of blocks) {
-    if (deps.cancelled?.()) break;
+    if (deps.cancelled?.()) { complete = false; break; }
     const got = await deps.llmExtract(read.caption, permalink, [block]);
+    if (got.confirmed !== true) complete = false;
     deps.log?.('INFO', `post image ${src.slice(0, 80)} → ${got.length} row(s)`);
     tag(got, [src]);
   }
-  if (blocks.length && !rows.length && !deps.cancelled?.()) deps.seen?.markPicsDone(permalink, read.caption);
+  // "pictures read, no tender" is remembered only when every picture was fetched and every answer was complete
+  if (complete && blocks.length && !rows.length) deps.seen?.markPicsDone(permalink, read.caption, imageKey(read));
   return rows;
 }
 

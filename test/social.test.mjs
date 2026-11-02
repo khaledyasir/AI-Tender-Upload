@@ -132,9 +132,9 @@ test('socialLimits: sensible defaults, env overrides clamped', () => {
   const keep = { p: process.env.SOCIAL_MAX_POSTS, s: process.env.SOCIAL_MAX_SECONDS, c: process.env.SOCIAL_CONCURRENCY };
   try {
     delete process.env.SOCIAL_MAX_POSTS; delete process.env.SOCIAL_MAX_SECONDS; delete process.env.SOCIAL_CONCURRENCY;
-    assert.deepEqual(socialLimits(), { maxPosts: 8, maxSeconds: 50, concurrency: 5 });
+    assert.deepEqual(socialLimits(), { maxPosts: 8, maxSeconds: 50, concurrency: 3 });
     process.env.SOCIAL_MAX_POSTS = '9999'; process.env.SOCIAL_MAX_SECONDS = '1'; process.env.SOCIAL_CONCURRENCY = 'abc';
-    assert.deepEqual(socialLimits(), { maxPosts: 30, maxSeconds: 10, concurrency: 5 });
+    assert.deepEqual(socialLimits(), { maxPosts: 30, maxSeconds: 10, concurrency: 3 });
   } finally {
     for (const [k, v] of [['SOCIAL_MAX_POSTS', keep.p], ['SOCIAL_MAX_SECONDS', keep.s], ['SOCIAL_CONCURRENCY', keep.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
@@ -437,4 +437,71 @@ test('seenPosts: remembers "no tender" for the same text only, survives a restar
   fs.writeFileSync(broken, '{not json');
   assert.equal(seenPosts(broken).textNone('u1', cap), false);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('memory of posts: only a COMPLETE empty answer is "no tender"; a hiccup is read again', async () => {
+  const { textRows, seenPosts } = await import('../server/lib/social.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seen-'));
+  const seen = seenPosts(path.join(dir, 's.json'));
+  const mk = (ok) => { const a = []; Object.defineProperty(a, 'confirmed', { value: ok }); return a; };
+  const read = { caption: 'نص منشور عن ورشة تدريبية في الجامعة '.repeat(3), images: [], time: '' };
+  let calls = 0;
+  const deps = (ok) => ({ seen, llmExtract: async () => { calls++; return mk(ok); } });
+  await textRows({ permalink: 'p1', read }, deps(false)); // no valid answer (cut off / malformed): empty but NOT confirmed
+  await textRows({ permalink: 'p1', read }, deps(false));
+  assert.equal(calls, 2, 'a hiccup must be asked again, never remembered');
+  await textRows({ permalink: 'p1', read }, deps(true)); // a complete, empty answer
+  await textRows({ permalink: 'p1', read }, deps(true));
+  assert.equal(calls, 3, 'a confirmed "no tender" is remembered: the model is not asked a 4th time');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('memory of posts: pictures count as read only when all were fetched and every answer was complete', async () => {
+  const { imageRows, seenPosts } = await import('../server/lib/social.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seen-'));
+  const seen = seenPosts(path.join(dir, 's.json'));
+  const ok = () => { const a = []; Object.defineProperty(a, 'confirmed', { value: true }); return a; };
+  const read = { caption: 'نص', images: [{ src: 'https://cdn.example/v/a_1.jpg?sig=ONE' }], time: '' };
+  const blocks = (failed) => Object.assign([{ block: {}, src: read.images[0].src }], { failed });
+  await imageRows({ permalink: 'p', read }, { seen, imageBlocks: async () => blocks(1), llmExtract: async () => ok() });
+  assert.equal(seen.picsDone('p', read.caption, 'k'), false, 'a failed download is not "pictures read"');
+  await imageRows({ permalink: 'p', read }, { seen, imageBlocks: async () => blocks(0), llmExtract: async () => [] });
+  assert.equal(seen.picsDone('p', read.caption, '/v/a_1.jpg'), false, 'an unconfirmed answer is not "pictures read"');
+  await imageRows({ permalink: 'p', read }, { seen, imageBlocks: async () => blocks(0), llmExtract: async () => ok() });
+  assert.equal(seen.picsDone('p', read.caption, '/v/a_1.jpg'), true, 'the same picture under a new signed address is still the same picture');
+  assert.equal(seen.picsDone('p', read.caption, '/v/other.jpg'), false, 'a different picture is read again');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('collectSocial: posts that all land on the Facebook login page are an error, never "no tender"', async () => {
+  const posts = mkPosts(8);
+  const b = fakeBrowser({ posts });
+  const asked = [];
+  const newContext = async () => ({
+    close: async () => {},
+    newPage: async () => {
+      let cur = '';
+      return {
+        url: () => cur,
+        goto: async (u) => { cur = posts.some((p) => p.url === u) ? `https://www.facebook.com/login/?next=${encodeURIComponent(u)}` : u; },
+        waitForTimeout: async () => {}, close: async () => {},
+        mouse: { wheel: async () => {} }, keyboard: { press: async () => {} },
+        viewportSize: () => ({ width: 1366, height: 768 }),
+        locator: () => ({ first: () => ({ click: async () => {} }) }),
+        evaluate: async () => cur.includes('/login/')
+          ? { title: 'Log in to Facebook', ogDesc: '', ogImage: '', msg: '', articleText: '', bodyText: 'Log in to Facebook', imgs: [{ src: 'https://static.xx.fbcdn.net/x.webp', w: 400, h: 300, alt: '' }], time: '', hrefs: [] }
+          : { title: 'page', ogDesc: '', ogImage: '', msg: '', articleText: 'feed', bodyText: 'feed '.repeat(40), imgs: [], time: '', hrefs: posts.map((p) => p.url) },
+      };
+    },
+  });
+  const out = await collectSocial('https://www.facebook.com/acme', 'facebook', {
+    newContext,
+    llmExtract: async (t, u) => { asked.push(u); return []; },
+    imageBlocks: async () => [{ block: {}, src: 'x' }],
+    limits: { maxPosts: 8, concurrency: 3, maxSeconds: 20, pageGapMs: 0, postGapMs: 0 },
+  });
+  assert.equal(out.rows.length, 0);
+  assert.equal(out.errors.length, 1, 'reported as a problem with the sign-in');
+  assert.match(out.errors[0].error, /Facebook/);
+  assert.equal(asked.length, 0, 'the login page was never sent to the model');
 });

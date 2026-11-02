@@ -913,6 +913,9 @@ Regional variation you MUST handle:
 - Image input: the image may be an advertisement, banner or social-media post rather than a notice. If it is not a procurement notice, return an empty tenders array.
 - Always fill BOTH languages: tndrNameAr + descriptionAr must never be empty. If the portal is English-only, translate the English into professional Modern Standard Arabic. Likewise fill tndrNameEn / descriptionEn from Arabic. This dashboard is bilingual.`;
 
+// The returned list carries a hidden `confirmed` flag: true only when the model gave a complete, valid answer. An empty list that
+// is NOT confirmed is a hiccup (no answer, cut off, malformed), not "no tenders", and must never be remembered as one.
+const confirmed = (list, ok) => Object.defineProperty(list, 'confirmed', { value: ok === true, enumerable: false });
 async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal, depth = 0) {
   if ((!text || text.length < 40) && !imageBlocks.length) return [];
   text = (text || '').slice(0, 60000);
@@ -933,7 +936,8 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
       const from = Math.max(0, cuts[i] - (i ? 300 : 0));
       if (cuts[i + 1] > cuts[i]) reads.push(llmExtract(anthropic, model, { text: text.slice(from, cuts[i + 1]), finalUrl, docLinks }, refs, [], signal, 1));
     }
-    return (await Promise.all(reads)).flat();
+    const answers = await Promise.all(reads);
+    return confirmed(answers.flat(), answers.every((a) => a.confirmed === true));
   }
   const resp = await anthropic.messages.create({
     model,
@@ -967,15 +971,15 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
     const at = mid > 0 ? mid : Math.floor(text.length / 2);
     const head = await llmExtract(anthropic, model, { text: text.slice(0, at), finalUrl, docLinks }, refs, [], signal, depth + 1);
     const tail = await llmExtract(anthropic, model, { text: text.slice(at), finalUrl, docLinks }, refs, [], signal, depth + 1);
-    return [...head, ...tail];
+    return confirmed([...head, ...tail], head.confirmed === true && tail.confirmed === true);
   }
   const call = resp.content.find((c) => c.type === 'tool_use');
   // No answer at all (not even an empty list) is a hiccup, not "no tenders": ask once more
   if (!call && depth === 0 && !imageBlocks.length && !signal?.aborted) return llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks, signal, 1);
   // Claude occasionally returns the array as a JSON string, accept that, reject anything else.
   let rows = call?.input?.tenders;
-  if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { rows = []; } }
-  return Array.isArray(rows) ? rows : [];
+  if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { rows = null; } }
+  return confirmed(Array.isArray(rows) ? rows : [], Array.isArray(rows) && resp.stop_reason !== 'max_tokens');
 }
 
 // Map an extracted dict onto the shape the React review cards + /api/tenders
@@ -1100,12 +1104,15 @@ const socialDeps = ({ anthropic, model, refs, log, signal, sinceDate, untilDate 
   // Download a post's images (CDN links are signed + public) and wrap them as Claude image blocks.
   imageBlocks: async (images) => {
     const out = [];
+    out.failed = 0; // pictures that could not be fetched (an icon / sprite that is too small is not a failure)
     for (const img of images) {
       try {
         const f = await downloadFile(img.src, { maxBytes: 5 * 1024 * 1024 });
-        if (!f.mime.startsWith('image/') || f.buf.length < 15000) continue; // icon / sprite
+        if (!f.mime.startsWith('image/')) { out.failed++; continue; }
+        if (f.buf.length < 15000) continue; // icon / sprite
         out.push({ src: img.src, block: { type: 'image', source: { type: 'base64', media_type: f.mime, data: f.buf.toString('base64') } } });
       } catch (err) {
+        out.failed++;
         log?.('WARN', `image ${img.src.slice(0, 80)} skipped: ${String(err?.message || err).split('\n')[0]}`);
       }
     }
