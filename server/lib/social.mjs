@@ -69,6 +69,8 @@ function normalizePostUrl(h, platform) {
   let u;
   try { u = new URL(h); } catch { return null; }
   if (socialPlatform(u.href) !== platform || !isPostUrl(u.href)) return null;
+  // Not posts: a page's Photos tab, and Facebook reels (video only, nothing to read).
+  if (platform === 'facebook' && /\/(photos|reels?)(\/\d*)?\/?$/i.test(u.pathname) && !u.searchParams.has('fbid')) return null;
   const keep = ['fbid', 'story_fbid', 'id', 'v'];
   for (const k of [...u.searchParams.keys()]) if (!keep.includes(k)) u.searchParams.delete(k);
   u.hash = '';
@@ -568,7 +570,12 @@ export async function collectSocial(url, platform, deps) {
           seen = found.length;
           if (old >= 3 || flat >= 4) break; // past the start date (a pinned old post at the top is not enough), or nothing new loads
         }
-        const infos = [...collected.values()].slice(0, postLimit);
+        // Photo posts (?fbid=) are numbered in the order they were made: read the newest first, so the old ones the page
+        // lists early (a pinned or featured photo) are the ones left over when time runs out. Other posts keep their place.
+        const all = [...collected.values()];
+        const fbidOf = (a) => { const m = a.href.match(/[?&]fbid=(\d+)/); return m ? BigInt(m[1]) : null; };
+        const byNewest = all.filter((a) => fbidOf(a) != null).sort((a, b) => (fbidOf(a) < fbidOf(b) ? 1 : fbidOf(a) > fbidOf(b) ? -1 : 0));
+        const infos = all.map((a) => (fbidOf(a) != null ? byNewest.shift() : a)).slice(0, postLimit);
         const links = infos.map((i) => i.href);
         log?.('INFO', `profile/page → ${links.length} post link(s) (reading ${limits.concurrency} at a time, ${limits.maxSeconds}s budget)`);
         if (!links.length) {
