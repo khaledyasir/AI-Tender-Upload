@@ -253,7 +253,15 @@ async function readPage(page, platform) {
     // On a photo page (/photo/?fbid=) the first article is the comments panel, the picture itself is outside it.
     let imgs = bigImgs(art || document);
     if (!imgs.length && art) imgs = bigImgs(document);
+    // A photo page has no message element and its first "article" is the comments, so the post's own text is the first long
+    // text block (document order puts it before the comments). Leaf blocks only, so a wrapper is not read as one block.
+    const blocks = [...document.querySelectorAll('[dir="auto"]')]
+      .filter((e) => !e.querySelector('[dir="auto"]') && !e.closest('[role="navigation"],[role="banner"]'))
+      .map((e) => e.innerText.trim())
+      .filter((t) => t.length >= 40);
+    const photoText = [...new Set(blocks)].slice(0, 2).join('\n');
     return {
+      photoText,
       title: document.title,
       ogDesc: meta('og:description'),
       ogImage: meta('og:image'),
@@ -266,7 +274,7 @@ async function readPage(page, platform) {
       anchors: [...document.querySelectorAll('a[href]')].map((a) => ({ href: a.href, text: (a.getAttribute('aria-label') || a.textContent || '').trim().slice(0, 60) })),
     };
   });
-  const caption = (r.msg || captionFromOg(r.ogDesc, platform) || r.articleText || '').trim();
+  const caption = (r.msg || captionFromOg(r.ogDesc, platform) || (isPostUrl(page.url()) && r.photoText) || r.articleText || '').trim();
   const images = [...r.imgs];
   if (r.ogImage && !images.some((i) => i.src === r.ogImage)) images.push({ src: r.ogImage, w: 0, h: 0, alt: '' });
   const wallText = WALL_TEXT_RE.test(caption.slice(0, 300)); // a login page's og:description is generic marketing copy
@@ -527,9 +535,26 @@ export async function collectSocial(url, platform, deps) {
           return { rows: await rowsFromPost({ permalink: page.url(), read }, deps), errors: [], loggedInNow };
         }
         // a page / profile: scroll a little, then read its newest posts a few at a time
-        for (let i = 0; i < 3 && !stopNow(); i++) { await page.mouse.wheel(0, 2200); await page.waitForTimeout(900 + Math.random() * 500); }
+        // With a start date, keep scrolling until the feed is clearly older than it (or stops growing), so EVERY post since that
+        // date is found; without one, a few screens are enough for "the newest posts". Old posts are skipped unopened below.
+        const anchorsOf = (r) => r.anchors || (r.hrefs || []).map((href) => ({ href, text: '' }));
+        const postLimit = deps.beforeWindow ? Math.max(limits.maxPosts, 60) : limits.maxPosts;
+        const maxScrolls = deps.beforeWindow ? 25 : 3;
+        let seen = 0;
+        let flat = 0;
+        for (let i = 0; i < maxScrolls && !stopNow(); i++) {
+          await page.mouse.wheel(0, 2200);
+          await page.waitForTimeout(900 + Math.random() * 500);
+          if (!deps.beforeWindow) continue;
+          read = await readPage(page, platform);
+          const found = pickPostAnchors(anchorsOf(read), platform, 500);
+          const old = found.filter((a) => { const age = postAgeDays(a.text); return age != null && deps.beforeWindow(latestPostDay(age)); }).length;
+          flat = found.length > seen ? 0 : flat + 1;
+          seen = found.length;
+          if (old >= 3 || flat >= 2) break; // past the start date (a pinned old post at the top is not enough), or nothing new loads
+        }
         read = await readPage(page, platform);
-        const infos = pickPostAnchors(read.anchors || (read.hrefs || []).map((href) => ({ href, text: '' })), platform, limits.maxPosts);
+        const infos = pickPostAnchors(anchorsOf(read), platform, postLimit);
         const links = infos.map((i) => i.href);
         log?.('INFO', `profile/page → ${links.length} post link(s) (reading ${limits.concurrency} at a time, ${limits.maxSeconds}s budget)`);
         if (!links.length) {

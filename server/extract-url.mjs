@@ -1155,7 +1155,9 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
   if (!tenders.length) {
     const why = stats
       ? `Read ${stats.posts} post(s)${stats.older ? `; ${stats.older} older than the start date were not read${stats.notOpened ? ` (${stats.notOpened} not even opened)` : ''}` : ''}${stats.outside ? `; ${stats.outside} newer than the end date were not read` : ''}, no tender in the rest.`
-      : 'No tender found in this post (it may not be a tender, or the images were unreadable).';
+      : junk
+        ? `This post was read, but it looks like ${junk === 1 ? 'a job ad, news or a promotion' : 'job ads, news or promotions'}, not a tender.`
+        : 'No tender found in this post (it may not be a tender, or the images were unreadable).';
     // the page WAS read, there is simply nothing to save, so it counts as "nothing new", not a failure (Re-run failed skips it)
     return { tenders: [], errors: [], skipped: true, message: [why, collectNote].filter(Boolean).join(' ') };
   }
