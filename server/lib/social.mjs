@@ -590,6 +590,7 @@ export async function collectSocial(url, platform, deps) {
         // The feed is newest-first, so once it has clearly gone past the start date the rest is older still.
         // (A pinned old post can sit at the top, so a single old post is not enough to stop.)
         const feedPastStart = () => (older >= 2 && sawInWindow) || older >= 4;
+        const pendingImages = []; // posts whose text had no tender: their pictures are read after every post's text has been
         const results = await mapPool(infos, limits.concurrency, async (info, idx) => {
           const link = info.href;
           if (stopNow()) { skippedForTime++; return []; }
@@ -603,7 +604,7 @@ export async function collectSocial(url, platform, deps) {
           try {
             await paced(limits.postGapMs ?? 900);
             await pg.goto(link, { waitUntil: 'domcontentloaded', timeout: 30000 });
-            await pg.waitForTimeout(1800);
+            await pg.waitForTimeout(1300);
             const r = await readPage(pg, platform);
             if (isLoginWall({ url: pg.url(), title: r.title, bodyText: r.bodyText, hasPostContent: r.hasContent })) {
               await dismissLoginPopup(pg, async () => { Object.assign(r, await readPage(pg, platform)); return r.hasContent; }, log);
@@ -612,7 +613,10 @@ export async function collectSocial(url, platform, deps) {
             if (deps.beforeWindow?.(r.time)) { older++; return []; } // published before the start date, not read
             if (deps.outsideWindow?.(r.time)) { outside++; return []; } // published after the end date, not read
             sawInWindow = true;
-            return await rowsFromPost({ permalink: pg.url(), read: r }, deps);
+            const post = { permalink: pg.url(), read: r };
+            const t = await textRows(post, deps);
+            if (t.needsImages) pendingImages.push({ idx, post });
+            return t.rows;
           } finally {
             await pg.close().catch(() => {});
           }
@@ -622,10 +626,23 @@ export async function collectSocial(url, platform, deps) {
           if (r.ok) rows.push(...r.value);
           else log?.('WARN', `post ${links[i]} skipped: ${String(r.error?.message || r.error).split('\n')[0]}`);
         });
+        // Pictures last (newest post first) with whatever time is left: a picture-only tender is found when there is time for it,
+        // and when there is not, the note says so. No post's text is ever left unread for the sake of a picture.
+        pendingImages.sort((a, b) => a.idx - b.idx);
+        let picturesSkipped = 0;
+        const pics = await mapPool(pendingImages, limits.concurrency, async ({ post }) => {
+          if (stopNow()) { picturesSkipped++; return []; }
+          return imageRows(post, deps);
+        });
+        pics.forEach((r, i) => {
+          if (r.ok) rows.push(...r.value);
+          else log?.('WARN', `pictures of ${pendingImages[i].post.permalink} skipped: ${String(r.error?.message || r.error).split('\n')[0]}`);
+        });
         log?.('INFO', `social: ${links.length - skippedForTime - notOpened} of ${links.length} post(s) opened in ${((Date.now() - started) / 1000).toFixed(1)}s, ${older} older than the start date (${notOpened} never opened), ${outside} newer than the end date, ${rows.length} row(s)`);
-        const note = skippedForTime
-          ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit, run this link again to read the rest.`
-          : undefined;
+        const note = [
+          skippedForTime ? `Read ${links.length - skippedForTime} of the ${links.length} newest posts before the ${limits.maxSeconds}s limit, run this link again to read the rest.` : '',
+          picturesSkipped ? `The pictures of ${picturesSkipped} post(s) were not read before the ${limits.maxSeconds}s limit (their text was), run this link again to read them.` : '',
+        ].filter(Boolean).join(' ') || undefined;
         return { rows, errors: [], note, stats: { posts: links.length - skippedForTime - notOpened, outside, older, notOpened }, loggedInNow };
       }
     } finally {
@@ -680,23 +697,39 @@ async function openProfile(page, url, platform, log) {
   return false;
 }
 
-/** Tender rows from ONE post: its caption first, then (picture-only post / no tender in the text) its images. */
-async function rowsFromPost({ permalink, read }, deps) {
-  const { log } = deps;
-  const rows = [];
+const rowTagger = (rows, permalink, read) => {
   const stamp = (read.time || '').slice(0, 10);
-  const tag = (found, imgs = []) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
-  let found = [];
-  log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s)${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
-  if (read.caption.length >= 40) found = await deps.llmExtract(read.caption, permalink, []);
-  if (found.length) { tag(found, read.images.slice(0, 1).map((i) => i.src)); return rows; }
-  // No usable caption (or no tender in it): a picture-only post, read the images themselves.
-  const blocks = await deps.imageBlocks(read.images.slice(0, 3));
-  for (const { block, src } of blocks) {
+  return (found, imgs) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
+};
+
+/**
+ * Step 1 for ONE post: tender rows from its caption. `needsImages` is true when the caption gave none (picture-only post, or
+ * news text): the pictures then still have to be read (imageRows). A page reads every post's caption first and the pictures
+ * afterwards, so a short time budget can only ever cut off picture reads, never leave a post's text unread.
+ */
+async function textRows({ permalink, read }, deps) {
+  const rows = [];
+  deps.log?.('INFO', `post ${permalink.slice(0, 90)}: caption ${read.caption.length} chars, ${read.images.length} image(s)${read.caption ? `, starts "${read.caption.slice(0, 160).replace(/\s+/g, ' ')}"` : ''}`);
+  const found = read.caption.length >= 40 ? await deps.llmExtract(read.caption, permalink, []) : [];
+  rowTagger(rows, permalink, read)(found, read.images.slice(0, 1).map((i) => i.src));
+  return { rows, needsImages: !found.length && read.images.length > 0 };
+}
+
+/** Step 2 for ONE post: tender rows from its pictures (up to 3), each read on its own so a row stays tied to its picture. */
+async function imageRows({ permalink, read }, deps) {
+  const rows = [];
+  const tag = rowTagger(rows, permalink, read);
+  for (const { block, src } of await deps.imageBlocks(read.images.slice(0, 3))) {
     if (deps.cancelled?.()) break;
     const got = await deps.llmExtract(read.caption, permalink, [block]);
-    log?.('INFO', `post image ${src.slice(0, 80)} → ${got.length} row(s)`);
+    deps.log?.('INFO', `post image ${src.slice(0, 80)} → ${got.length} row(s)`);
     tag(got, [src]);
   }
   return rows;
+}
+
+/** Tender rows from ONE post: its caption first, then (picture-only post / no tender in the text) its images. */
+async function rowsFromPost(post, deps) {
+  const t = await textRows(post, deps);
+  return t.needsImages ? [...t.rows, ...(await imageRows(post, deps))] : t.rows;
 }
