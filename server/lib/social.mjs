@@ -480,7 +480,7 @@ const envInt = (name, fallback, min, max) => Math.min(max, Math.max(min, parseIn
 export const socialLimits = () => ({
   maxPosts: envInt('SOCIAL_MAX_POSTS', 8, 1, 30),
   maxSeconds: envInt('SOCIAL_MAX_SECONDS', 50, 10, 240),
-  concurrency: envInt('SOCIAL_CONCURRENCY', 3, 1, 5),
+  concurrency: envInt('SOCIAL_CONCURRENCY', 5, 1, 5),
 });
 
 /** Run `fn` over `items` with at most `n` in flight; results keep the order of `items`. Errors are returned, not thrown. */

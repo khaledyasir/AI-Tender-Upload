@@ -132,9 +132,9 @@ test('socialLimits: sensible defaults, env overrides clamped', () => {
   const keep = { p: process.env.SOCIAL_MAX_POSTS, s: process.env.SOCIAL_MAX_SECONDS, c: process.env.SOCIAL_CONCURRENCY };
   try {
     delete process.env.SOCIAL_MAX_POSTS; delete process.env.SOCIAL_MAX_SECONDS; delete process.env.SOCIAL_CONCURRENCY;
-    assert.deepEqual(socialLimits(), { maxPosts: 8, maxSeconds: 50, concurrency: 3 });
+    assert.deepEqual(socialLimits(), { maxPosts: 8, maxSeconds: 50, concurrency: 5 });
     process.env.SOCIAL_MAX_POSTS = '9999'; process.env.SOCIAL_MAX_SECONDS = '1'; process.env.SOCIAL_CONCURRENCY = 'abc';
-    assert.deepEqual(socialLimits(), { maxPosts: 30, maxSeconds: 10, concurrency: 3 });
+    assert.deepEqual(socialLimits(), { maxPosts: 30, maxSeconds: 10, concurrency: 5 });
   } finally {
     for (const [k, v] of [['SOCIAL_MAX_POSTS', keep.p], ['SOCIAL_MAX_SECONDS', keep.s], ['SOCIAL_CONCURRENCY', keep.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }

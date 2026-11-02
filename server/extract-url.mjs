@@ -1115,7 +1115,7 @@ const socialDeps = ({ anthropic, model, refs, log, signal, sinceDate, untilDate 
 /** Facebook / Instagram link (a post, or a page/profile): collect posts, then the usual junk/dedupe/date pass. */
 async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fallbackCountry, sinceDate, untilDate, enrichTender, signal, deadlineAt = 0 }) {
   log('INFO', `social link (${platform})`);
-  const { rows, errors, note: collectNote, stats } = await collectSocial(url, platform, { ...socialDeps({ anthropic, model, refs, log, signal, sinceDate, untilDate }), ...(deadlineAt > 0 && !process.env.SOCIAL_MAX_SECONDS ? { limits: { maxSeconds: Math.max(10, Math.floor((deadlineAt - Date.now()) / 1000)) } } : {}) });
+  const { rows, errors, note: collectNote, stats } = await collectSocial(url, platform, { ...socialDeps({ anthropic, model, refs, log, signal, sinceDate, untilDate }), ...(deadlineAt > 0 && !process.env.SOCIAL_MAX_SECONDS ? /* never past ~95 s: the website in front of the app cuts a request off at about 2 minutes and the whole result is lost */ { limits: { maxSeconds: Math.max(10, Math.min(95, Math.floor((deadlineAt - Date.now()) / 1000))) } } : {}) });
   if (errors.length) return { tenders: [], errors };
 
   const byKey = new Map();
