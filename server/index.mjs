@@ -18,6 +18,7 @@ import { getSettings, saveSettings, resetSettings } from './lib/settings.mjs';
 import { isAiAccessProblem } from './extract-url.mjs';
 import { repairUrl, alternateWww } from './lib/links-from-file.mjs';
 import { logUsage } from './lib/usage.mjs';
+import { createText } from './lib/deepseek.mjs';
 import { getPriorHash, saveUrlState, bumpFail, getUrlStates } from './lib/url-state.mjs';
 import { processAllTenderFiles, processTenderFiles } from './lib/attachments.mjs';
 
@@ -1013,14 +1014,15 @@ app.post('/api/translate', requireRole('editor'), async (req, res) => {
   const { text: src, to } = req.body || {};
   if (!src || !src.trim()) return res.json({ text: '' });
   try {
-    const r = await callClaudeWithRetry({
+    const { resp: r, model: usedModel } = await createText({
       model: CLAUDE_MODEL,
       max_tokens: 1024,
       system:
         `Translate the user's text into ${to === 'en' ? 'clear professional English' : 'Modern Standard Arabic'}. ` +
         'It is a government tender field. Reply with ONLY the translation, no quotes, no notes, no transliteration.',
       messages: [{ role: 'user', content: src.slice(0, 4000) }],
-    }, 3, 'translate');
+    }, undefined, (p) => callClaudeWithRetry(p, 3, 'translate'), CLAUDE_MODEL);
+    if (usedModel !== CLAUDE_MODEL) logUsage('translate', usedModel, r.usage); // callClaudeWithRetry logs the Claude case itself
     res.json({ text: r.content.find((c) => c.type === 'text')?.text?.trim() || '' });
   } catch (err) {
     console.error('[translate] failed:', err);

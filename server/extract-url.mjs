@@ -15,6 +15,7 @@ import { chromium } from 'playwright';
 import crypto from 'node:crypto';
 import { assertFetchableUrl, safeGet, startEgressProxy, isInsecureHost } from './lib/safe-net.mjs';
 import { logUsage } from './lib/usage.mjs';
+import { createText } from './lib/deepseek.mjs';
 import { promptLists } from './lib/matching.mjs';
 import { socialPlatform, collectSocial, ensureSession, submitLoginCode, seenPosts } from './lib/social.mjs';
 
@@ -659,7 +660,7 @@ async function newContext(url, storageState = null, signal = null) {
   return context;
 }
 
-async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate, signal } = {}) {
+export async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate, signal } = {}) {
   const context = await newContext(url, null, signal);
   const page = await context.newPage();
   try {
@@ -916,7 +917,7 @@ Regional variation you MUST handle:
 // The returned list carries a hidden `confirmed` flag: true only when the model gave a complete, valid answer. An empty list that
 // is NOT confirmed is a hiccup (no answer, cut off, malformed), not "no tenders", and must never be remembered as one.
 const confirmed = (list, ok) => Object.defineProperty(list, 'confirmed', { value: ok === true, enumerable: false });
-async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal, depth = 0) {
+export async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, imageBlocks = [], signal, depth = 0) {
   if ((!text || text.length < 40) && !imageBlocks.length) return [];
   text = (text || '').slice(0, 60000);
   // A long listing (~20 rows) takes Claude over a minute to write out in one go, and a late page then misses the link's
@@ -939,7 +940,7 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
     const answers = await Promise.all(reads);
     return confirmed(answers.flat(), answers.every((a) => a.confirmed === true));
   }
-  const resp = await anthropic.messages.create({
+  const request = {
     model,
     max_tokens: 16000, // a 20-row listing is ~8k tokens of answer; 4096 cut it off after ~8 tenders
     // The ID lists are big and identical for every page of a crawl, cache them.
@@ -962,8 +963,13 @@ async function llmExtract(anthropic, model, { text, finalUrl, docLinks }, refs, 
         ],
       },
     ],
-  }, signal ? { signal } : undefined);
-  logUsage('url_extract', model, resp.usage); // fire-and-forget, never block extraction on a logging write
+  };
+  const opts = signal ? { signal } : undefined;
+  // Text-only reads go to DeepSeek when TEXT_PROVIDER=deepseek (Claude if it fails); pictures always go to Claude.
+  const { resp, model: usedModel } = imageBlocks.length
+    ? { resp: await anthropic.messages.create(request, opts), model }
+    : await createText(request, opts, (p, o) => anthropic.messages.create(p, o), model);
+  logUsage('url_extract', usedModel, resp.usage); // fire-and-forget, never block extraction on a logging write
   // The answer ran out of room mid-list, so the tail of the page is missing. Read each half of the
   // page on its own (up to 3 levels deep); duplicates at the cut are merged later by dedupeKey.
   if (resp.stop_reason === 'max_tokens' && !imageBlocks.length && depth < 3 && text.length > 4000) {
