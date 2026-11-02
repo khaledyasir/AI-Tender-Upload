@@ -418,7 +418,10 @@ app.put('/api/settings', requireRole('admin'), (req, res) => {
   console.log(`[settings] ${req.user.username} set limits:`, JSON.stringify(next));
   res.json(next);
 });
-const gatedClaude = { messages: { create: (params, opts) => CLAUDE_SLOTS.run(() => anthropic.messages.create(params, opts)) } };
+const gatedClaude = {
+  messages: { create: (params, opts) => CLAUDE_SLOTS.run(() => anthropic.messages.create(params, opts)) },
+  run: (fn) => CLAUDE_SLOTS.run(fn), // the same limit for DeepSeek calls (see createText)
+};
 
 // Are there tenders on file that came from this website (same scheme + host)? Used so "page unchanged" never hides a page
 // whose tenders were deleted.

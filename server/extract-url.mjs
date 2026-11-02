@@ -968,7 +968,7 @@ export async function llmExtract(anthropic, model, { text, finalUrl, docLinks },
   // Text-only reads go to DeepSeek when TEXT_PROVIDER=deepseek (Claude if it fails); pictures always go to Claude.
   const { resp, model: usedModel } = imageBlocks.length
     ? { resp: await anthropic.messages.create(request, opts), model }
-    : await createText(request, opts, (p, o) => anthropic.messages.create(p, o), model);
+    : await createText(request, opts, (p, o) => anthropic.messages.create(p, o), model, undefined, anthropic.run);
   logUsage('url_extract', usedModel, resp.usage); // fire-and-forget, never block extraction on a logging write
   // The answer ran out of room mid-list, so the tail of the page is missing. Read each half of the
   // page on its own (up to 3 levels deep); duplicates at the cut are merged later by dedupeKey.

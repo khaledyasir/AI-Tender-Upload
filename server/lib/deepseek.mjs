@@ -77,9 +77,10 @@ export async function deepseekCreate(params, opts = {}) {
 }
 
 /** Try DeepSeek, else Claude. `claude` is anthropic.messages.create-shaped. Returns { resp, model }. */
-export async function createText(params, opts, claude, claudeModel, log = console.warn) {
+export async function createText(params, opts, claude, claudeModel, log = console.warn, gate = (fn) => fn()) {
   if (deepseekEnabled()) {
-    try { return { resp: await deepseekCreate(params, opts), model: deepseekModel() }; }
+    // `gate` is the caller's concurrency limiter; it wraps only the DeepSeek call, since `claude` is usually gated already
+    try { return { resp: await gate(() => deepseekCreate(params, opts)), model: deepseekModel() }; }
     catch (err) {
       if (opts?.signal?.aborted) throw err;
       log(`[deepseek] ${String(err.message).split('\n')[0]}, using Claude for this call`);
