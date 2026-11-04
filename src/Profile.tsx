@@ -5,6 +5,8 @@ import { readAvatarFile, getRole, hasRole } from "./auth";
 import { SourcesAdmin } from "./SourcesAdmin";
 import { SocialAccounts } from "./SocialAccounts";
 import { LogsAdmin } from "./LogsAdmin";
+import { FlagsAdmin } from "./FlagsAdmin";
+import { ServerUpdate } from "./ServerUpdate";
 import { clearDrafts } from "./drafts";
 
 export function Profile({
@@ -193,6 +195,8 @@ export function Profile({
       {/* Admin only here for UX; the server enforces it on /api/sources/import. */}
       {hasRole(getRole(), "admin") && <SourcesAdmin language={language} onChanged={onSourcesChanged} />}
       {hasRole(getRole(), "admin") && <SocialAccounts language={language} />}
+      {hasRole(getRole(), "admin") && <FlagsAdmin language={language} />}
+      {hasRole(getRole(), "admin") && <ServerUpdate language={language} />}
       {hasRole(getRole(), "admin") && <LogsAdmin language={language} />}
 
       <section className="table-panel">

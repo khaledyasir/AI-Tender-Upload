@@ -16,3 +16,10 @@
 .dlg-ok.danger:hover:not(:disabled) { background: #b9222a; }
 .dlg-ok:disabled { background: #c5d0d0; cursor: not-allowed; }
 .dlg-ok:focus-visible, .dlg-cancel:focus-visible { outline: 3px solid rgba(37,139,149,.4); outline-offset: 2px; }
+
+/* report a tender as pulled wrong (FlagButton) */
+.flag-dlg .flag-select, .flag-dlg .flag-note { text-align: start; letter-spacing: 0; font: 600 13.5px inherit; }
+.flag-dlg .flag-note { resize: vertical; min-height: 70px; }
+.flag-error { display: block; margin-top: 10px; color: #d92d36; font-size: 13px; font-weight: 600; }
+.flag-sent { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; color: #248a72; font-size: 13px; font-weight: 700; }
+.rv-flag.on { background: #fdeadb; color: #d9731a; }

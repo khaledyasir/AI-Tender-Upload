@@ -320,6 +320,8 @@ export function bindTender(request, t) {
     .input('description_en', sql.NVarChar(sql.MAX), t.descriptionEn || '')
     .input('description_ar', sql.NVarChar(sql.MAX), t.descriptionAr || '')
     .input('ad_type_id', sql.Int, Number(t.adTypeId) || 0)
+    .input('run_log', sql.NVarChar(200), String(t.runLog || '').slice(0, 200))
+    .input('run_dates', sql.NVarChar(60), String(t.runDates || '').slice(0, 60))
     .input('approved_by', sql.NVarChar(50), String(t.approvedBy || '').slice(0, 50));
 }
 
@@ -384,9 +386,9 @@ export async function insertTender(conn, t) {
   const cols = TENDER_COLS.join(', ');
   const vals = TENDER_COLS.map((c) => '@' + c).join(', ');
   const res = await bindTender(conn.request(), t)
-    .query(`INSERT INTO tenders (${cols}, approved_at, approved_by)
+    .query(`INSERT INTO tenders (${cols}, run_log, run_dates, approved_at, approved_by)
             OUTPUT INSERTED.id
-            VALUES (${vals}, CASE WHEN @review_state = 'Approved' THEN GETDATE() ELSE '1900-01-01' END,
+            VALUES (${vals}, @run_log, @run_dates, CASE WHEN @review_state = 'Approved' THEN GETDATE() ELSE '1900-01-01' END,
                     CASE WHEN @review_state = 'Approved' THEN @approved_by ELSE '' END)`);
   const id = Number(res.recordset[0].id);
   await setTenderCategories(conn, id, categoryIdsOf(t));
@@ -443,6 +445,8 @@ export function mapTenderRow(r) {
     attachmentUrls: parseJsonArray(r.attachment_urls),
     notes: r.notes || '',
     sourceUrl: r.source_url || '',
+    runLog: r.run_log || '',
+    runDates: r.run_dates || '',
     imageUrl: IMG_PATH_RE.test(r.attachment || '') ? r.attachment : '',
     confidence: r.confidence || 0,
     bidBond: r.bid_bond || '',

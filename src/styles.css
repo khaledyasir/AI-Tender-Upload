@@ -2306,3 +2306,35 @@ html, body { overflow-x: hidden; }
 .bm-file-wrap .bm-pin:not(.bm-recent-rm) { border-radius: 0; }
 [dir="rtl"] .bm-recent-rm { border-radius: 8px 0 0 8px; }
 [dir="rtl"] .bm-file-wrap .bm-pin:not(.bm-recent-rm) { border-radius: 0; }
+
+/* Admin: flagged cases + server update */
+.flag-filter { display: flex; gap: 6px; }
+.flag-on { background: var(--tj-teal-tint); border-color: var(--tj-teal); }
+.flag-groups { display: grid; gap: 14px; padding: 0 16px 16px; }
+.flag-group { border: 1px solid #dce5e5; border-radius: 8px; overflow: hidden; }
+.flag-group-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: #f1f6f6; }
+.flag-group-head strong { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; word-break: break-all; }
+.flag-actions, .flag-case-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.flag-dates-head { display: flex; align-items: center; gap: 6px; padding: 7px 12px; background: #f8fbfb; border-top: 1px solid #e6eded; color: #5b7778; font-size: 11px; font-weight: 700; }
+.flag-case { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border-top: 1px solid #edf1f1; }
+.flag-case.done { opacity: .6; }
+.flag-case-main { display: grid; gap: 3px; min-width: 0; flex: 1 1 320px; }
+.flag-title { font-size: 12.5px; color: #24494e; }
+.flag-meta { color: #8a9a9b; font-size: 11px; }
+.flag-reason { display: inline-block; width: fit-content; padding: 2px 8px; border-radius: 10px; background: #fdeadb; color: #b25a10; font-size: 11px; font-weight: 700; }
+.flag-note-text { margin: 2px 0 0; color: #3a595d; font-size: 12px; white-space: pre-line; }
+.flag-del:hover { color: #d92d36; }
+.flag-log { width: min(1100px, 96vw); height: min(80vh, 760px); display: flex; flex-direction: column; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 24px 60px rgba(13,44,46,.35); }
+.flag-log-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; background: #f1f6f6; font-size: 12px; }
+.flag-log-head span { color: #5b7778; flex: 1; }
+.flag-log-body { margin: 0; padding: 10px 14px; overflow: auto; flex: 1; font: 11.5px/1.5 Consolas, 'Courier New', monospace; white-space: pre-wrap; word-break: break-all; }
+.flag-log-body .hit { background: #fff3c4; }
+.flag-log-wait { padding: 20px; }
+.upd-body { display: grid; gap: 10px; padding: 0 16px 16px; }
+.upd-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; }
+.upd-subject { color: #6b8082; }
+.upd-new { display: inline-flex; gap: 6px; align-items: center; color: #b25a10; font-weight: 700; }
+.upd-ok { display: inline-flex; gap: 6px; align-items: center; color: #248a72; font-weight: 700; }
+.upd-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.upd-go { display: inline-flex; gap: 6px; align-items: center; width: auto; padding: 9px 18px; }
+.upd-log pre { margin: 4px 0 0; max-height: 260px; overflow: auto; padding: 10px; background: #14282a; color: #d5ecea; border-radius: 8px; font: 11.5px/1.5 Consolas, 'Courier New', monospace; white-space: pre-wrap; }

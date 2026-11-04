@@ -9,6 +9,7 @@
 // sentinels use '1900-01-01' to mean "never" / "still running".
 
 export const DROP_SQL = `
+  IF OBJECT_ID('tender_flags','U')      IS NOT NULL DROP TABLE tender_flags;
   IF OBJECT_ID('tender_categories','U') IS NOT NULL DROP TABLE tender_categories;
   IF OBJECT_ID('scrape_runs','U')      IS NOT NULL DROP TABLE scrape_runs;
   IF OBJECT_ID('scrape_url_state','U') IS NOT NULL DROP TABLE scrape_url_state;
@@ -170,6 +171,31 @@ export const SCHEMA_SQL = `
     ALTER TABLE tenders ADD attachment_urls NVARCHAR(MAX) NOT NULL DEFAULT '[]';
   IF COL_LENGTH('tenders','notes') IS NULL
     ALTER TABLE tenders ADD notes NVARCHAR(MAX) NOT NULL DEFAULT '';
+
+  -- Which run produced a tender: its log file and the dates the run was limited to. Lets a flagged tender point at its log.
+  IF COL_LENGTH('tenders','run_log') IS NULL
+    ALTER TABLE tenders ADD run_log NVARCHAR(200) NOT NULL DEFAULT '', run_dates NVARCHAR(60) NOT NULL DEFAULT '';
+
+  -- Tenders people reported as pulled wrong. A snapshot of the tender is kept so the case survives its deletion.
+  IF OBJECT_ID('tender_flags','U') IS NULL
+    CREATE TABLE tender_flags (
+      id            INT IDENTITY(1,1) PRIMARY KEY,
+      tender_id     INT NOT NULL DEFAULT 0,
+      reason        NVARCHAR(40)   NOT NULL DEFAULT '',
+      note          NVARCHAR(MAX)  NOT NULL DEFAULT '',
+      flagged_by    NVARCHAR(50)   NOT NULL DEFAULT '',
+      flagged_at    DATETIME       NOT NULL DEFAULT GETDATE(),
+      status        NVARCHAR(10)   NOT NULL DEFAULT 'open',
+      resolved_by   NVARCHAR(50)   NOT NULL DEFAULT '',
+      resolved_at   DATETIME       NOT NULL DEFAULT '1900-01-01',
+      country_code  NVARCHAR(10)   NOT NULL DEFAULT '',
+      tender_number NVARCHAR(100)  NOT NULL DEFAULT '',
+      title         NVARCHAR(500)  NOT NULL DEFAULT '',
+      source_url    NVARCHAR(1000) NOT NULL DEFAULT '',
+      run_log       NVARCHAR(200)  NOT NULL DEFAULT '',
+      run_dates     NVARCHAR(60)   NOT NULL DEFAULT '',
+      snapshot      NVARCHAR(MAX)  NOT NULL DEFAULT ''
+    );
 
   -- ── TENDERGlobal alignment (Field Standard v1.1) ─────────────────────────
   -- categories/entities/sources keep the LIVE ids: categories.id IS the live

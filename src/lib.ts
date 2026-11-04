@@ -46,6 +46,8 @@ export type Tender = {
   attachmentUrls?: string[]; // spec-doc links when the tender came from a URL
   notes?: string; // free-text internal note, single shared field until per-employee accounts exist
   sourceUrl?: string; // the portal page it was extracted from
+  runLog?: string; // log file of the run that pulled it (server/logs), for flagged cases
+  runDates?: string; // the dates that run was limited to, "2026-10-01 → 2026-11-04"
   openingDate?: string;
   confidence: number;
   bidBond?: string;

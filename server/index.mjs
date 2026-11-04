@@ -12,6 +12,7 @@ import { extractTenderFromUrl, testSocialLogin, submitSocialCode, categorizeErro
 import { inspectFile } from './lib/links-from-file.mjs';
 import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
 import { socialPlatform, PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
+import { updateStatus, startUpdate } from './lib/updater.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
 import { Semaphore, KeyedLimiter, hostOf, waitForMemory, sleep, isTransient } from './lib/limiter.mjs';
@@ -1090,7 +1091,82 @@ app.get('/api/run-logs', requireRole('admin'), (req, res) => res.json({ retentio
 app.get('/api/run-logs/:name', requireRole('admin'), (req, res) => {
   const p = logPath(req.params.name);
   if (!p) return res.status(404).json({ error: 'That log file no longer exists' });
+  if (req.query.view) { // the same file as text, to read in the page: the last 1.5 MB is plenty
+    const buf = fs.readFileSync(p);
+    const cut = buf.length > 1_500_000;
+    return res.type('text/plain; charset=utf-8').send((cut ? '… (earlier lines left out, download the file for all of it)\n' : '') + buf.subarray(Math.max(0, buf.length - 1_500_000)).toString('utf8'));
+  }
   res.download(p, req.params.name); // attachment, so the browser saves it
+});
+
+// ── Flagged cases: tenders people reported as pulled wrong, each pointing at the log of the run that pulled it ─────────────
+const FLAG_REASONS = ['wrong_data', 'not_a_tender', 'duplicate', 'missed_tender', 'wrong_date', 'wrong_attachment', 'other'];
+app.post('/api/tender-flags', requireRole('editor'), async (req, res) => {
+  try {
+    const id = Number(req.body?.tenderId);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Choose a saved tender to report' });
+    const reason = FLAG_REASONS.includes(req.body?.reason) ? req.body.reason : 'other';
+    const note = String(req.body?.note || '').slice(0, 2000);
+    const conn = await getConnection();
+    if (!(await rowCountryOk(req, conn, 'tenders', 'country_code', id))) return res.status(403).json(NO_COUNTRY_ACCESS);
+    const r = await conn.request().input('id', sql.Int, id).query('SELECT * FROM tenders WHERE id = @id');
+    const row = r.recordset[0];
+    if (!row) return res.status(404).json({ error: 'That tender no longer exists' });
+    const t = mapTenderRow(row);
+    const pulled = { tenderNumber: t.tenderNumber, tndrNameAr: t.tndrNameAr, tndrNameEn: t.tndrNameEn, entityName: t.entityName, publishDate: t.publishDate, deadline: t.deadline, tenderPrice: t.tenderPrice, noticeType: t.noticeType, attachmentUrls: t.attachmentUrls };
+    const out = await conn.request()
+      .input('tid', sql.Int, id).input('reason', sql.NVarChar(40), reason).input('note', sql.NVarChar(sql.MAX), note)
+      .input('by', sql.NVarChar(50), String(req.user.username).slice(0, 50)).input('cc', sql.NVarChar(10), t.country)
+      .input('num', sql.NVarChar(100), t.tenderNumber).input('title', sql.NVarChar(500), (t.tndrNameEn || t.tndrNameAr || '').slice(0, 500))
+      .input('url', sql.NVarChar(1000), t.sourceUrl).input('log', sql.NVarChar(200), t.runLog).input('dates', sql.NVarChar(60), t.runDates)
+      .input('snap', sql.NVarChar(sql.MAX), JSON.stringify(pulled))
+      .query(`INSERT INTO tender_flags (tender_id, reason, note, flagged_by, country_code, tender_number, title, source_url, run_log, run_dates, snapshot)
+              OUTPUT INSERTED.id VALUES (@tid, @reason, @note, @by, @cc, @num, @title, @url, @log, @dates, @snap)`);
+    res.status(201).json({ id: Number(out.recordset[0].id) });
+  } catch (err) {
+    console.error('Error flagging tender', err);
+    res.status(500).json({ error: 'Could not save the report' });
+  }
+});
+app.get('/api/tender-flags', requireRole('admin'), async (req, res) => {
+  try {
+    const status = ['open', 'resolved'].includes(req.query.status) ? req.query.status : 'all';
+    const conn = await getConnection();
+    const r = await conn.request().input('st', sql.NVarChar(10), status).query(
+      `SELECT f.*, CASE WHEN t.id IS NULL THEN 0 ELSE 1 END AS tender_exists
+       FROM tender_flags f LEFT JOIN tenders t ON t.id = f.tender_id
+       WHERE @st = 'all' OR f.status = @st ORDER BY f.flagged_at DESC`);
+    const day = (d) => (d && new Date(d).getFullYear() > 1900 ? new Date(d).toISOString() : '');
+    res.json({ flags: r.recordset.map((f) => {
+      let pulled = {};
+      try { pulled = JSON.parse(f.snapshot || '{}'); } catch { /* keep empty */ }
+      return { id: Number(f.id), tenderId: Number(f.tender_id), tenderExists: !!f.tender_exists, reason: f.reason, note: f.note, flaggedBy: f.flagged_by, flaggedAt: day(f.flagged_at), status: f.status, resolvedBy: f.resolved_by, resolvedAt: day(f.resolved_at), country: f.country_code, tenderNumber: f.tender_number, title: f.title, sourceUrl: f.source_url, runLog: f.run_log, runDates: f.run_dates, logExists: !!logPath(f.run_log), pulled };
+    }) });
+  } catch (err) {
+    console.error('Error listing flags', err);
+    res.status(500).json({ error: 'Could not load the flagged cases' });
+  }
+});
+app.patch('/api/tender-flags/:id', requireRole('admin'), async (req, res) => {
+  if (!['open', 'resolved'].includes(req.body?.status)) return res.status(400).json({ error: 'Status must be open or resolved' });
+  const conn = await getConnection();
+  await conn.request().input('id', sql.Int, Number(req.params.id)).input('st', sql.NVarChar(10), req.body.status)
+    .input('by', sql.NVarChar(50), req.body.status === 'resolved' ? req.user.username : '')
+    .query("UPDATE tender_flags SET status = @st, resolved_by = @by, resolved_at = CASE WHEN @st = 'resolved' THEN GETDATE() ELSE '1900-01-01' END WHERE id = @id");
+  res.json({ ok: true });
+});
+app.delete('/api/tender-flags/:id', requireRole('admin'), async (req, res) => {
+  const conn = await getConnection();
+  await conn.request().input('id', sql.Int, Number(req.params.id)).query('DELETE FROM tender_flags WHERE id = @id');
+  res.json({ ok: true });
+});
+
+// ── Update the server from the website (git pull; the repo's post-merge hook installs, rebuilds and restarts) ────────────────
+app.get('/api/admin/update', requireRole('admin'), async (req, res) => res.json(await updateStatus({ check: !!req.query.check })));
+app.post('/api/admin/update', requireRole('admin'), async (req, res) => {
+  console.log(`[update] started by ${req.user.username}`);
+  const out = await startUpdate(req.user.username);
+  res.status(out.error ? 409 : 202).json(out);
 });
 app.post('/api/run-logs/summary', requireRole('editor'), (req, res) => {
   const { runId, summary } = req.body || {};
@@ -1274,6 +1350,8 @@ app.post('/api/extract-tender-url', requireRole('editor'), async (req, res) => {
       if (country) t.country = String(country).toUpperCase();
       if (sourceId) t.sourceId = parseInt(sourceId, 10);
       applyRefs(refs, t);
+      t.runLog = runLog.fileName; // lets a flagged tender point at the log of the run that pulled it
+      t.runDates = dayOk(sinceDate) || dayOk(untilDate) ? `${dayOk(sinceDate) || ''} → ${dayOk(untilDate) || ''}` : '';
     }
     // Copy each tender's documents/images onto this server (always); reading the
     // PDF with Claude to fill blanks stays behind SCRAPE_FETCH_PDFS (costs a call).

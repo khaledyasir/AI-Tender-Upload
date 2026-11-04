@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom";
 import { AlertCircle, Award, CheckCircle2, Globe2, Eye, Pencil, FileText, Image as ImageIcon, Layers, Loader, Wand2, Paperclip, Send, Trash2, UploadCloud, X } from "lucide-react";
 import { Select } from "./Select";
+import { FlagButton } from "./FlagButton";
 import { DatePicker } from "./DatePicker";
 import { SearchSelect, type SearchItem } from "./SearchSelect";
 import { CategoryMultiSelect, getCategoryLabel, getParentId } from "./CategoryTreeSelect";
@@ -160,6 +161,7 @@ export function ReviewCard(p: Props) {
           </div>,
           document.body,
         )}
+        {canWrite && t.id > 0 && <FlagButton tenderId={t.id} language={language} />}
         {p.isAdmin && (
           <button type="button" className="rv-trash" onClick={p.onDelete} title={tr("Delete this tender", "حذف هذا العطاء")}>
             <Trash2 size={15} />

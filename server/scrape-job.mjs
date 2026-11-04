@@ -222,6 +222,8 @@ async function scrapeOne(pool, anthropic, model, url, w, since) {
   for (const t of out.tenders) {
     t.country = t.country || (w.country_code || '').toUpperCase() || 'JO';
     applyRefs(refs, t); // publisher / ad type / categories -> live ids
+    t.runLog = jobLog.fileName; // lets a flagged tender point at the log of the run that pulled it
+    t.runDates = since ? `${since} →` : '';
     if (DRY) { newC++; continue; }
     if (!t.entityId) t.entityName = ''; // an unmatched publisher stays empty, we never invent one
 
