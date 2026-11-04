@@ -134,3 +134,29 @@ test('diffTender: blank incoming fields are ignored', () => {
   );
   assert.deepEqual(r, { changed: false });
 });
+
+test('mergeDuplicateRows: copies of one tender merge by majority, distinct tenders stay apart', async () => {
+  const { mergeDuplicateRows } = await import('../server/lib/extraction.mjs');
+  const row = (o) => ({ tenderNumber: '', tndrNameAr: '', tndrNameEn: '', deadline: '', tenderPrice: '', entity: '', ...o });
+  const kar = 'استثمار كفتيريا مستشفى الامير علي بن الحسين العسكري/الكرك';
+  const maf = 'استثمار كفتيريا مستشفى الملك طلال العسكري/المفرق';
+  const out = mergeDuplicateRows([
+    row({ tenderNumber: 'ع س ش/83/2026', tndrNameAr: 'اعمال انشاء مصعد كهربائي ضباط القوات المسلحة/الزرقاء', deadline: '2026-11-23', tenderPrice: '75 JOD' }),
+    row({ tenderNumber: 'ع س ش/82/2026', tndrNameAr: 'اعمال انشاء مصعد كهربائي ضباط القوات المسلحة/الزرقاء' }),
+    row({ tenderNumber: 'ع س ش/83/2026', tndrNameAr: 'اعمال انشاء مصعد كهربائي ضباط القوات المسلحة / الزرقاء', deadline: '2026-11-23' }),
+    row({ tenderNumber: 'ع س ش/89/2026', tndrNameAr: kar, deadline: '2026-11-23' }),
+    row({ tenderNumber: 'ع س ش/38/2026', tndrNameAr: maf, deadline: '2026-11-23' }), // same words as kar except the hospital: a different tender
+    row({ tenderNumber: '183/ع م', tndrNameAr: 'شراء المواد اللازمة لتحديث نظام المناداة في مركز اصلاح وتأهيل ماركا المدني' }),
+    row({ tenderNumber: '183/ع م/أنظمة/2026', tndrNameAr: 'شراء المواد اللازمة لتحديث نظام المناداة في مركز اصلاح وتأهيل ماركا المدني', tenderPrice: '75 JOD' }),
+    row({ tenderNumber: '', tndrNameAr: 'شراء المواد اللازمة لتحديث نظام المناداة في مركز اصلاح وتأهيل ماركا المدني' }),
+  ]);
+  assert.equal(out.length, 4);
+  const by = (n) => out.find((r) => r.tenderNumber === n);
+  assert.equal(by('ع س ش/83/2026').deadline, '2026-11-23'); // 83 beats 82 two to one
+  assert.equal(by('ع س ش/83/2026').tenderPrice, '75 JOD'); // a blank is filled from another copy
+  assert.ok(by('ع س ش/89/2026') && by('ع س ش/38/2026')); // two cafeterias are not one tender
+  assert.equal(by('183/ع م/أنظمة/2026').tenderPrice, '75 JOD'); // the cut-short number joined the full one
+  // a different number on the same subject is another tender (a re-tender), never merged
+  const two = mergeDuplicateRows([row({ tenderNumber: '2026/10', tndrNameEn: 'Supply of pipes for the water network' }), row({ tenderNumber: '2026/55', tndrNameEn: 'Supply of pipes for the water network' })]);
+  assert.equal(two.length, 2);
+});

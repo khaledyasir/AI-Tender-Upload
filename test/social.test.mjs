@@ -409,6 +409,21 @@ test('headerDate: only a short timestamp line in the header counts, never a date
   assert.equal(headerDate('Page p͏ r͏ o͏\nYesterday at 10:45 AM', now), '2026-11-01');
 });
 
+test('headerDate: Arabic and relative header lines (the forms seen on petra.water)', async () => {
+  const { headerDate } = await import('../server/lib/social.mjs');
+  const now = new Date(2026, 10, 4); // 4 Nov 2026
+  assert.equal(headerDate('مياه البترا\nالإثنين، 2 نوفمبر 2026 الساعة 5:13 م\nتعلن', now), '2026-11-02');
+  assert.equal(headerDate('مياه البترا\n24 أكتوبر الساعة 8:05 ص', now), '2026-10-24');
+  assert.equal(headerDate('مياه البترا\n3 يونيو 2025', now), '2025-06-03');
+  assert.equal(headerDate('مياه البترا\nمنذ ٤ ساعات', now), '2026-11-04');
+  assert.equal(headerDate('مياه البترا\nمنذ 3 أيام', now), '2026-11-01');
+  assert.equal(headerDate('Page\n4 hours ago', now), '2026-11-04');
+  assert.equal(headerDate('Page\n3 days ago', now), '2026-11-01');
+  // a page name or title line is not a date
+  assert.equal(headerDate('عقد ادارة مياه محافظة معان\nVerified', now), '');
+  assert.equal(headerDate('3 مشاريع جديدة', now), '');
+});
+
 test('isFeedShaped: Facebook home-feed text is recognised, a real caption is not', async () => {
   const { isFeedShaped } = await import('../server/lib/social.mjs');
   assert.equal(isFeedShaped('Home Create a post Create story Share a photo, video or write something Feed posts'), true);
@@ -533,4 +548,12 @@ test('a post read to the end with nothing in it is not opened again on the next 
   assert.equal(await run(true), 4); // complete empty answers: remembered now
   assert.equal(await run(true), 0, 'all four were read to the end, so none is opened again');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('textRows: a row titled with the page name is dropped, a real tender from the same post is kept', async () => {
+  const { textRows } = await import('../server/lib/social.mjs');
+  const read = { pageName: 'عقد ادارة مياه محافظة معان', caption: 'x'.repeat(60), images: [], time: '' };
+  const deps = { llmExtract: async () => Object.assign([{ tndrNameAr: 'عقد ادارة مياه محافظة معان' }, { tndrNameAr: 'عطاء شراء مضخات' }], { confirmed: true }) };
+  const { rows } = await textRows({ permalink: 'https://www.facebook.com/p/posts/1', read }, deps);
+  assert.deepEqual(rows.map((r) => r.d.tndrNameAr), ['عطاء شراء مضخات']);
 });

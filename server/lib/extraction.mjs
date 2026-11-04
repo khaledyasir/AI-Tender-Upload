@@ -66,7 +66,16 @@ ${refs
 - "confidence": integer 0-100, your confidence in the extraction of this row.
 - If the document contains a table of tenders, every row is one tender object. A single-tender PDF is one object.
 - Keep "descriptionEn", "descriptionAr" and "qualifications" concise, at most ~180 characters each.
-- One object per distinct tender in the image. Return NOTHING except the JSON.`;
+- A newspaper or magazine issue: read EVERY page, including the classified / announcements / tenders pages, small boxed ads and the back pages. "publishDate" is then the issue date printed in the paper's header (e.g. "الثلاثاء 3 تشرين الثاني 2026" → 2026-11-03), for every row.
+- WHAT COUNTS AS A TENDER ROW: an invitation to bid or to make an offer: tender / RFQ / RFP / EOI / auction, a call to rent or lease property or a canteen/cafeteria to the entity, and also its extension, amendment, re-tender, award or cancellation notice (عطاء، مناقصة، طرح عطاء، تمديد طرح عطاء، دعوة لتقديم عروض، استئجار، تأجير، مزايدة).
+- NEVER a row: a general-meeting invitation (دعوة عامة / اجتماع الهيئة العامة), a capital increase / share registration / dividend / liquidation (تصفية) / company-registration / trade-name notice, a court summons or bailiff / enforcement notice (تبليغ، تنفيذ، محكمة), a land-use / planning / zoning / objection notice (تنظيم، تخطيط، اعتراض، تغيير تصنيف), a job vacancy, an obituary, a news article, a headline, a product ad, the newspaper's own name or masthead. Skip these silently.
+- ONE ROW PER TENDER: when one notice lists several tenders (a table, or numbered items 1, 2, 3...), return a separate object for EACH, with that tender's own number, subject, price and dates, and the same issuing entity. Never merge them into one row and never invent a row that is not printed.
+- "tenderNumber": copy it exactly as printed, in the order it is READ (Arabic is read from the RIGHT end first), with its letters, slashes and year, converting Arabic-Indic digits (٠١٢٣٤٥٦٧٨٩) to 0-9. Printed "(١٨٣/ع م/أنظمة/٢٠٢٦)" → "183/ع م/أنظمة/2026"; printed "ع س ش/٨٣/٢٠٢٦" → "ع س ش/83/2026". Look at every digit closely, small print confuses ٢ with ٣, ٤ with ٦ and ٧ with ٨. Leave it empty only if the notice prints none. Do not use the page number, the issue number or a phone number.
+- "deadline": the last day to SUBMIT / deposit the offers (ايداع العروض، تقديم العروض، تعاد المناقصات بواسطة الظرف المختوم، الإغلاق), as YYYY-MM-DD; in an extension notice the new, later date. It is NOT the last day to buy or collect the tender documents (بيع العطاء / شراء النسخة), nor the last day for questions (الاستفسارات), nor a site-visit date. A notice that gives only "one week from publication" has no deadline date: leave it empty. If several dates are given for one tender, pick the offers-submission one; if it is unclear, leave it empty rather than guess. Example: "بيع دعوة العطاء لغاية ... الاثنين الموافق 2026/11/23 وتعاد المناقصات بواسطة الظرف المختوم قبل الساعة 1300 من يوم الثلاثاء الموافق 2026/11/24" → deadline 2026-11-24 (the 23rd is only the end of the sale of documents). A notice that prints no submission date has an EMPTY deadline.
+- "tenderPrice": the fee for the tender documents, with its currency (e.g. "75 JOD"); empty when no fee is printed.
+- A row's subject must say WHAT is procured, rented or built. A table column heading, a table cell label (such as "specialised companies in this field", a category, a class), a place or an entity name alone is NOT a subject: never return it as a row. In a table each tender is one table row: use that row's own number, subject, fee and dates. The conditions and instructions printed under a notice (a website to visit, documents to bring, where to deposit, how many times it is advertised) are not tenders and never a subject: the subject is the line after "اسم العطاء" / the title of the notice.
+- "tndrNameAr" is the subject exactly as printed in Arabic, "tndrNameEn" its English translation, both naming WHAT is being procured, never the entity.
+- If the document holds no tender notice at all, return {"tenders":[]}. Return NOTHING except the JSON.`;
 
 // ── Model-output recovery ─────────────────────────────────────────────────
 // Pull a { "tenders": [...] } object out of the model text, tolerating
@@ -127,6 +136,77 @@ export function rowKey(r) {
     (r.tndrNameAr || '').trim().slice(0, 40),
     (r.tndrNameEn || '').trim().toLowerCase().slice(0, 40),
   ].join('|');
+}
+
+// Second look at a page, sent after the first answer: the model re-reads the document and corrects its own list.
+export const REVIEW_PROMPT = `REVIEW. Look at the document again and check the rows you returned, one by one, against what is actually printed. Return the COMPLETE corrected list in the same JSON shape {"tenders":[...]}:
+1. Split any row that covers several tenders (a table, or numbered items) into one row per tender, each with its own number, subject, price and dates.
+2. Add any tender notice that is printed but missing from your list.
+3. Remove any row that is not an invitation to bid / make an offer / rent (company registration, trade name, capital, meeting, court, planning, news...) and any duplicate of the same tender.
+4. Re-read each tender number, deadline, fee and subject in the printed text and correct any mistake or bad translation.
+Never invent anything that is not printed. Return NOTHING except the JSON.`;
+
+export const dupKey = (s) => String(s || '').replace(/[\s\p{P}\p{M}]+/gu, '').toLowerCase();
+// two printed numbers that differ by one character only (a misread digit such as 82 / 83) are the same number read twice
+const nearNumber = (a, b) => !!a && !!b && a.length === b.length && [...a].filter((c, i) => c !== b[i]).length <= 1;
+
+const wordSet = (s) => new Set(String(s || '').replace(/[\p{P}\p{M}]/gu, ' ').toLowerCase().split(/\s+/).filter((w) => w.length > 2));
+const jaccard = (a, b) => {
+  const x = wordSet(a), y = wordSet(b);
+  if (!x.size || !y.size) return null; // nothing to compare
+  let k = 0;
+  for (const w of x) if (y.has(w)) k++;
+  // a subject cut short by the edge of a picture ("شراء المواد اللازمة لتحديث نظام المناداة في") sits wholly inside the full one
+  if (Math.min(x.size, y.size) >= 5 && k / Math.min(x.size, y.size) >= 0.9) return 0.8;
+  return k / (x.size + y.size - k);
+};
+/** How alike two rows' subjects are, 0..1 (null when one has no subject). The better of the Arabic and the English title. */
+const subjectSim = (a, b) => {
+  const s = [jaccard(a.tndrNameAr, b.tndrNameAr), jaccard(a.tndrNameEn, b.tndrNameEn)].filter((v) => v != null);
+  return s.length ? Math.max(...s) : null;
+};
+// same number, one digit apart (a misread digit), or one a cut-short copy of the other ("183/ع م" of "183/ع م/أنظمة/2026")
+const compatibleNumbers = (a, b) => a === b || nearNumber(a, b) || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a)));
+
+/**
+ * Merge rows that are the same tender read several times (overlapping pictures, a first list and its review). Every field of the
+ * merged row is the value most copies agree on (ties go to the fullest copy), a number cut short counts as a vote for the full one.
+ * Two rows with clearly different printed numbers, or different subjects, are never merged.
+ */
+/** The AI itself said it could not read the subject ("الموضوع غير واضح", "subject not visible"): such a row is a fragment, never a tender. */
+export const isUnclearRow = (r) => /غير\s+(?:واضح|ظاهر|مقروء)|not\s+(?:fully\s+)?(?:visible|clear|legible)|unclear|cut\s*off|illegible/i.test(`${r.tndrNameAr || ''} ${r.tndrNameEn || ''}`);
+
+export function mergeDuplicateRows(rows) {
+  const filled = (r) => Object.values(r).filter((v) => (Array.isArray(v) ? v.length : v !== '' && v != null)).length;
+  const groups = [];
+  for (const r of [...rows].sort((a, b) => filled(b) - filled(a))) { // fullest first: it wins ties
+    const num = dupKey(r.tenderNumber);
+    const hit = groups.find((g) => {
+      const on = dupKey(g[0].tenderNumber);
+      const sim = subjectSim(r, g[0]);
+      if (num && on) return compatibleNumbers(num, on) && (sim == null || sim >= (num === on ? 0.3 : 0.6));
+      return sim != null && sim >= 0.6;
+    });
+    if (hit) hit.push(r); else groups.push([r]);
+  }
+  const isEmpty = (v) => v === '' || v == null || (Array.isArray(v) && !v.length);
+  return groups.map((g) => {
+    const out = { ...g[0] };
+    for (const k of new Set(g.flatMap((r) => Object.keys(r)))) {
+      const vals = g.map((r) => r[k]).filter((v) => !isEmpty(v));
+      if (!vals.length) { out[k] = g[0][k]; continue; }
+      if (k === 'tenderNumber') {
+        const keyed = vals.map((v) => ({ v, key: dupKey(v) }));
+        const score = (c) => keyed.filter((o) => o.key === c.key || nearNumber(o.key, c.key) || (o.key.length >= 4 && c.key.includes(o.key))).length;
+        out[k] = keyed.sort((a, b) => score(b) - score(a) || b.key.length - a.key.length)[0].v;
+        continue;
+      }
+      const tally = new Map();
+      for (const v of vals) { const key = JSON.stringify(v); const t = tally.get(key) || { v, n: 0 }; t.n++; tally.set(key, t); }
+      out[k] = [...tally.values()].sort((a, b) => b.n - a.n)[0].v; // Map keeps insertion order, so a tie keeps the fullest copy's value
+    }
+    return out;
+  });
 }
 
 // Coerce a raw model row into the stable field set the DB + UI expect.

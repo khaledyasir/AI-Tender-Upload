@@ -107,6 +107,21 @@ export function pickPostAnchors(anchors, platform, limit = MAX_POSTS) {
 
 const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
 const MONTHS = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b/i;
+// Arabic month names (Gulf/Egyptian and Levantine) → English, so "2 نوفمبر 2026 الساعة 5:13 م" reads like "2 Nov 2026".
+const AR = (s) => `(?<![\\u0600-\\u06FF])(?:${s})(?![\\u0600-\\u06FF])`;
+const ARABIC_MONTHS = [
+  ['Jan', 'يناير|كانون الثاني'], ['Feb', 'فبراير|شباط'], ['Mar', 'مارس|آذار|اذار'], ['Apr', 'أبريل|ابريل|نيسان'],
+  ['May', 'مايو|أيار|ايار'], ['Jun', 'يونيو|يونية|حزيران'], ['Jul', 'يوليو|يوليه|تموز'], ['Aug', 'أغسطس|اغسطس|آب'],
+  ['Sep', 'سبتمبر|أيلول|ايلول'], ['Oct', 'أكتوبر|اكتوبر|تشرين الأول'], ['Nov', 'نوفمبر|تشرين الثاني'], ['Dec', 'ديسمبر|كانون الأول'],
+].map(([en, ar]) => [new RegExp(AR(ar), 'g'), en]);
+/** Arabic month names → English and the clock/weekday parts removed ("الإثنين، 2 نوفمبر 2026 الساعة 5:13 م" → "2 Nov 2026"). */
+export function arabicDateToEnglish(s) {
+  if (!/[؀-ۿ]/.test(s)) return s;
+  let t = s;
+  for (const [re, en] of ARABIC_MONTHS) t = t.replace(re, en);
+  if (!MONTHS.test(t)) return s; // not an absolute date: leave "منذ 3 أيام" etc. to the relative rules
+  return t.replace(/\s*(?:الساعة|في)\s+\d.*$/, '').replace(/^[؀-ۿ]+،\s*/, '').trim();
+}
 
 /**
  * How old a post is, from the text next to its link ("3d", "2 hrs", "Yesterday", "منذ 3 أيام", "October 12"…),
@@ -114,7 +129,7 @@ const MONTHS = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b
  * "3d" means 3 to 4 days, so 3; "2w" means 14 to 20 days, so 14. Hours and minutes are 0.
  */
 export function postAgeDays(rawText, now = new Date()) {
-  const t = String(rawText || '').trim().replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d)));
+  const t = arabicDateToEnglish(String(rawText || '').trim().replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d))));
   if (!t || t.length > 45) return null; // a timestamp link is short; anything longer is a caption
   const n = (re) => { const m = t.match(re); return m ? parseInt(m[1], 10) : null; };
   if (/\b(just now|now)\b|الآن|الان/i.test(t)) return 0;
@@ -159,6 +174,12 @@ export function headerDate(bodyText, now = new Date()) {
   const lines = String(bodyText || '').replace(/.͏/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
   for (const l of lines) {
     if (l.length > 60) break;
+    // Arabic / relative header: "الإثنين، 2 نوفمبر 2026 الساعة 5:13 م", "24 أكتوبر الساعة 8:05 ص", "منذ ٤ ساعات", "4 hours ago", "اليوم"
+    const head = arabicDateToEnglish(l.replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d)))).split(/\s*[·•]\s*/)[0].replace(/\s+(?:at|الساعة|في)\s+\d.*$/i, '').trim();
+    if (head && head.split(/\s+/).length <= 5 && /^(?:\d|منذ|اليوم|أمس|امس|الآن|الان|just now|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d)/i.test(head)) {
+      const age = /^اليوم/.test(head) ? 0 : postAgeDays(head, now);
+      if (age != null) return latestPostDay(age, now);
+    }
     const m = l.match(/^(?:(yesterday|today)\s+at\s+\d{1,2}:\d{2}(?:\s?[AP]M)?|((?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,\s*(?:19|20)\d{2})?)\s+at\s+\d{1,2}:\d{2}(?:\s?[AP]M)?)(?:\s*[·•].*)?$/i);
     if (!m) continue;
     if (m[1]) return latestPostDay(/^y/i.test(m[1]) ? 1 : 0, now);
@@ -267,6 +288,10 @@ export async function paced(gapMs = 5000) {
 // ── browser helpers ─────────────────────────────────────────────────────────────────────
 // Reads what we can use from the current page. Facebook/Instagram usually still serve og:* tags
 // to a logged-out visitor for PUBLIC posts, so the caption survives even behind a popup.
+// a small square profile picture (s200x200, p100x100, cp0_dst-jpg_s...) rather than a post's photo
+const THUMB_RE = /[/_=]?[sp]\d{2,3}x\d{2,3}\b|cp0_dst|\/t39\.30808-1\//i;
+const sameName = (a, b) => { const n = (s) => String(s || '').replace(/[\s\p{P}]+/gu, '').toLowerCase(); return !!n(a) && n(a) === n(b); };
+
 async function readPage(page, platform) {
   const r = await page.evaluate(() => {
     const meta = (p) => document.querySelector(`meta[property="${p}"],meta[name="${p}"]`)?.getAttribute('content') || '';
@@ -302,9 +327,12 @@ async function readPage(page, platform) {
   });
   const caption = (r.msg || captionFromOg(r.ogDesc, platform) || (isPostUrl(page.url()) && r.photoText) || r.articleText || '').trim();
   const images = [...r.imgs];
-  if (r.ogImage && !images.some((i) => i.src === r.ogImage)) images.push({ src: r.ogImage, w: 0, h: 0, alt: '' });
+  // og:image is the post's photo only on a post page; on a profile it is the profile / cover picture, and on a text-only post it
+  // is the author's small profile picture (people, a logo): never a tender picture.
+  if (r.ogImage && !images.length && isPostUrl(page.url()) && !THUMB_RE.test(r.ogImage)) images.push({ src: r.ogImage, w: 0, h: 0, alt: '' });
+  const pageName = (r.title || '').replace(/^\(\d+\)\s*/, '').replace(/\s*[|\-–]\s*(?:Facebook|Instagram|فيسبوك|إنستغرام).*$/i, '').trim();
   const wallText = WALL_TEXT_RE.test(caption.slice(0, 300)); // a login page's og:description is generic marketing copy
-  return { ...r, time: r.time || headerDate(r.bodyText), caption: wallText ? '' : caption, images, hasContent: !wallText && (caption.length >= 20 || images.length > 0) };
+  return { ...r, pageName, time: r.time || headerDate(r.bodyText), caption: wallText ? '' : caption, images, hasContent: !wallText && (caption.length >= 20 || images.length > 0) };
 }
 
 /** Escape → the dialog's close / "Not now" → a click on the empty backdrop at the side. */
@@ -645,8 +673,11 @@ export async function collectSocial(url, platform, deps) {
         const links = infos.map((i) => i.href);
         log?.('INFO', `profile/page → ${links.length} post link(s) (reading ${limits.concurrency} at a time, ${limits.maxSeconds}s budget)`);
         if (!links.length) {
-          // nothing post-shaped to open: treat the page itself as the post
-          return { rows: read.hasContent ? await rowsFromPost({ permalink: page.url(), read }, deps) : [], errors: [], loggedInNow };
+          // nothing post-shaped to open: the page itself counts as a post only if it shows a real post message. A profile's header
+          // (its name, "about" text, cover and profile pictures) is not a post, and was read as a tender with people's photos.
+          const own = (read.msg || '').trim();
+          const asPost = own.length >= 40 ? { ...read, caption: own, images: read.imgs || [] } : null;
+          return { rows: asPost ? await rowsFromPost({ permalink: page.url(), read: asPost }, deps) : [], errors: [], loggedInNow };
         }
         let skippedForTime = 0;
         let outside = 0; // published AFTER the end date
@@ -806,7 +837,8 @@ const imageKey = (read) => read.images.slice(0, 3).map((i) => { try { return new
 
 const rowTagger = (rows, permalink, read) => {
   const stamp = (read.time || '').slice(0, 10);
-  return (found, imgs) => found.forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
+  // the page's own name ("عقد ادارة مياه محافظة معان") is not a tender, even when it contains the word "contract"
+  return (found, imgs) => found.filter((d) => !sameName(d.tndrNameAr, read.pageName) && !sameName(d.tndrNameEn, read.pageName)).forEach((d) => rows.push({ d: { ...d, publishDate: d.publishDate || stamp || null }, sourceUrl: permalink, docLinks: [], imgs }));
 };
 
 /**

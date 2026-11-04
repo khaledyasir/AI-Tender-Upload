@@ -660,7 +660,36 @@ async function newContext(url, storageState = null, signal = null) {
   return context;
 }
 
-export async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate, signal } = {}) {
+// Names a multi-country portal (UNDP) prints for each Arab State, to keep only the job's own country.
+const COUNTRY_NAMES = {
+  JO: 'JORDAN', SA: 'SAUDI', AE: 'EMIRATES|UAE', QA: 'QATAR', KW: 'KUWAIT', BH: 'BAHRAIN', OM: '\\bOMAN\\b', IQ: 'IRAQ', SY: 'SYRIA',
+  LB: 'LEBANON', PS: 'PALESTIN|PAPP', YE: 'YEMEN', EG: 'EGYPT', LY: 'LIBYA', TN: 'TUNISIA', DZ: 'ALGERIA', MA: 'MOROCCO', SD: 'SUDAN',
+  SO: 'SOMALIA', DJ: 'DJIBOUTI', MR: 'MAURITANIA', KM: 'COMOROS',
+};
+
+/**
+ * A portal that lists notices of every country with a region on each row (UNDP: `data-region="region_RAB"`, Arab States):
+ * drop the rows of other regions, then, when the job has a country, the rows of other countries. The app only covers MENA, so
+ * the Arab States rows are always the only ones kept. A job country with no row listed for it keeps nothing (never another
+ * country's tenders). Done on the live DOM, so the later text capture only sees what is kept.
+ */
+async function applyRegionFilter(page, country, log) {
+  try {
+    const r = await page.evaluate(({ names }) => {
+      const rows = [...document.querySelectorAll('[data-region^="region_"]')];
+      if (rows.length < 5) return null;
+      const arab = rows.filter((e) => e.getAttribute('data-region') === 'region_RAB');
+      if (!arab.length) return null; // a different scheme: leave the page alone
+      const mine = names ? arab.filter((e) => new RegExp(names, 'i').test(e.innerText || '')) : [];
+      const keep = new Set(names ? mine : arab); // the job has a country and none is listed for it: nothing to pull (never another country's)
+      rows.filter((e) => !keep.has(e)).forEach((e) => e.remove());
+      return { total: rows.length, arab: arab.length, mine: mine.length, kept: keep.size };
+    }, { names: COUNTRY_NAMES[String(country || '').toUpperCase()] || '' });
+    if (r) log?.('INFO', `region filter: ${r.total} notices listed, ${r.arab} Arab States${country ? `, ${r.mine} for ${country}` : ''}, ${r.kept} kept`);
+  } catch { /* a navigating page: leave it unfiltered */ }
+}
+
+export async function renderPage(url, { timeoutMs = 45000, sort = false, scroll = false, log, sinceDate, paginate, signal, country } = {}) {
   const context = await newContext(url, null, signal);
   const page = await context.newPage();
   try {
@@ -692,6 +721,7 @@ export async function renderPage(url, { timeoutMs = 45000, sort = false, scroll 
 
     if (sort) await sortByDateDesc(page);
     if (scroll) { await autoScroll(page); await loadMore(page, log); }
+    await applyRegionFilter(page, country, log);
     if (!/^about:/.test(page.url())) finalUrl = page.url(); // a sort click may have postbacked
 
     // One page's worth of everything we read. Non-destructive (the text is taken from
@@ -1155,16 +1185,19 @@ async function extractSocialUrl(url, platform, { anthropic, model, refs, log, fa
     const kept = [];
     let older = 0;
     let undated = 0;
+    let noDate = 0;
     for (const t of tenders) {
       const v = dateVerdict(t, cutoff, cutoffEnd);
       if (v === 'older' || v === 'newer') { older++; continue; }
-      if (v === 'undated') undated++;
+      // no post date AND no deadline: nothing says it is recent, and a page's old posts mostly look like this, so with a date range set it is not pulled
+      if (v === 'undated' && pubMs(t.deadline) == null) { noDate++; continue; }
+      if (v === 'undated') undated++; // still open (its deadline is ahead), so it is current whenever it was posted
       kept.push(t);
     }
     tenders = kept;
     const range = `${sinceDate || '…'} → ${untilDate || '…'}`;
-    if (!kept.length && older) return { tenders: [], errors: [], skipped: true, message: `Nothing published in ${range}, ${older} post(s) are outside it.` };
-    if (older || undated) note = [collectNote, `${kept.length - undated} in range${undated ? ` + ${undated} with no visible date (please verify)` : ''} · skipped ${older} outside ${range}.`].filter(Boolean).join(' · ');
+    if (!kept.length && (older || noDate)) return { tenders: [], errors: [], skipped: true, message: `Nothing published in ${range}: ${older} post(s) are outside it${noDate ? `, ${noDate} have no readable date or deadline` : ''}.` };
+    if (older || undated || noDate) note = [collectNote, `${kept.length - undated} in range${undated ? ` + ${undated} still open with no visible post date (please verify)` : ''} · skipped ${older} outside ${range}${noDate ? ` and ${noDate} with no date or deadline` : ''}.`].filter(Boolean).join(' · ');
   }
   if (junk) note = `${note ? note + ' · ' : ''}${junk} non-tender post(s) skipped`;
   if (!tenders.length) {
@@ -1285,7 +1318,7 @@ export async function extractTenderFromUrl(
         return Math.min(...ds) >= pivot;
       },
     };
-    root = await renderPage(url, { sort: true, scroll: true, log, sinceDate, paginate, signal });
+    root = await renderPage(url, { sort: true, scroll: true, log, sinceDate, paginate, signal, country: fallbackCountry });
     // A deep link the site bounced to its front page (expired session, moved page): saving that address would send every
     // tender from it to the whole site, so keep the address we were given.
     if (landedOnHome(url, root.finalUrl)) { log('WARN', `${url} redirected to the site's front page (${root.finalUrl}); tenders keep the original link`); root.finalUrl = url; }

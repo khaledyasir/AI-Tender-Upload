@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import Anthropic from '@anthropic-ai/sdk';
+import { openPdf } from './lib/pdf-pages.mjs';
 import sql from 'mssql/msnodesqlv8.js';
 import fs from 'fs';
 import path from 'path';
@@ -38,6 +39,10 @@ import {
   parseTendersJson,
   salvageTenderObjects,
   rowKey,
+  REVIEW_PROMPT,
+  dupKey,
+  mergeDuplicateRows,
+  isUnclearRow,
   normaliseTender,
   IMAGE_TYPES,
   DOCX_TYPE,
@@ -461,21 +466,26 @@ async function callClaudeWithRetry(params, tries = 3, kind = 'image_extract') {
 // Extract every tender from ONE file (image / PDF / document). Handles big tables
 // by continuing the request whenever the model runs out of output budget
 // (stop_reason=max_tokens), and salvages complete rows from a truncated tail.
-async function extractImageTenders(mediaType, buffer, currentDate, label, refs) {
+async function extractImageTenders(mediaType, buffer, currentDate, label, refs, note = '') {
   const imageBlock = await sourceBlockFor(mediaType, buffer);
   const collected = [];
   const seenKeys = new Set();
   let extra = '';
   const MAX_ROUNDS = 8;
+  let validEmptyAnswer = false;
+  let retriedBadReply = false;
+  let lastReply = '';
 
   for (let round = 1; round <= MAX_ROUNDS; round++) {
     const resp = await callClaudeWithRetry({
       model: CLAUDE_MODEL,
       max_tokens: 8192,
+      // Reading a page needs no reasoning: with it on, a dense newspaper page spent all 8192 tokens "thinking" and returned no text at all
+      thinking: { type: 'disabled' },
       // The ID lists are large and identical for every file in a batch, cache them.
       system: [{ type: 'text', text: systemPrompt(refs), cache_control: { type: 'ephemeral' } }],
       messages: [
-        { role: 'user', content: [imageBlock, { type: 'text', text: extractionPrompt(currentDate, refs) + extra }] },
+        { role: 'user', content: [imageBlock, { type: 'text', text: extractionPrompt(currentDate, refs) + note + extra }] },
       ],
     });
 
@@ -486,8 +496,19 @@ async function extractImageTenders(mediaType, buffer, currentDate, label, refs) 
       `out_tokens=${resp.usage?.output_tokens ?? '?'}, chars=${txt.length}`,
     );
 
-    let batch = parseTendersJson(txt)?.tenders;
+    const parsed = parseTendersJson(txt);
+    let batch = parsed?.tenders;
     if (!batch || !batch.length) batch = salvageTenderObjects(txt);
+    if (parsed) validEmptyAnswer = true; // the AI answered properly (even if with no rows)
+    if (!parsed && !batch.length && stop !== 'max_tokens') {
+      console.warn(`[extract] ${label} round ${round}: reply is not JSON: ${txt.slice(0, 300).replace(/\s+/g, ' ') || '(empty)'}`);
+      if (!retriedBadReply) { // one reminder, a prose reply is usually a one-off
+        retriedBadReply = true;
+        extra = '\n\nYour previous reply was not the JSON object. Reply with ONLY {"tenders":[...]}; if the document contains no tender notice, reply {"tenders":[]}.';
+        continue;
+      }
+      lastReply = txt;
+    }
 
     const before = collected.length;
     for (const row of batch || []) {
@@ -514,8 +535,282 @@ async function extractImageTenders(mediaType, buffer, currentDate, label, refs) 
       `If none remain, return {"tenders":[]}.`;
   }
 
-  if (!collected.length) throw new Error('the AI did not return valid tender data for this image');
+  if (!collected.length) {
+    // "found nothing" (a news-only issue, a banner) is not the same as "the AI broke": say which one it was
+    if (validEmptyAnswer || (lastReply && !/"tenders"/.test(lastReply))) throw new Error('no tender notice was found in this file (the AI read it and found none). If you can see one, upload just that page or a clearer image.');
+    throw new Error('the AI did not return valid tender data for this file, try again');
+  }
+
+  // Second look: the AI re-reads the page and splits merged rows, adds missed ones and drops non-tenders / duplicates.
+  // Only a complete, parseable answer replaces the first list; anything else keeps it.
+  try {
+    const prompt = extractionPrompt(currentDate, refs) + note;
+    const resp = await callClaudeWithRetry({
+      model: CLAUDE_MODEL,
+      max_tokens: 8192,
+      thinking: { type: 'disabled' },
+      system: [{ type: 'text', text: systemPrompt(refs), cache_control: { type: 'ephemeral' } }],
+      messages: [
+        { role: 'user', content: [imageBlock, { type: 'text', text: prompt }] },
+        { role: 'assistant', content: JSON.stringify({ tenders: collected }) },
+        { role: 'user', content: REVIEW_PROMPT },
+      ],
+    });
+    const txt = resp.content.find((c) => c.type === 'text')?.text || '';
+    const reviewed = parseTendersJson(txt)?.tenders;
+    if (resp.stop_reason === 'end_turn' && Array.isArray(reviewed)) {
+      console.log(`[extract] ${label} review: ${collected.length} → ${reviewed.length} row(s)`);
+      return reviewed;
+    }
+    console.warn(`[extract] ${label} review not used (stop_reason=${resp.stop_reason}, parsed=${Array.isArray(reviewed)}), keeping the first list`);
+  } catch (err) {
+    console.warn(`[extract] ${label} review failed (${err?.message || err}), keeping the first list`);
+  }
   return collected;
+}
+
+// A NEWSPAPER-sized PDF (a broadsheet issue) cannot be read by sending it whole: the AI shrinks each page so much that small print
+// (tender tables, numbers, dates) comes back wrong or even invented. So each page that looks like it holds tenders is rendered
+// sharp and cut into overlapping crops, every crop is read on its own, and the rows are merged. Ordinary PDFs (A4 tender
+// documents) are still sent whole, since a tender can run over several pages.
+const NEWSPAPER_MIN_SIDE_PT = 900; // A4 is 595x842 pt, A3 842x1191, a broadsheet page about 990x1470
+const MAX_NEWSPAPER_PAGES = 40;
+const CROPS_AT_ONCE = 4;
+const TENDER_WORDS = /عطاء|عطاءات|مناقص|مزايد|استئجار|تأجير|عروض|عالن|علان|tender|\bbids?\b|RFP|RFQ|auction/i; // "عالن": the text layer often scrambles "إعلان"
+const CROP_NOTE =
+  '\n\nThis image is a sharp crop of ONE notice (or a piece of a long one) from a newspaper page. Read only what is fully visible: if the notice is cut off by the edge of the crop so that its number, subject or table rows are incomplete, skip the incomplete part (it is read whole in another crop). ' +
+  'The edges of the picture may show slivers of NEIGHBOURING ads (other frames or boxes): read ONLY the notice whose frame fills the picture and ignore everything outside that frame, including its dates, numbers and prices; never copy a value from a neighbour into a row. "publishDate": use the newspaper\'s issue date only if it is printed in this crop, otherwise leave it as an empty string.';
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+  }));
+  return out;
+}
+
+const DETECT_PROMPT = `This is ONE page of a newspaper. Find every boxed notice or advertisement on it that invites bids / tenders / offers, rents or leases property, or auctions, or announces an extension, amendment or award of one (Arabic: عطاء، مناقصة، طرح عطاء، تمديد طرح عطاء، دعوة لتقديم عروض، استئجار، تأجير، مزايدة). Include a notice if you are unsure. Do NOT include articles, company-registration, court, capital, planning or meeting notices.
+Return ONLY JSON {"boxes":[{"x0":0,"y0":0,"x1":0,"y1":0,"title":"short title"}]} with integer coordinates 0-1000 relative to the image (x0,y0 top-left; x1,y1 bottom-right). Each box must contain the WHOLE notice, frame included: its heading, text and every column of any table, with a small margin all round (better a little too big than cutting a column off). {"boxes":[]} if there is none.`;
+
+const boxArea = (r) => (r.x1 - r.x0) * (r.y1 - r.y0);
+const boxInter = (a, c) => Math.max(0, Math.min(a.x1, c.x1) - Math.max(a.x0, c.x0)) * Math.max(0, Math.min(a.y1, c.y1) - Math.max(a.y0, c.y0));
+const boxIou = (a, c) => { const i = boxInter(a, c); return i / (boxArea(a) + boxArea(c) - i || 1); };
+
+/** One look at the page: boxes in 0..1000 page coordinates. */
+async function detectOnce(img, n) {
+  const resp = await callClaudeWithRetry({
+    model: CLAUDE_MODEL,
+    max_tokens: 3000,
+    thinking: { type: 'disabled' },
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: img.toString('base64') } }, { type: 'text', text: DETECT_PROMPT }] }],
+  });
+  const txt = resp.content.find((c) => c.type === 'text')?.text || '';
+  const m = txt.match(/\{[\s\S]*"boxes"[\s\S]*\}/);
+  let list;
+  try { list = JSON.parse(m ? m[0] : txt).boxes; } catch { list = null; }
+  if (!Array.isArray(list)) throw new Error(`page ${n}: the notice finder gave no usable answer`);
+  const clamp = (v) => Math.max(0, Math.min(1000, Math.round(Number(v))));
+  return list
+    .map((b) => ({ x0: clamp(b.x0), y0: clamp(b.y0), x1: clamp(b.x1), y1: clamp(b.y1) }))
+    .filter((b) => [b.x0, b.y0, b.x1, b.y1].every(Number.isFinite) && b.x1 - b.x0 >= 30 && b.y1 - b.y0 >= 20);
+}
+
+/**
+ * Where the tender notices are on a page. One look misses a notice now and then (and differs from run to run), so the page is
+ * looked at three times and every box any look found is kept: boxes that overlap strongly are one notice (their union is used).
+ */
+async function detectNoticeBoxes(pdf, n, label) {
+  const img = await pdf.pageImage(n);
+  const looks = await Promise.allSettled([detectOnce(img, n), detectOnce(img, n), detectOnce(img, n)]);
+  const ok = looks.filter((l) => l.status === 'fulfilled').map((l) => l.value);
+  if (!ok.length) throw looks[0].reason;
+  const clusters = [];
+  for (const b of ok.flat().sort((a, c) => boxArea(c) - boxArea(a))) {
+    const hit = clusters.find((k) => boxIou(k, b) > 0.5);
+    if (hit) { hit.x0 = Math.min(hit.x0, b.x0); hit.y0 = Math.min(hit.y0, b.y0); hit.x1 = Math.max(hit.x1, b.x1); hit.y1 = Math.max(hit.y1, b.y1); }
+    else clusters.push({ ...b });
+  }
+  console.log(`[extract] ${label} p${n}: ${clusters.length} notice box(es) found (${ok.map((o) => o.length).join('/')} per look)`);
+  return clusters;
+}
+
+// Small print is misread digit by digit (٣ for ٢) when a whole notice is shown at once. So the edges of a notice that has tender
+// numbers are also looked at in enlarged pieces, where the digits are big, and those numbers outvote the first reading.
+const STRIP_PX = 1250; // a piece of the notice, in pixels of a 5000 px wide page; shown to the AI 1.5 times bigger
+const STRIP_ZOOM = 1.5;
+function spans(a, b, size) { // overlapping pieces of at most `size` covering a..b
+  if (b - a <= size) return [[a, b]];
+  const n = Math.ceil((b - a - size * 0.2) / (size * 0.8));
+  const len = (b - a + (n - 1) * size * 0.2) / n;
+  return Array.from({ length: n }, (_, i) => [a + i * (len - size * 0.2), Math.min(b, a + i * (len - size * 0.2) + len)]);
+}
+
+async function zoomNumbers(pdf, n, pic, rows, label) {
+  const numbered = rows.filter((r) => r.tenderNumber);
+  if (!numbered.length || !pic.region) return;
+  try {
+    const R = pic.region;
+    const unitX = 1000 / 5000;
+    const unitY = 1000 / (5000 * pdf.heightPt / pdf.widthPt);
+    const cols = spans(R.x0, R.x1, (STRIP_PX * unitX));
+    const edge = cols.length > 2 ? [cols[0], cols[cols.length - 1]] : cols; // the number column sits at the right or the left edge
+    const rowsSpan = spans(R.y0, R.y1, (2500 / STRIP_ZOOM) * unitY); // as tall as the AI can be shown after enlarging
+    const boxes = [];
+    for (const [ya, yb] of rowsSpan) for (const [xa, xb] of edge) boxes.push({ x0: xa, y0: ya, x1: xb, y1: yb });
+    const strips = await pdf.crops(n, boxes, { margin: [0, 0], zoom: STRIP_ZOOM, minScale: 0.3 });
+    const reads = await mapLimit(strips, 3, async (s) => {
+      try {
+        const resp = await callClaudeWithRetry({
+          model: CLAUDE_MODEL, max_tokens: 700, thinking: { type: 'disabled' },
+          messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: s.buf.toString('base64') } }, { type: 'text', text: 'This is an enlarged piece of a tender notice from a newspaper. List every tender NUMBER printed in this piece (the tender / RFQ reference, e.g. in a column headed "رقم العطاء" or after "رقم العطاء:"), exactly as printed. Arabic is read from the right; convert Arabic-Indic digits (٠١٢٣٤٥٦٧٨٩) to 0-9, e.g. "ع س ش/٨٣/٢٠٢٦" → "ع س ش/83/2026". After each number, the subject printed next to it in the same row. One per line as: number | subject. If this piece prints no tender number, reply NONE.' }] }],
+        });
+        return (resp.content.find((c) => c.type === 'text')?.text || '').split('\n').map((l) => l.split('|')).filter((x) => x.length >= 2 && /\d/.test(x[0])).map((x) => ({ number: x[0].replace(/^[\s*•-]+/, '').trim(), subject: x.slice(1).join('|').trim() }));
+      } catch { return []; }
+    });
+    const lines = reads.flat();
+    console.log(`[extract] ${label} p${n}: ${strips.length} enlarged piece(s), ${lines.length} number line(s) read for ${numbered.length} row(s)`);
+    // The enlarged pieces read the digits far better than the whole notice, but their subjects are often cut off, so the lines are
+    // not matched to rows by subject. Instead: a number read at least twice in the pieces, that differs from a row's number by ONE
+    // digit and is not itself that row's number, is the row's number read correctly. One-off readings never override a row.
+    const digitsOf = (x) => String(x).match(/\d+/g) || [];
+    const oneDigitApart = (a, b) => {
+      const x = digitsOf(a), y = digitsOf(b);
+      if (!x.length || x.length !== y.length || x.some((g, i) => g.length !== y[i].length)) return false;
+      return [...x.join('')].filter((c, i) => c !== y.join('')[i]).length === 1;
+    };
+    const seenCount = new Map();
+    for (const l of lines) { const k = digitsOf(l.number).join('/'); if (k) seenCount.set(k, (seenCount.get(k) || 0) + 1); }
+    const setDigits = (r, key, why) => {
+      const groups = key.split('/');
+      let i = 0;
+      const fixed = r.tenderNumber.replace(/\d+/g, () => groups[i++]); // the letters and layout stay as first read, only the digits change
+      console.log(`[extract] ${label} p${n}: number ${r.tenderNumber} → ${fixed} (${why})`);
+      r.tenderNumber = fixed;
+    };
+    // 1) a number read at least twice, one digit away from a row's number that the pieces do not confirm, is that row's real number
+    for (const r of numbered) {
+      const mine = digitsOf(r.tenderNumber).join('/');
+      if (!mine) continue;
+      const have = seenCount.get(mine) || 0;
+      const fix = [...seenCount.entries()].filter(([k, c]) => c >= 2 && c > have && oneDigitApart(k, mine)).sort((a, b) => b[1] - a[1])[0];
+      if (fix) setDigits(r, fix[0], `read ${fix[1]}x in enlarged pieces`);
+    }
+    // 1b) a number read once, one digit away from a row's number that nothing in the pieces confirms (no piece shows a number starting
+    // with the row's first digits) and that no other row has, is also that row's real number
+    const claimed = () => new Set(numbered.map((r) => digitsOf(r.tenderNumber).join('/')));
+    for (const r of numbered) {
+      const mine = digitsOf(r.tenderNumber).join('/');
+      if (!mine) continue;
+      const first = mine.split('/')[0];
+      if (lines.some((l) => digitsOf(l.number)[0] === first)) continue; // confirmed (even by a number cut short)
+      const taken = claimed();
+      const fix = [...seenCount.entries()].filter(([k, c]) => !taken.has(k) && oneDigitApart(k, mine)).sort((a, b) => b[1] - a[1]);
+      if (fix.length === 1) setDigits(r, fix[0][0], `read in an enlarged piece, nothing confirms the first reading`);
+    }
+    // 2) two tenders of one notice never share a number: the second row with a number already used takes the unused number read in the pieces
+    const used = new Set();
+    for (const r of numbered) {
+      const mine = digitsOf(r.tenderNumber).join('/');
+      if (!mine) continue;
+      if (!used.has(mine)) { used.add(mine); continue; }
+      const free = [...seenCount.entries()].filter(([k, c]) => c >= 2 && !used.has(k) && oneDigitApart(k, mine)).sort((a, b) => b[1] - a[1])[0];
+      if (free) { setDigits(r, free[0], `the number was already taken by another row; ${free[1]}x in enlarged pieces`); used.add(free[0]); }
+    }
+    // 3) the letters of a number cut short by the edge of the picture ("ش/83/2026") come back from a piece that shows them whole
+    for (const r of numbered) {
+      const mine = digitsOf(r.tenderNumber).join('/');
+      const mineKey = dupKey(r.tenderNumber);
+      const whole = lines.find((l) => digitsOf(l.number).join('/') === mine && dupKey(l.number).length > mineKey.length && dupKey(l.number).includes(mineKey));
+      if (whole) { console.log(`[extract] ${label} p${n}: number ${r.tenderNumber} → ${whole.number} (shown whole in an enlarged piece)`); r.tenderNumber = whole.number; }
+    }
+  } catch (err) {
+    console.warn(`[extract] ${label} p${n}: number check skipped (${err?.message || err})`);
+  }
+}
+
+/** The issue date printed in the header strip of a page (every page of a newspaper carries it), as YYYY-MM-DD, or '' if not readable. */
+async function readIssueDate(pdf, n, currentDate) {
+  try {
+    const [strip] = await pdf.crops(n, [{ x0: 0, y0: 0, x1: 1000, y1: 60 }], { baseW: 3200, margin: [0, 0] });
+    if (!strip) return '';
+    const resp = await callClaudeWithRetry({
+      model: CLAUDE_MODEL,
+      max_tokens: 50,
+      thinking: { type: 'disabled' },
+      messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: strip.buf.toString('base64') } }, { type: 'text', text: 'This is the top strip of a newspaper page. Read the date of the issue printed in it (Gregorian calendar: e.g. "3 تشرين الثاني 2026" is 2026-11-03; ignore the Hijri date). Reply with ONLY the date as YYYY-MM-DD, or NONE if it is not printed in this strip.' }] }],
+    });
+    const d = (resp.content.find((c) => c.type === 'text')?.text || '').match(/\d{4}-\d{2}-\d{2}/)?.[0] || '';
+    const gap = Math.abs(Date.parse(d) - Date.parse(currentDate)) / 86400000;
+    return d && gap <= 400 ? d : '';
+  } catch (err) {
+    console.warn('[extract] issue date not read: ' + (err?.message || err));
+    return '';
+  }
+}
+
+async function extractNewspaperPdf(pdf, currentDate, label, refs) {
+  const total = Math.min(pdf.pages, MAX_NEWSPAPER_PAGES);
+  const pages = [];
+  for (let n = 1; n <= total; n++) {
+    const text = await pdf.text(n).catch(() => '');
+    if (text.length >= 300 && !TENDER_WORDS.test(text)) continue; // a page of plain articles; a page with almost no text layer is a scan, always read
+    pages.push(n);
+  }
+  // 1) where are the notices on each page (a failure falls back to cutting the page into overlapping squares)
+  const found = await mapLimit(pages, CROPS_AT_ONCE, async (n) => {
+    try { return { n, boxes: await detectNoticeBoxes(pdf, n, label) }; }
+    catch (err) {
+      if (isAiAccessProblem(err)) throw err; // no credit / wrong key: the squares would fail the same way, and cost a hundred calls
+      console.warn(`[extract] ${label} p${n}: ${err?.message || err}, reading the whole page in squares instead`);
+      return { n, boxes: null };
+    }
+  });
+  // 2) a sharp picture of each notice (one page at a time: a page is rendered at about 5000 px wide)
+  const crops = [];
+  for (const { n, boxes } of found) {
+    if (boxes && !boxes.length) continue;
+    const pics = boxes
+      ? (await pdf.crops(n, boxes)).map((c, k) => ({ n, k, buf: c.buf, region: c.region }))
+      : (await pdf.tiles(n)).filter((t) => t.ink >= 0.02).map((t, k) => ({ n, k, buf: t.buf }));
+    crops.push(...pics);
+  }
+  console.log(`[extract] ${label}: newspaper PDF, ${total} pages, ${pages.length} with possible tenders, ${crops.length} picture(s) to read`);
+  const issueDate = await readIssueDate(pdf, pages.find((n) => n > 1) || 1, currentDate);
+  // 3) read every picture, then read its tender numbers again enlarged
+  const results = await mapLimit(crops, CROPS_AT_ONCE, async (c) => {
+    try {
+      const picRows = await extractImageTenders('image/jpeg', c.buf, currentDate, `${label} p${c.n}.${c.k + 1}`, refs, CROP_NOTE);
+      await zoomNumbers(pdf, c.n, c, picRows, label);
+      return { rows: picRows };
+    } catch (err) { return { err }; }
+  });
+  let rows = results.flatMap((r) => r.rows || []);
+  if (!rows.length) {
+    const real = results.find((r) => r.err && !/no tender notice was found/.test(r.err.message));
+    if (real) throw real.err;
+    throw new Error('no tender notice was found in this file (the AI read it and found none). If you can see one, upload just that page or a clearer image.');
+  }
+  rows = mergeDuplicateRows(rows.filter((r) => !isUnclearRow(r)));
+  // the issue date is printed once, in a page header, so most pictures do not carry it: it is read from the header and given to every row
+  const known = rows.map((r) => (r.publishDate || '').trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d !== currentDate);
+  const issue = issueDate || [...new Set(known)].sort((a, b) => known.filter((d) => d === b).length - known.filter((d) => d === a).length)[0];
+  if (issue) for (const r of rows) r.publishDate = issue;
+  console.log(`[extract] ${label}: ${rows.length} tender(s) from ${crops.length} picture(s)${issue ? `, issue date ${issue}` : ''}`);
+  return rows;
+}
+
+async function extractFileTenders(mediaType, buffer, currentDate, label, refs) {
+  if (mediaType !== 'application/pdf') return extractImageTenders(mediaType, buffer, currentDate, label, refs);
+  let pdf = null;
+  try { pdf = await openPdf(buffer); } catch (err) { console.warn(`[extract] ${label}: could not open the PDF page by page (${err?.message || err}), sending it whole`); }
+  if (!pdf) return extractImageTenders(mediaType, buffer, currentDate, label, refs);
+  try {
+    if (Math.min(pdf.widthPt, pdf.heightPt) < NEWSPAPER_MIN_SIDE_PT) return await extractImageTenders(mediaType, buffer, currentDate, label, refs);
+    return await extractNewspaperPdf(pdf, currentDate, label, refs);
+  } finally {
+    await pdf.close();
+  }
 }
 
 app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), async (request, response) => {
@@ -564,7 +859,7 @@ app.post('/api/extract-tenders', requireRole('editor'), upload.array('images'), 
       const job = jobs[cursor++];
       const label = many ? `image ${job.i + 1}/${jobs.length}` : 'image';
       try {
-        const rows = await extractImageTenders(job.file.mimetype, job.file.buffer, currentDate, label, refs);
+        const rows = await extractFileTenders(job.file.mimetype, job.file.buffer, currentDate, label, refs);
         for (const raw of rows) {
           const t = normaliseTender(raw, currentDate);
           t.attachment = job.attachmentUrl;
