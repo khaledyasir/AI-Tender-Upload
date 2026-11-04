@@ -13,6 +13,7 @@ import { inspectFile } from './lib/links-from-file.mjs';
 import { registerJob, finishJob, cancelJob } from './lib/active-jobs.mjs';
 import { socialPlatform, PLATFORMS as SOCIAL_PLATFORMS, publicStatus as socialStatus, setCredentials as setSocialCredentials, deleteAccount as deleteSocialAccount, socialKeyConfigured, importSessionCookies } from './lib/social.mjs';
 import { updateStatus, startUpdate } from './lib/updater.mjs';
+import { hasFlags } from './lib/schema.mjs';
 import { openRunLog, purgeOldLogs, listLogs, logPath, saveRunSummary, LOG_RETENTION_DAYS } from './lib/run-log.mjs';
 import { getPool as getConnection, hasUserCountries } from './lib/db.mjs';
 import { Semaphore, KeyedLimiter, hostOf, waitForMemory, sleep, isTransient } from './lib/limiter.mjs';
@@ -1101,7 +1102,9 @@ app.get('/api/run-logs/:name', requireRole('admin'), (req, res) => {
 
 // ── Flagged cases: tenders people reported as pulled wrong, each pointing at the log of the run that pulled it ─────────────
 const FLAG_REASONS = ['wrong_data', 'not_a_tender', 'duplicate', 'missed_tender', 'wrong_date', 'wrong_attachment', 'other'];
+const NO_FLAGS = { error: 'Flagged cases are not switched on in the database yet. Ask your administrator to finish the update (see the server log)' };
 app.post('/api/tender-flags', requireRole('editor'), async (req, res) => {
+  if (!hasFlags()) return res.status(503).json(NO_FLAGS);
   try {
     const id = Number(req.body?.tenderId);
     if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Choose a saved tender to report' });
@@ -1129,6 +1132,7 @@ app.post('/api/tender-flags', requireRole('editor'), async (req, res) => {
   }
 });
 app.get('/api/tender-flags', requireRole('admin'), async (req, res) => {
+  if (!hasFlags()) return res.status(503).json(NO_FLAGS);
   try {
     const status = ['open', 'resolved'].includes(req.query.status) ? req.query.status : 'all';
     const conn = await getConnection();

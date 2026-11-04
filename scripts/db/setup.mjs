@@ -8,13 +8,14 @@
 
 import 'dotenv/config';
 import { rawPool } from '../../server/lib/db.mjs';
-import { dropAll, applySchema } from '../../server/lib/schema.mjs';
+import { dropAll, applySchema, applyOptionalSchema } from '../../server/lib/schema.mjs';
 import { applySeed } from '../../server/lib/reference-data.mjs';
 
 const pool = await rawPool();
 try {
   await dropAll(pool);
   await applySchema(pool);
+  await applyOptionalSchema(pool);
   await applySeed(pool);
   console.log('OK: schema rebuilt with demo categories, sources and entities.');
 } catch (err) {

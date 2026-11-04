@@ -386,9 +386,9 @@ export async function insertTender(conn, t) {
   const cols = TENDER_COLS.join(', ');
   const vals = TENDER_COLS.map((c) => '@' + c).join(', ');
   const res = await bindTender(conn.request(), t)
-    .query(`INSERT INTO tenders (${cols}, run_log, run_dates, approved_at, approved_by)
+    .query(`INSERT INTO tenders (${cols}${hasRunLog() ? ', run_log, run_dates' : ''}, approved_at, approved_by)
             OUTPUT INSERTED.id
-            VALUES (${vals}, @run_log, @run_dates, CASE WHEN @review_state = 'Approved' THEN GETDATE() ELSE '1900-01-01' END,
+            VALUES (${vals}${hasRunLog() ? ', @run_log, @run_dates' : ''}, CASE WHEN @review_state = 'Approved' THEN GETDATE() ELSE '1900-01-01' END,
                     CASE WHEN @review_state = 'Approved' THEN @approved_by ELSE '' END)`);
   const id = Number(res.recordset[0].id);
   await setTenderCategories(conn, id, categoryIdsOf(t));
@@ -500,3 +500,4 @@ export function diffTender(existing, incoming) {
 // connection (which applies them) lives in ./db.mjs. Re-export for callers that
 // only import from here.
 export { applySchema, applySchema as ensureSchema } from './schema.mjs';
+import { hasRunLog } from './schema.mjs';

@@ -10,7 +10,7 @@
 
 import 'dotenv/config';
 import sql from 'mssql/msnodesqlv8.js';
-import { applySchema, USER_COUNTRIES_SQL } from './schema.mjs';
+import { applySchema, applyOptionalSchema, USER_COUNTRIES_SQL } from './schema.mjs';
 import { applySeed } from './reference-data.mjs';
 import { seedAdminUser } from './user-auth.mjs';
 
@@ -70,6 +70,7 @@ async function build() {
   pool.on('error', () => { poolPromise = null; }); // dead pool → next getPool() rebuilds
   await applySchema(pool);    // idempotent: creates tables / adds new columns
   await ensureUserCountries(pool);
+  await applyOptionalSchema(pool); // run-log columns + flagged cases: off, not fatal, if the account may not alter tables
   await applySeed(pool);      // idempotent: fills empty reference tables
   await seedAdminUser(pool);  // idempotent: only inserts when users table is empty
   return pool;
