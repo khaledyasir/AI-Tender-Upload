@@ -10,7 +10,7 @@
 
 import 'dotenv/config';
 import sql from 'mssql/msnodesqlv8.js';
-import { applySchema, applyOptionalSchema, USER_COUNTRIES_SQL } from './schema.mjs';
+import { applySchema, applyOptionalSchema, retryOptionalSchema, USER_COUNTRIES_SQL } from './schema.mjs';
 import { applySeed } from './reference-data.mjs';
 import { seedAdminUser } from './user-auth.mjs';
 
@@ -81,6 +81,7 @@ export async function getPool() {
     poolPromise = build().catch((err) => { poolPromise = null; throw err; });
   }
   const pool = await poolPromise;
+  retryOptionalSchema(pool).catch(() => {}); // in the background: picks up columns/tables a database owner added since startup
   if (!pool.connected && !pool.connecting) {
     poolPromise = null; // stale after a disconnect, rebuild once
     return getPool();

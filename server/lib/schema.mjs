@@ -259,14 +259,27 @@ export const FLAGS_SQL = `
 `;
 let runLogReady = false;
 let flagsReady = false;
+let lastTry = 0;
+const lastError = { runLog: '', flags: '' };
 export const hasRunLog = () => runLogReady;
 export const hasFlags = () => flagsReady;
+/** Why the optional parts are off (the database's own message), '' when they are on. */
+export const optionalSchemaError = () => lastError.flags || lastError.runLog;
 export async function applyOptionalSchema(pool) {
-  for (const [name, sqlText, on] of [['tenders.run_log', RUN_LOG_SQL, (v) => { runLogReady = v; }], ['tender_flags', FLAGS_SQL, (v) => { flagsReady = v; }]]) {
-    try { await pool.request().batch(sqlText); on(true); }
+  lastTry = Date.now();
+  for (const [key, name, sqlText, on] of [['runLog', 'tenders.run_log', RUN_LOG_SQL, (v) => { runLogReady = v; }], ['flags', 'tender_flags', FLAGS_SQL, (v) => { flagsReady = v; }]]) {
+    try { await pool.request().batch(sqlText); on(true); lastError[key] = ''; }
     catch (err) {
       on(false);
-      console.error(`[db] Could not add ${name}, so that feature is OFF (everything else works). Run server/lib/schema.mjs's ${name === 'tender_flags' ? 'FLAGS_SQL' : 'RUN_LOG_SQL'} once as a database owner to turn it on:`, err.message);
+      if (lastError[key] !== err.message) { // said once per reason, not on every retry
+        console.error(`[db] Could not add ${name}, so that feature is OFF (everything else works). Run ${key === 'flags' ? 'FLAGS_SQL' : 'RUN_LOG_SQL'} from server/lib/schema.mjs once as a database owner to turn it on:`, err.message);
+      }
+      lastError[key] = err.message;
     }
   }
+}
+/** Try again (at most every minGapMs) while something is off, so SQL run by a database owner takes effect without a restart. */
+export async function retryOptionalSchema(pool, minGapMs = 20000) {
+  if ((runLogReady && flagsReady) || Date.now() - lastTry < minGapMs) return;
+  await applyOptionalSchema(pool);
 }
